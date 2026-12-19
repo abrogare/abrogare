@@ -18,15 +18,32 @@ import {
 } from "../builtin-solver.js";
 import {
   fetchBrokerRepliesViaImap,
+  testImapConnection,
   type FetchedImapReply,
   type ImapReplyQuery,
   type ImapTransportConfig,
 } from "../email/imap-transport.js";
+import { testSmtpConnection, type SmtpTransportConfig } from "../email/smtp-transport.js";
+import { MAIL_PROVIDER_PRESETS, type EmailAliasStrategy } from "../email/aliases.js";
+import {
+  checkEmailDomainDns,
+  type CheckEmailDomainDnsOptions,
+  type EmailDnsReadinessResult,
+} from "../email/dns-check.js";
+import {
+  BwsSecretFetchError,
+  fetchBwsSecretValue,
+  isValidBwsSecretId,
+  type FetchBwsSecretOptions,
+} from "../email/bws-secret.js";
 import { syncBrokerRepliesViaImap } from "../email/email-service.js";
+import { readAppEnv } from "../env.js";
 import { JsonlRunLogger, sanitizeErrorText } from "../logging/run-logger.js";
 import {
   resolveEffectiveSettings,
   resolveEmailTransportRuntimeConfig,
+  updateHouseholdSettings,
+  type EmailTransportSettingsPatch,
 } from "../people/settings.js";
 import { saveBrokerEmailRequest } from "../people/person-commands.js";
 import { MATCH_CONFIDENCE_THRESHOLD } from "../brokers/matching.js";
@@ -40,6 +57,7 @@ import {
   McpPiiBoundaryError,
   assertNoPiiInMcpOutput,
   buildOpaquePersonMap,
+  collectHouseholdPiiTokens,
   sanitizeAuditEvidenceForMcp,
   sanitizeEmailRequestForMcp,
   scoreToBand,
@@ -47,7 +65,7 @@ import {
 } from "./pii-boundary.js";
 
 /**
- * Exhaustive list of Tier 1 PII-free MCP tools exposed by Abrogare (Spec 004).
+ * Exhaustive list of Tier 1 PII-free MCP tools exposed by Abrogare (Spec 004, Spec 020).
  * Tier 2 (PII-bearing match review, email dispatch, and opt-out submission) is
  * intentionally excluded so external LLMs cannot exfiltrate household PII or
  * perform irreversible external broker actions.
@@ -55,12 +73,27 @@ import {
 export const ABROGARE_MCP_TIER1_TOOLS = [
   "abrogare_list_brokers",
   "abrogare_get_system_status",
+  "abrogare_get_email_setup_status",
+  "abrogare_test_email_transport",
   "abrogare_get_dashboard_summary",
   "abrogare_get_progress_digest",
   "abrogare_get_audit_log",
   "abrogare_run_due_checks",
   "abrogare_sync_email_replies",
 ] as const;
+
+/**
+ * Opt-in setup tools registered ONLY when `ABROGARE_MCP_ALLOW_SETUP=1`
+ * (or legacy `OPTOUTOS_MCP_ALLOW_SETUP=1`) is explicitly set (Spec 020).
+ * Credentials are strictly reference-only (`env` or `bwsSecretId`); raw
+ * passwords are never accepted or emitted.
+ */
+export const ABROGARE_MCP_SETUP_TOOLS = ["abrogare_configure_email_transport"] as const;
+
+export function isMcpSetupEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = readAppEnv("MCP_ALLOW_SETUP", env)?.trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
 
 export const MCP_MAX_TOOL_INPUT_ELEMENTS = 1000;
 
@@ -83,6 +116,16 @@ export interface AbrogareMcpDeps {
     config: ImapTransportConfig,
     query: ImapReplyQuery,
   ) => Promise<FetchedImapReply[]>;
+  /** Optional SMTP handshake verifier override for deterministic tests. */
+  testSmtpFn?: (config: SmtpTransportConfig) => Promise<{ ok: true; host: string; port: number }>;
+  /** Optional IMAP handshake verifier override for deterministic tests. */
+  testImapFn?: (
+    config: ImapTransportConfig,
+  ) => Promise<{ ok: true; host: string; port: number; mailbox: string }>;
+  /** Optional DNS readiness checker override for deterministic tests. */
+  checkEmailDnsFn?: (options: CheckEmailDomainDnsOptions) => Promise<EmailDnsReadinessResult>;
+  /** Optional BWS secret fetcher override for deterministic tests. */
+  fetchBwsSecretFn?: (secretId: string, options?: FetchBwsSecretOptions) => Promise<string>;
   /** Optional shared broker throttler instance. */
   throttler?: BrokerThrottler;
   /** Optional clock override for deterministic tests. */
@@ -167,6 +210,126 @@ async function recordBrokerRunSummary(
   await store.save({ ...household, people });
 }
 
+const EMAIL_SCRUB_RE = /\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/gi;
+
+function describeAliasFormatExample(strategy: EmailAliasStrategy): string {
+  switch (strategy) {
+    case "symbolic_subaddress":
+      return "<user>_<broker>@<domain>";
+    case "plus_subaddress":
+      return "<user>+<broker>@<domain>";
+    case "domain_prefix":
+      return "<prefix>-<broker>@<domain>";
+    case "none":
+    default:
+      return "<user>@<domain>";
+  }
+}
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Scrubs SMTP/IMAP server error messages before returning them across MCP so
+ * verbose auth rejections echoing usernames, emails, or passwords (including
+ * short 1–3 character passwords) never leak PII or credentials.
+ */
+function scrubMailTransportError(
+  raw: string,
+  household: Household | null,
+  extraSecrets: Array<string | undefined | null> = [],
+  credentials: Array<string | undefined | null> = [],
+): string {
+  // Check explicit passwords/credentials of ANY non-empty length first.
+  for (const cred of credentials) {
+    const cleaned = cred?.trim();
+    if (!cleaned) continue;
+    if (cleaned.length < 4) {
+      const boundaryRe = new RegExp(
+        `(?:^|[\\s:'"=(\\[<,/])${escapeRegExp(cleaned)}(?:$|[\\s:'")\\],;!?/])`,
+        "i",
+      );
+      if (boundaryRe.test(raw) || (cleaned.length >= 2 && raw.toLowerCase().includes(cleaned.toLowerCase()))) {
+        return "Mail server rejected request (error details redacted to protect credentials).";
+      }
+    }
+  }
+
+  let out = sanitizeErrorText(raw).replace(EMAIL_SCRUB_RE, "[redacted-email]");
+  const sensitive = new Set<string>();
+  for (const s of [...extraSecrets, ...credentials]) {
+    const cleaned = s?.trim();
+    if (cleaned && cleaned.length >= 4) sensitive.add(cleaned);
+  }
+  if (household) {
+    for (const tok of collectHouseholdPiiTokens(household)) {
+      if (tok.length >= 4) sensitive.add(tok);
+    }
+  }
+  // Sort longest-first so compound secrets redact cleanly before shorter substrings.
+  for (const secret of Array.from(sensitive).sort((a, b) => b.length - a.length)) {
+    out = out.replace(new RegExp(escapeRegExp(secret), "gi"), "[redacted]");
+  }
+  return out.slice(0, 200);
+}
+
+function buildEmailSetupStatusPayload(
+  household: Household | null,
+  vaultUnlocked: boolean,
+  env: NodeJS.ProcessEnv,
+  dnsCheck?: EmailDnsReadinessResult | { checked: false; reason: string },
+) {
+  const effective = resolveEffectiveSettings(household?.settings, env);
+  const mail = effective.emailTransport;
+  const savedMail = household?.settings?.emailTransport;
+  const setupWriteEnabled = isMcpSetupEnabled(env);
+  const passwordSource: "vault" | "env" | "none" = savedMail?.password
+    ? "vault"
+    : readAppEnv("SMTP_PASSWORD", env)?.trim()
+      ? "env"
+      : "none";
+
+  return {
+    vaultUnlocked,
+    setupWriteEnabled,
+    providerPreset: mail.providerPreset,
+    smtpHost: mail.smtpHost,
+    smtpPort: mail.smtpPort,
+    smtpSecurity: mail.smtpSecurity,
+    imapHost: mail.imapHost,
+    imapPort: mail.imapPort,
+    imapMailbox: "INBOX",
+    hasUsername: Boolean(mail.username),
+    hasFromAddress: Boolean(mail.fromAddress),
+    hasPassword: mail.hasPassword,
+    hasImapPassword: mail.hasImapPassword,
+    passwordSource,
+    aliasStrategy: mail.aliasStrategy,
+    hasAliasDomain: Boolean(mail.aliasDomain),
+    hasAliasPrefix: Boolean(savedMail?.aliasPrefix || readAppEnv("MAIL_ALIAS_PREFIX", env)),
+    aliasFormatExample: describeAliasFormatExample(mail.aliasStrategy),
+    maxEmailsPerDay: mail.maxEmailsPerDay,
+    confirmLinksAutomatically: mail.confirmLinksAutomatically,
+    smtpConfigured: mail.smtpConfigured,
+    imapConfigured: mail.imapConfigured,
+    ...(setupWriteEnabled
+      ? {}
+      : {
+          setupHint:
+            "Set ABROGARE_MCP_ALLOW_SETUP=1 to enable reference-only email setup via abrogare_configure_email_transport.",
+        }),
+    ...(dnsCheck ? { dnsCheck } : {}),
+  };
+}
+
+function extractDomainFromEmail(email: string | undefined | null): string | null {
+  if (!email) return null;
+  const at = email.lastIndexOf("@");
+  if (at <= 0 || at === email.length - 1) return null;
+  return email.slice(at + 1).trim().toLowerCase() || null;
+}
+
 /**
  * Constructs a fresh, Tier 1 strictly PII-free Abrogare `McpServer`.
  * For HTTP Streamable transports, callers MUST invoke this per request so no
@@ -188,6 +351,10 @@ export function createAbrogareMcpServer(deps: AbrogareMcpDeps): McpServer {
   const getNow = deps.now ?? (() => new Date());
   const env = deps.env ?? process.env;
   const throttler = deps.throttler ?? new BrokerThrottler({ now: () => getNow().getTime() });
+  const checkEmailDnsFn = deps.checkEmailDnsFn ?? checkEmailDomainDns;
+  const testSmtpFn = deps.testSmtpFn ?? testSmtpConnection;
+  const testImapFn = deps.testImapFn ?? testImapConnection;
+  const fetchBwsSecretFn = deps.fetchBwsSecretFn ?? fetchBwsSecretValue;
 
   // 1. abrogare_list_brokers (zero PII; works locked or unlocked)
   server.registerTool(
@@ -877,6 +1044,410 @@ export function createAbrogareMcpServer(deps: AbrogareMcpDeps): McpServer {
       return safePayloadResult(digest, household);
     },
   );
+
+  // 8. abrogare_get_email_setup_status (zero-PII transport posture + optional DNS readiness check)
+  server.registerTool(
+    "abrogare_get_email_setup_status",
+    {
+      title: "Get Email Transport Setup Status",
+      description:
+        "Returns strictly non-PII SMTP/IMAP transport readiness (provider preset, hosts/ports, TLS mode, alias strategy, credential-presence flags, passwordSource) and an optional live MX/SPF/DKIM/DMARC DNS check without exposing email addresses, domains, or passwords.",
+      inputSchema: z
+        .object({
+          checkDns: z
+            .boolean()
+            .optional()
+            .default(false)
+            .describe("When true, runs a live MX/SPF/DKIM/DMARC check for the configured or specified domain."),
+          domain: z
+            .string()
+            .max(255)
+            .optional()
+            .describe("Optional public domain to check when checkDns=true (defaults to configured email domain; never echoed back)."),
+          providerPreset: z
+            .enum(["purelymail", "migadu", "fastmail", "custom"])
+            .optional()
+            .describe("Optional provider preset override for DNS expectation checks."),
+        })
+        .strict(),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async ({ checkDns, domain, providerPreset }) => {
+      const ctx = deps.getUnlockedContext();
+      const household = ctx ? await ctx.store.load() : null;
+      const runtime = resolveEmailTransportRuntimeConfig(household?.settings, env);
+      const effective = resolveEffectiveSettings(household?.settings, env);
+
+      let dnsCheck: EmailDnsReadinessResult | { checked: false; reason: string } | undefined;
+      if (checkDns) {
+        const targetDomain =
+          domain?.trim() ||
+          runtime.aliasDomain ||
+          extractDomainFromEmail(runtime.fromAddress) ||
+          extractDomainFromEmail(effective.emailTransport.username);
+        if (!targetDomain) {
+          dnsCheck = { checked: false, reason: "no_domain_configured" };
+        } else {
+          try {
+            dnsCheck = await checkEmailDnsFn({
+              domain: targetDomain,
+              providerPreset: providerPreset ?? effective.emailTransport.providerPreset,
+            });
+          } catch (err) {
+            return errorResult(
+              "invalid_domain",
+              err instanceof Error ? err.message : "Invalid email domain.",
+            );
+          }
+        }
+      }
+
+      const payload = buildEmailSetupStatusPayload(household, ctx !== null, env, dnsCheck);
+      return safePayloadResult(payload, household);
+    },
+  );
+
+  // 9. abrogare_test_email_transport (read-only live SMTP/IMAPS handshake check; zero PII)
+  server.registerTool(
+    "abrogare_test_email_transport",
+    {
+      title: "Test Configured Email Transport (SMTP / IMAP)",
+      description:
+        "Runs live TLS-enforced SMTP and/or IMAPS connection verification against Abrogare's configured email transport without mutating settings. Sanitizes server errors to guarantee zero PII or credential leakage.",
+      inputSchema: z
+        .object({
+          target: z
+            .enum(["smtp", "imap", "both"])
+            .optional()
+            .default("both")
+            .describe("Which transport handshake to verify: smtp, imap, or both."),
+        })
+        .strict(),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async ({ target }) => {
+      const ctx = deps.getUnlockedContext();
+      if (!ctx) {
+        return errorResult("vault_locked", "Household vault is locked; unlock Abrogare first.");
+      }
+      const household = await ctx.store.load();
+      const runtime = resolveEmailTransportRuntimeConfig(household.settings, env);
+      const extraSecrets = [
+        runtime.smtp?.username,
+        runtime.imap?.username,
+        runtime.fromAddress,
+        runtime.aliasDomain,
+      ];
+      const credentials = [runtime.smtp?.password, runtime.imap?.password];
+
+      let smtpResult:
+        | { configured: boolean; ok: boolean; host?: string; port?: number; error?: string }
+        | undefined;
+      let imapResult:
+        | {
+            configured: boolean;
+            ok: boolean;
+            host?: string;
+            port?: number;
+            mailbox?: string;
+            error?: string;
+          }
+        | undefined;
+
+      if (target === "smtp" || target === "both") {
+        if (!runtime.smtpConfigured || !runtime.smtp) {
+          smtpResult = { configured: false, ok: false, error: "SMTP is not fully configured." };
+        } else {
+          try {
+            const res = await testSmtpFn(runtime.smtp);
+            smtpResult = { configured: true, ok: true, host: res.host, port: res.port };
+          } catch (err) {
+            smtpResult = {
+              configured: true,
+              ok: false,
+              host: runtime.smtp.host,
+              port: runtime.smtp.port,
+              error: scrubMailTransportError(
+                err instanceof Error ? err.message : String(err),
+                household,
+                extraSecrets,
+                credentials,
+              ),
+            };
+          }
+        }
+      }
+
+      if (target === "imap" || target === "both") {
+        if (!runtime.imapConfigured || !runtime.imap) {
+          imapResult = { configured: false, ok: false, error: "IMAP is not fully configured." };
+        } else {
+          const mailbox = runtime.imap.mailbox ?? "INBOX";
+          try {
+            const res = await testImapFn(runtime.imap);
+            imapResult = {
+              configured: true,
+              ok: true,
+              host: res.host,
+              port: res.port,
+              mailbox: res.mailbox,
+            };
+          } catch (err) {
+            imapResult = {
+              configured: true,
+              ok: false,
+              host: runtime.imap.host,
+              port: runtime.imap.port,
+              mailbox,
+              error: scrubMailTransportError(
+                err instanceof Error ? err.message : String(err),
+                household,
+                extraSecrets,
+                credentials,
+              ),
+            };
+          }
+        }
+      }
+
+      const ok =
+        (smtpResult ? smtpResult.ok : true) && (imapResult ? imapResult.ok : true);
+
+      return safePayloadResult(
+        {
+          ok,
+          target,
+          ...(smtpResult ? { smtp: smtpResult } : {}),
+          ...(imapResult ? { imap: imapResult } : {}),
+        },
+        household,
+      );
+    },
+  );
+
+  // 10. Opt-in: abrogare_configure_email_transport (registered ONLY when ABROGARE_MCP_ALLOW_SETUP=1)
+  if (isMcpSetupEnabled(env)) {
+    server.registerTool(
+      "abrogare_configure_email_transport",
+      {
+        title: "Configure Email Transport (Reference-Only Credentials)",
+        description:
+          "Opt-in setup tool (requires ABROGARE_MCP_ALLOW_SETUP=1) that writes SMTP/IMAP transport settings into the encrypted household vault. Rejects raw plaintext passwords — bind the App Password strictly by reference via passwordSource='env' (ABROGARE_SMTP_PASSWORD) or passwordSource='bws' + bwsSecretId (Bitwarden Secrets Manager UUID).",
+        inputSchema: z
+          .object({
+            providerPreset: z.enum(["purelymail", "migadu", "fastmail", "custom"]).optional(),
+            smtpHost: z.string().max(255).nullable().optional(),
+            smtpPort: z.number().int().min(1).max(65535).nullable().optional(),
+            smtpSecurity: z.enum(["tls", "starttls"]).nullable().optional(),
+            imapHost: z.string().max(255).nullable().optional(),
+            imapPort: z.number().int().min(1).max(65535).nullable().optional(),
+            username: z.string().max(255).nullable().optional(),
+            fromAddress: z.string().max(255).nullable().optional(),
+            aliasStrategy: z
+              .enum(["none", "plus_subaddress", "symbolic_subaddress", "domain_prefix"])
+              .optional(),
+            aliasDomain: z.string().max(255).nullable().optional(),
+            aliasPrefix: z.string().max(32).nullable().optional(),
+            maxEmailsPerDay: z.number().int().min(1).max(500).optional(),
+            confirmLinksAutomatically: z.boolean().optional(),
+            passwordSource: z
+              .enum(["keep", "env", "bws", "clear"])
+              .optional()
+              .default("keep")
+              .describe(
+                "How to bind the App Password without passing secrets in chat: keep (unchanged), env (require ABROGARE_SMTP_PASSWORD at runtime), bws (fetch UUID from Bitwarden Secrets Manager into vault), or clear.",
+              ),
+            bwsSecretId: z
+              .string()
+              .max(64)
+              .optional()
+              .describe("Strict UUID of the Bitwarden Secrets Manager secret when passwordSource='bws'."),
+            imapBwsSecretId: z
+              .string()
+              .max(64)
+              .optional()
+              .describe("Optional strict UUID for a separate IMAP App Password when passwordSource='bws'."),
+          })
+          .strict(),
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      async (args) => {
+        if (!isMcpSetupEnabled(env)) {
+          return errorResult(
+            "setup_not_enabled",
+            "MCP email setup is disabled. Set ABROGARE_MCP_ALLOW_SETUP=1 to enable it.",
+          );
+        }
+        const ctx = deps.getUnlockedContext();
+        if (!ctx) {
+          return errorResult("vault_locked", "Household vault is locked; unlock Abrogare first.");
+        }
+
+        // Resolve password binding BEFORE mutating the store (fail closed, zero partial writes).
+        let boundPassword: string | null | undefined = undefined;
+        let boundImapPassword: string | null | undefined = undefined;
+
+        if (args.passwordSource === "clear") {
+          boundPassword = null;
+          boundImapPassword = null;
+        } else if (args.passwordSource === "env") {
+          if (!readAppEnv("SMTP_PASSWORD", env)?.trim()) {
+            return errorResult(
+              "env_password_missing",
+              "ABROGARE_SMTP_PASSWORD is not set in the MCP process environment.",
+            );
+          }
+          // Keep runtime env as the single source of truth; do not duplicate plaintext into vault.
+          boundPassword = null;
+          boundImapPassword = null;
+        } else if (args.passwordSource === "bws") {
+          if (!args.bwsSecretId || !isValidBwsSecretId(args.bwsSecretId)) {
+            return errorResult(
+              "invalid_bws_secret_id",
+              "passwordSource='bws' requires bwsSecretId as a valid UUID.",
+            );
+          }
+          if (args.imapBwsSecretId && !isValidBwsSecretId(args.imapBwsSecretId)) {
+            return errorResult(
+              "invalid_bws_secret_id",
+              "imapBwsSecretId must be a valid UUID.",
+            );
+          }
+          if (!env.BWS_ACCESS_TOKEN?.trim()) {
+            return errorResult(
+              "bws_token_missing",
+              "BWS_ACCESS_TOKEN environment variable is required for passwordSource='bws'.",
+            );
+          }
+          try {
+            boundPassword = await fetchBwsSecretFn(args.bwsSecretId, { env });
+            if (args.imapBwsSecretId) {
+              boundImapPassword = await fetchBwsSecretFn(args.imapBwsSecretId, { env });
+            }
+          } catch (err) {
+            if (err instanceof BwsSecretFetchError) {
+              return errorResult(err.code, err.message);
+            }
+            return errorResult(
+              "bws_fetch_failed",
+              "Failed to retrieve App Password from Bitwarden Secrets Manager.",
+            );
+          }
+        }
+
+        const preset =
+          args.providerPreset && args.providerPreset !== "custom"
+            ? MAIL_PROVIDER_PRESETS[args.providerPreset]
+            : null;
+
+        const patch: EmailTransportSettingsPatch = {
+          ...(args.providerPreset !== undefined ? { providerPreset: args.providerPreset } : {}),
+          ...(args.smtpHost !== undefined
+            ? { smtpHost: args.smtpHost }
+            : preset
+              ? { smtpHost: preset.smtpHost }
+              : {}),
+          ...(args.smtpPort !== undefined
+            ? { smtpPort: args.smtpPort }
+            : preset
+              ? { smtpPort: preset.smtpPort }
+              : {}),
+          ...(args.smtpSecurity !== undefined
+            ? { smtpSecurity: args.smtpSecurity }
+            : preset
+              ? { smtpSecurity: preset.smtpSecurity }
+              : {}),
+          ...(args.imapHost !== undefined
+            ? { imapHost: args.imapHost }
+            : preset
+              ? { imapHost: preset.imapHost }
+              : {}),
+          ...(args.imapPort !== undefined
+            ? { imapPort: args.imapPort }
+            : preset
+              ? { imapPort: preset.imapPort }
+              : {}),
+          ...(args.username !== undefined ? { username: args.username } : {}),
+          ...(args.fromAddress !== undefined ? { fromAddress: args.fromAddress } : {}),
+          ...(args.aliasStrategy !== undefined
+            ? { aliasStrategy: args.aliasStrategy }
+            : preset
+              ? { aliasStrategy: preset.defaultAliasStrategy }
+              : {}),
+          ...(args.aliasDomain !== undefined ? { aliasDomain: args.aliasDomain } : {}),
+          ...(args.aliasPrefix !== undefined ? { aliasPrefix: args.aliasPrefix } : {}),
+          ...(args.maxEmailsPerDay !== undefined
+            ? { maxEmailsPerDay: args.maxEmailsPerDay }
+            : preset
+              ? { maxEmailsPerDay: preset.recommendedMaxEmailsPerDay }
+              : {}),
+          ...(args.confirmLinksAutomatically !== undefined
+            ? { confirmLinksAutomatically: args.confirmLinksAutomatically }
+            : {}),
+          ...(boundPassword !== undefined ? { password: boundPassword } : {}),
+          ...(boundImapPassword !== undefined ? { imapPassword: boundImapPassword } : {}),
+        };
+
+        try {
+          await updateHouseholdSettings(ctx.store, { emailTransport: patch });
+        } catch (err) {
+          return errorResult(
+            "invalid_settings",
+            scrubMailTransportError(
+              err instanceof Error ? err.message : String(err),
+              null,
+              [args.username, args.fromAddress, args.aliasDomain],
+              [boundPassword, boundImapPassword],
+            ),
+          );
+        }
+
+        const updatedHousehold = await ctx.store.load();
+        const statusPayload = buildEmailSetupStatusPayload(updatedHousehold, true, env);
+
+        const logger = new JsonlRunLogger(ctx.logPath);
+        await logger
+          .record({
+            personId: "system",
+            result: {
+              broker: "email-transport",
+              status: "submitted",
+              timestamp: getNow().toISOString(),
+              evidence: {
+                method: "email",
+                transport: "mcp_setup",
+                status: statusPayload.smtpConfigured ? "configured" : "partial",
+                reasonCode: statusPayload.passwordSource,
+              },
+            },
+          })
+          .catch(() => undefined);
+
+        return safePayloadResult(
+          {
+            configured: statusPayload.smtpConfigured || statusPayload.imapConfigured,
+            ...statusPayload,
+          },
+          updatedHousehold,
+        );
+      },
+    );
+  }
 
   return server;
 }

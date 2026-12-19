@@ -61,6 +61,8 @@ export * from "./email/cppa-compliance.js";
 export * from "./email/letter-generator.js";
 export * from "./email/reply-classifier.js";
 export * from "./email/aliases.js";
+export * from "./email/dns-check.js";
+export * from "./email/bws-secret.js";
 export * from "./email/smtp-transport.js";
 export * from "./email/imap-transport.js";
 export * from "./email/email-service.js";

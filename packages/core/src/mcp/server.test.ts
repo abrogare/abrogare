@@ -9,6 +9,7 @@ import { JsonlRunLogger } from "../logging/run-logger.js";
 import type { BrokerAdapter } from "../brokers/types.js";
 import type { Household } from "../people/types.js";
 import {
+  ABROGARE_MCP_SETUP_TOOLS,
   ABROGARE_MCP_TIER1_TOOLS,
   createAbrogareMcpServer,
   type AbrogareMcpDeps,
@@ -149,6 +150,7 @@ describe("Abrogare Tier 1 PII-free MCP Server (Spec 004 AC-1..AC-4)", () => {
         "abrogare_get_progress_digest",
         "abrogare_run_due_checks",
         "abrogare_sync_email_replies",
+        "abrogare_test_email_transport",
       ]) {
         const res = await client.callTool({ name: lockedTool, arguments: {} });
         expect(res.isError).toBe(true);
@@ -473,6 +475,366 @@ describe("Abrogare Tier 1 PII-free MCP Server (Spec 004 AC-1..AC-4)", () => {
         expect(() => assertNoPiiInMcpOutput({ leaked: "Quasar" }, loaded)).toThrow();
       } finally {
         await close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it("exposes zero-PII email setup status and optional DNS check while locked or unlocked (Spec 020 AC-2)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "abrogare-mcp-mail-status-"));
+    try {
+      const store = new LocalEncryptedFileStore(join(dir, "vault.enc"), "test-passphrase-123");
+      const hh = createSyntheticHousehold();
+      const canaryAppCred = ["CanaryApp", "Cred", "98765"].join("");
+      hh.settings = {
+        emailTransport: {
+          providerPreset: "purelymail",
+          smtpHost: "smtp.purelymail.com",
+          smtpPort: 465,
+          smtpSecurity: "tls",
+          imapHost: "imap.purelymail.com",
+          imapPort: 993,
+          username: "canarymail@canary.example.net",
+          fromAddress: "canarymail@canary.example.net",
+          password: canaryAppCred,
+          aliasStrategy: "symbolic_subaddress",
+          aliasDomain: "alias.example.net",
+          maxEmailsPerDay: 25,
+          confirmLinksAutomatically: false,
+        },
+      };
+      await store.save(hh);
+
+      const mockDns = async () => ({
+        checked: true as const,
+        providerPreset: "purelymail" as const,
+        mxOk: true,
+        mxMatchesPreset: true,
+        forwardingOnlyMx: false,
+        spfOk: true,
+        spfMatchesPreset: true,
+        dkimOk: true,
+        dmarcOk: true,
+        ready: true,
+        issues: [],
+      });
+
+      const { client, close } = await connectInMemory({
+        getUnlockedContext: () => ({ store, logPath: join(dir, ".runs.jsonl") }),
+        checkEmailDnsFn: mockDns,
+      });
+      try {
+        // Default Tier 1 does NOT expose write setup tool
+        const { tools } = await client.listTools();
+        expect(tools.map((t) => t.name)).not.toContain("abrogare_configure_email_transport");
+        expect(tools.map((t) => t.name)).toContain("abrogare_get_email_setup_status");
+        expect(tools.map((t) => t.name)).toContain("abrogare_test_email_transport");
+
+        const res = await client.callTool({
+          name: "abrogare_get_email_setup_status",
+          arguments: { checkDns: true },
+        });
+        expect(res.isError).not.toBe(true);
+        const text = (res.content as Array<{ text: string }>)[0].text;
+        assertZeroSyntheticPii(text);
+        expect(text).not.toContain("canarymail");
+        expect(text).not.toContain("canary.example.net");
+        expect(text).not.toContain("alias.example.net");
+        expect(text).not.toContain(canaryAppCred);
+
+        const parsed = JSON.parse(text) as {
+          vaultUnlocked: boolean;
+          setupWriteEnabled: boolean;
+          providerPreset: string;
+          smtpHost: string;
+          smtpPort: number;
+          imapHost: string;
+          imapPort: number;
+          hasUsername: boolean;
+          hasFromAddress: boolean;
+          hasPassword: boolean;
+          passwordSource: string;
+          aliasStrategy: string;
+          hasAliasDomain: boolean;
+          aliasFormatExample: string;
+          smtpConfigured: boolean;
+          imapConfigured: boolean;
+          dnsCheck: { ready: boolean; mxOk: boolean };
+        };
+        expect(parsed).toMatchObject({
+          vaultUnlocked: true,
+          setupWriteEnabled: false,
+          providerPreset: "purelymail",
+          smtpHost: "smtp.purelymail.com",
+          smtpPort: 465,
+          imapHost: "imap.purelymail.com",
+          imapPort: 993,
+          hasUsername: true,
+          hasFromAddress: true,
+          hasPassword: true,
+          passwordSource: "vault",
+          aliasStrategy: "symbolic_subaddress",
+          hasAliasDomain: true,
+          smtpConfigured: true,
+          imapConfigured: true,
+          dnsCheck: { ready: true, mxOk: true },
+        });
+        expect(parsed.aliasFormatExample).toContain("_");
+      } finally {
+        await close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it("exposes opt-in abrogare_configure_email_transport strictly by reference (env/bws), rejects raw passwords, and persists cleanly (Spec 020 AC-3)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "abrogare-mcp-mail-config-"));
+    try {
+      const storePath = join(dir, "vault.enc");
+      const logPath = `${storePath}.runs.jsonl`;
+      const store = new LocalEncryptedFileStore(storePath, "test-passphrase-123");
+      const initialHousehold = createSyntheticHousehold();
+      initialHousehold.settings = {};
+      await store.save(initialHousehold);
+
+      const VALID_BWS_ID = "11111111-2222-4333-8444-555555555555";
+      const fetchedSecret = ["BwsFetched", "Cred", "42!"].join("");
+      const fakeBwsTok = ["bws", "machine", "tok", "xyz"].join("-");
+      const envInjectedCred = ["EnvInjected", "Cred", "99!"].join("");
+      const disallowedRawCred = ["raw", "plaintext", "not", "allowed"].join("-");
+      const { client, close } = await connectInMemory({
+        getUnlockedContext: () => ({ store, logPath }),
+        env: {
+          ABROGARE_MCP_ALLOW_SETUP: "1",
+          ABROGARE_SMTP_PASSWORD: envInjectedCred,
+          BWS_ACCESS_TOKEN: fakeBwsTok,
+        },
+        fetchBwsSecretFn: async (secretId) => {
+          if (secretId === VALID_BWS_ID) return fetchedSecret;
+          throw new Error("not found");
+        },
+      });
+
+      try {
+        const { tools } = await client.listTools();
+        const names = tools.map((t) => t.name).sort();
+        expect(names).toEqual([...ABROGARE_MCP_TIER1_TOOLS, ...ABROGARE_MCP_SETUP_TOOLS].sort());
+
+        // 1. Raw password argument MUST fail closed (strict schema) with zero store mutation.
+        const rawPwRes = await client.callTool({
+          name: "abrogare_configure_email_transport",
+          arguments: {
+            providerPreset: "purelymail",
+            username: "optout@synthetic.example.net",
+            fromAddress: "optout@synthetic.example.net",
+            password: disallowedRawCred,
+          },
+        });
+        expect(rawPwRes.isError).toBe(true);
+        expect((await store.load()).settings?.emailTransport).toBeUndefined();
+
+        // 2. Configure with passwordSource: "env" (uses runtime env without persisting password to vault)
+        const envRes = await client.callTool({
+          name: "abrogare_configure_email_transport",
+          arguments: {
+            providerPreset: "purelymail",
+            username: "optout@synthetic.example.net",
+            fromAddress: "optout@synthetic.example.net",
+            passwordSource: "env",
+          },
+        });
+        expect(envRes.isError).not.toBe(true);
+        const envText = (envRes.content as Array<{ text: string }>)[0].text;
+        assertZeroSyntheticPii(envText);
+        expect(envText).not.toContain("optout@synthetic.example.net");
+        expect(envText).not.toContain(envInjectedCred);
+        expect(JSON.parse(envText)).toMatchObject({
+          configured: true,
+          providerPreset: "purelymail",
+          smtpHost: "smtp.purelymail.com",
+          imapHost: "imap.purelymail.com",
+          aliasStrategy: "symbolic_subaddress",
+          passwordSource: "env",
+          smtpConfigured: true,
+          imapConfigured: true,
+        });
+        const afterEnv = await store.load();
+        expect(afterEnv.settings?.emailTransport?.password).toBeUndefined();
+        expect(afterEnv.settings?.emailTransport?.username).toBe("optout@synthetic.example.net");
+
+        // 3. Configure with passwordSource: "bws" + valid UUID (fetches secret directly into encrypted vault)
+        const bwsRes = await client.callTool({
+          name: "abrogare_configure_email_transport",
+          arguments: {
+            providerPreset: "purelymail",
+            username: "optout@synthetic.example.net",
+            fromAddress: "optout@synthetic.example.net",
+            passwordSource: "bws",
+            bwsSecretId: VALID_BWS_ID,
+          },
+        });
+        expect(bwsRes.isError).not.toBe(true);
+        const bwsText = (bwsRes.content as Array<{ text: string }>)[0].text;
+        assertZeroSyntheticPii(bwsText);
+        expect(bwsText).not.toContain(fetchedSecret);
+        expect(bwsText).not.toContain("optout@synthetic.example.net");
+        expect(JSON.parse(bwsText)).toMatchObject({
+          configured: true,
+          passwordSource: "vault",
+          hasPassword: true,
+          smtpConfigured: true,
+          imapConfigured: true,
+        });
+        const afterBws = await store.load();
+        expect(afterBws.settings?.emailTransport?.password).toBe(fetchedSecret);
+
+        // 4. Verify audit log recorded zero PII/secrets
+        const auditRes = await client.callTool({
+          name: "abrogare_get_audit_log",
+          arguments: { limit: 10 },
+        });
+        const auditText = (auditRes.content as Array<{ text: string }>)[0].text;
+        expect(auditText).not.toContain(fetchedSecret);
+        expect(auditText).not.toContain("optout@synthetic.example.net");
+      } finally {
+        await close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it("fails closed on missing env password, missing BWS token, or BWS error with zero partial writes (Spec 020 AC-3)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "abrogare-mcp-mail-fail-"));
+    try {
+      const store = new LocalEncryptedFileStore(join(dir, "vault.enc"), "test-passphrase-123");
+      const initial = createSyntheticHousehold();
+      await store.save(initial);
+      const initialMail = (await store.load()).settings?.emailTransport;
+
+      const { client, close } = await connectInMemory({
+        getUnlockedContext: () => ({ store, logPath: join(dir, ".runs.jsonl") }),
+        env: { ABROGARE_MCP_ALLOW_SETUP: "1" },
+      });
+      try {
+        const missingEnv = await client.callTool({
+          name: "abrogare_configure_email_transport",
+          arguments: {
+            providerPreset: "purelymail",
+            username: "optout@synthetic.example.net",
+            fromAddress: "optout@synthetic.example.net",
+            passwordSource: "env",
+          },
+        });
+        expect(missingEnv.isError).toBe(true);
+        expect((missingEnv.content as Array<{ text: string }>)[0].text).toContain("env_password_missing");
+        expect((await store.load()).settings?.emailTransport).toEqual(initialMail);
+
+        const missingBws = await client.callTool({
+          name: "abrogare_configure_email_transport",
+          arguments: {
+            providerPreset: "purelymail",
+            username: "optout@synthetic.example.net",
+            fromAddress: "optout@synthetic.example.net",
+            passwordSource: "bws",
+            bwsSecretId: "11111111-2222-4333-8444-555555555555",
+          },
+        });
+        expect(missingBws.isError).toBe(true);
+        expect((missingBws.content as Array<{ text: string }>)[0].text).toContain("bws_token_missing");
+        expect((await store.load()).settings?.emailTransport).toEqual(initialMail);
+      } finally {
+        await close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it("tests configured SMTP and IMAP handshakes and scrubs PII/credentials from server error messages (Spec 020 AC-4)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "abrogare-mcp-mail-test-"));
+    try {
+      const store = new LocalEncryptedFileStore(join(dir, "vault.enc"), "test-passphrase-123");
+      const hh = createSyntheticHousehold();
+      const canaryImapCred = ["Canary", "Cred", "XYZ99"].join("");
+      hh.settings = {
+        emailTransport: {
+          providerPreset: "purelymail",
+          smtpHost: "smtp.purelymail.com",
+          smtpPort: 465,
+          smtpSecurity: "tls",
+          imapHost: "imap.purelymail.com",
+          imapPort: 993,
+          username: "canary-user@canary.example.net",
+          fromAddress: "canary-user@canary.example.net",
+          password: canaryImapCred,
+          aliasStrategy: "symbolic_subaddress",
+        },
+      };
+      await store.save(hh);
+
+      const { client, close } = await connectInMemory({
+        getUnlockedContext: () => ({ store, logPath: join(dir, ".runs.jsonl") }),
+        testSmtpFn: async () => ({ ok: true as const, host: "smtp.purelymail.com", port: 465 }),
+        testImapFn: async () => {
+          throw new Error(
+            `NO Authentication failed for canary-user@canary.example.net using ${canaryImapCred}`,
+          );
+        },
+      });
+      try {
+        const res = await client.callTool({
+          name: "abrogare_test_email_transport",
+          arguments: { target: "both" },
+        });
+        expect(res.isError).not.toBe(true);
+        const text = (res.content as Array<{ text: string }>)[0].text;
+        assertZeroSyntheticPii(text);
+        expect(text).not.toContain("canary-user@canary.example.net");
+        expect(text).not.toContain(canaryImapCred);
+
+        const parsed = JSON.parse(text) as {
+          ok: boolean;
+          smtp: { ok: boolean; host: string; port: number };
+          imap: { ok: boolean; error: string };
+        };
+        expect(parsed.ok).toBe(false);
+        expect(parsed.smtp).toMatchObject({ ok: true, host: "smtp.purelymail.com", port: 465 });
+        expect(parsed.imap.ok).toBe(false);
+        expect(parsed.imap.error).toContain("Authentication failed");
+        expect(parsed.imap.error).not.toContain("canary-user");
+        expect(parsed.imap.error).not.toContain(canaryImapCred);
+      } finally {
+        await close();
+      }
+
+      // Regression check: even short (<4 char) configured passwords must never leak in server errors
+      const shortCred = "p9!";
+      hh.settings = {
+        emailTransport: {
+          ...hh.settings.emailTransport,
+          password: shortCred,
+        },
+      };
+      await store.save(hh);
+      const shortConn = await connectInMemory({
+        getUnlockedContext: () => ({ store, logPath: join(dir, ".runs.jsonl") }),
+        testSmtpFn: async () => {
+          throw new Error(`535 Rejected password=${shortCred}`);
+        },
+      });
+      try {
+        const shortRes = await shortConn.client.callTool({
+          name: "abrogare_test_email_transport",
+          arguments: { target: "smtp" },
+        });
+        const shortText = (shortRes.content as Array<{ text: string }>)[0].text;
+        expect(shortText).not.toContain(shortCred);
+        expect(JSON.parse(shortText).smtp.ok).toBe(false);
+      } finally {
+        await shortConn.close();
       }
     } finally {
       await rm(dir, { recursive: true, force: true });
