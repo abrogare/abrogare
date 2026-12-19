@@ -1446,14 +1446,17 @@
             </div>
           </section>
 
-          <section class="settings-section">
-            <div class="field-label-row">
-              <h3 class="settings-section-title">Automated Email Transport (SMTP / IMAP)</h3>
-              <span id="setting-source-email" class="badge badge-xs badge-muted">default</span>
+          <section id="settings-email-card" class="settings-card settings-section">
+            <div class="settings-card-head">
+              <div class="field-label-row">
+                <h3 class="settings-section-title">Automated Email Transport (SMTP / IMAP)</h3>
+                <span id="setting-source-email" class="badge badge-xs badge-muted">default</span>
+              </div>
+              <p class="field-hint">
+                Optional: send removal letters over TLS-enforced SMTP and poll replies read-only over IMAPS. Credentials stay inside your encrypted vault and are never returned to the browser.
+                <a href="https://github.com/abrogare/abrogare/blob/main/docs/EMAIL_SETUP.md" target="_blank" rel="noopener noreferrer">Setup guide</a>
+              </p>
             </div>
-            <p class="field-hint">
-              Optional: send removal letters over TLS-enforced SMTP and poll replies read-only over IMAPS. Credentials stay inside your encrypted vault and are never returned to the browser.
-            </p>
 
             <div class="grid-2">
               <div class="field">
@@ -1516,31 +1519,53 @@
               <span id="setting-mail-password-hint" class="field-hint">Not saved yet. Use a revocable scoped App Password, never your master login password.</span>
             </div>
 
-            <div class="grid-2">
-              <div class="field">
-                <label for="setting-mail-alias-strategy">Per-Broker Alias Strategy</label>
-                <select id="setting-mail-alias-strategy">
-                  <option value="none">None (single address)</option>
-                  <option value="symbolic_subaddress">Symbolic subaddress (user_broker@domain)</option>
-                  <option value="plus_subaddress">Plus subaddress (user+broker@domain)</option>
-                  <option value="domain_prefix">Domain prefix (prefix-broker@aliasDomain)</option>
-                </select>
+            <div class="field">
+              <div class="field-label-row">
+                <span class="field-label-group">
+                  <label for="setting-mail-alias-strategy">Per-Broker Alias Strategy</label>
+                  <button type="button" class="info-tip" aria-label="Per-broker alias strategy help" data-tooltip="Sends each broker a unique reply address so you can tell which broker replied or leaked your email. Purelymail: Symbolic subaddress (user_broker@domain). Migadu/Fastmail: Plus subaddress (user+broker@domain). Catch-all custom domain: Domain prefix.">?</button>
+                </span>
               </div>
-              <div class="field">
-                <label for="setting-mail-alias-domain">Alias Domain / Prefix (optional)</label>
-                <div class="settings-number-row">
-                  <input id="setting-mail-alias-prefix" type="text" placeholder="optout" aria-label="Alias prefix" autocomplete="off" spellcheck="false">
-                  <input id="setting-mail-alias-domain" type="text" placeholder="privacy.yourdomain.com" aria-label="Alias domain" autocomplete="off" spellcheck="false">
+              <select id="setting-mail-alias-strategy">
+                <option value="symbolic_subaddress">Symbolic subaddress — user_broker@domain (best for Purelymail)</option>
+                <option value="plus_subaddress">Plus subaddress — user+broker@domain (Migadu / Fastmail)</option>
+                <option value="domain_prefix">Domain prefix — prefix-broker@domain (catch-all routing)</option>
+                <option value="none">None — reuse Base From address</option>
+              </select>
+              <div id="email-alias-preview" class="email-alias-preview" aria-live="polite"></div>
+              <span id="email-alias-strategy-hint" class="field-hint"></span>
+            </div>
+
+            <div id="setting-mail-alias-overrides" class="grid-2">
+              <div id="setting-mail-alias-prefix-wrap" class="field" hidden>
+                <div class="field-label-row">
+                  <span class="field-label-group">
+                    <label for="setting-mail-alias-prefix">Alias Prefix</label>
+                    <button type="button" class="info-tip" aria-label="Alias prefix help" data-tooltip="Prefix placed before each broker name when using Domain prefix (e.g. 'optout' creates optout-spokeo@example.net). Only applies to Domain prefix.">?</button>
+                  </span>
                 </div>
+                <input id="setting-mail-alias-prefix" type="text" placeholder="optout" aria-label="Alias prefix" autocomplete="off" spellcheck="false">
+              </div>
+              <div id="setting-mail-alias-domain-wrap" class="field">
+                <div class="field-label-row">
+                  <span class="field-label-group">
+                    <label for="setting-mail-alias-domain">Alias Domain (optional override)</label>
+                    <button type="button" class="info-tip" aria-label="Alias domain override help" data-tooltip="Leave blank to reuse the domain from your Base From Address. Only set this if aliases should use a separate custom domain or catch-all subdomain.">?</button>
+                  </span>
+                </div>
+                <input id="setting-mail-alias-domain" type="text" placeholder="Leave blank to use Base From domain" aria-label="Alias domain" autocomplete="off" spellcheck="false">
               </div>
             </div>
 
             <div class="settings-toggle-row">
               <div class="toggle-copy">
                 <div class="field-label-row">
-                  <label class="toggle-title" for="setting-mail-auto-confirm">Auto-Confirm Domain-Verified Links (Opt-In)</label>
+                  <span class="field-label-group">
+                    <label class="toggle-title" for="setting-mail-auto-confirm">Auto-Confirm Domain-Verified Links (Opt-In)</label>
+                    <button type="button" class="info-tip" aria-label="Auto-confirm links help" data-tooltip="Many brokers email a 'click to confirm opt-out' link. Leave OFF while testing: Abrogare shows confirmation links in your Inbox for manual review. Turn ON later to click them automatically only when the link host strictly matches the broker's verified domain.">?</button>
+                  </span>
                 </div>
-                <span class="field-hint">Off by default (fail-closed). When enabled, IMAPS reply sync automatically visits domain-verified broker confirmation links in headless Playwright and rejects redirects to untrusted domains.</span>
+                <span class="field-hint">Off by default (recommended while testing). When off, confirmation links from broker replies appear in Abrogare for one-click review; when on, Abrogare auto-visits links only if the host strictly matches the broker's verified domain.</span>
               </div>
               <input id="setting-mail-auto-confirm" type="checkbox" role="switch" class="toggle-switch">
             </div>
@@ -1548,7 +1573,9 @@
             <div class="settings-test-row">
               <button id="test-smtp-button" type="button" class="btn btn-secondary btn-sm">Test SMTP</button>
               <button id="test-imap-button" type="button" class="btn btn-secondary btn-sm">Test IMAP</button>
+              <span class="field-hint">Tests your current draft below — click <strong>Save Settings</strong> afterward to persist.</span>
             </div>
+            <div id="email-test-feedback" class="callout" role="status" aria-live="polite" hidden></div>
           </section>
         </div>
 

@@ -1908,6 +1908,35 @@ input:focus, textarea:focus, select:focus {
   align-items: center;
 }
 
+.settings-test-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+}
+
+.email-alias-preview {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.35rem;
+  padding: 0.42rem 0.65rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  font-size: 0.82rem;
+}
+.email-alias-preview-label {
+  color: var(--muted);
+}
+.email-alias-preview code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  color: var(--emerald-bright);
+  font-weight: 600;
+  word-break: break-all;
+}
+
 .info-tip {
   display: inline-flex;
   align-items: center;

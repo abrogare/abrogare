@@ -4271,10 +4271,75 @@ const settingMailPasswordHint = document.getElementById("setting-mail-password-h
 const settingMailAliasStrategy = document.getElementById("setting-mail-alias-strategy");
 const settingMailAliasPrefix = document.getElementById("setting-mail-alias-prefix");
 const settingMailAliasDomain = document.getElementById("setting-mail-alias-domain");
+const settingMailAliasOverrides = document.getElementById("setting-mail-alias-overrides");
+const settingMailAliasPrefixWrap = document.getElementById("setting-mail-alias-prefix-wrap");
+const settingMailAliasDomainWrap = document.getElementById("setting-mail-alias-domain-wrap");
+const emailAliasPreview = document.getElementById("email-alias-preview");
+const emailAliasStrategyHint = document.getElementById("email-alias-strategy-hint");
 const settingMailAutoConfirm = document.getElementById("setting-mail-auto-confirm");
 const testSmtpButton = document.getElementById("test-smtp-button");
 const testImapButton = document.getElementById("test-imap-button");
+const emailTestFeedback = document.getElementById("email-test-feedback");
 let mailProviderPresets = {};
+
+const ALIAS_STRATEGY_HINTS = {
+  symbolic_subaddress:
+    "Purelymail: enable 'Symbolic subaddressing' on your domain. Uses an underscore so broker forms that reject '+' still accept it.",
+  plus_subaddress:
+    "Migadu / Fastmail / standard IMAP: appends '+broker' automatically. No extra DNS or catch-all routing needed.",
+  domain_prefix:
+    "Catch-all custom domain: requires a wildcard routing rule on your mail host forwarding prefix-*@domain into your inbox.",
+  none:
+    "Reuses your Base From Address for every broker. Replies are still matched by subject and message headers.",
+};
+
+function updateEmailAliasControls() {
+  const strategy = settingMailAliasStrategy ? settingMailAliasStrategy.value : "none";
+  const showPrefix = strategy === "domain_prefix";
+  const showDomain = strategy !== "none";
+
+  if (settingMailAliasPrefixWrap) settingMailAliasPrefixWrap.hidden = !showPrefix;
+  if (settingMailAliasDomainWrap) settingMailAliasDomainWrap.hidden = !showDomain;
+  if (settingMailAliasOverrides) settingMailAliasOverrides.hidden = !showPrefix && !showDomain;
+
+  if (emailAliasStrategyHint) {
+    emailAliasStrategyHint.textContent = ALIAS_STRATEGY_HINTS[strategy] || "";
+  }
+
+  if (emailAliasPreview) {
+    const rawFrom =
+      (settingMailFrom && settingMailFrom.value.trim()) ||
+      (settingMailUsername && settingMailUsername.value.trim()) ||
+      "optout@example.net";
+    const at = rawFrom.lastIndexOf("@");
+    const local = at > 0 ? rawFrom.slice(0, at) : "optout";
+    const baseDomain = at > 0 && at < rawFrom.length - 1 ? rawFrom.slice(at + 1) : "example.net";
+    const customDomain =
+      (settingMailAliasDomain && settingMailAliasDomain.value.trim().toLowerCase()) || baseDomain;
+    const prefix =
+      ((settingMailAliasPrefix && settingMailAliasPrefix.value.trim().toLowerCase()) || "optout").replace(
+        /[^a-z0-9-]/g,
+        "",
+      ) || "optout";
+
+    let example = `${local}@${baseDomain}`;
+    if (strategy === "symbolic_subaddress") {
+      example = `${local}_spokeo@${customDomain}`;
+    } else if (strategy === "plus_subaddress") {
+      example = `${local}+spokeo@${customDomain}`;
+    } else if (strategy === "domain_prefix") {
+      example = `${prefix}-spokeo@${customDomain}`;
+    }
+
+    emailAliasPreview.textContent = "";
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "email-alias-preview-label";
+    labelSpan.textContent = "Example for Spokeo:";
+    const codeEl = document.createElement("code");
+    codeEl.textContent = example;
+    emailAliasPreview.append(labelSpan, " ", codeEl);
+  }
+}
 
 function setSourceBadge(id, source) {
   const el = document.getElementById(id);
@@ -4397,16 +4462,20 @@ function populateSettingsForm(data) {
   if (settingMailAliasDomain) settingMailAliasDomain.value = mail.aliasDomain || "";
   if (settingMailMaxPerDay) settingMailMaxPerDay.value = String(mail.maxEmailsPerDay || 15);
   if (settingMailAutoConfirm) settingMailAutoConfirm.checked = Boolean(mail.confirmLinksAutomatically);
+  updateEmailAliasControls();
 }
 
 async function openSettingsModal() {
   if (!settingsModalBackdrop) return;
   settingsError.hidden = true;
   settingsFeedback.hidden = true;
+  if (emailTestFeedback) emailTestFeedback.hidden = true;
+  if (settingsForm) settingsForm.dataset.loaded = "false";
   settingsModalBackdrop.hidden = false;
   try {
     const data = await api("/api/settings");
     populateSettingsForm(data);
+    if (settingsForm) settingsForm.dataset.loaded = "true";
   } catch (err) {
     settingsError.textContent = err.message;
     settingsError.hidden = false;
@@ -4621,15 +4690,38 @@ if (settingsResetButton) {
 if (settingMailPreset) {
   settingMailPreset.addEventListener("change", () => {
     const preset = mailProviderPresets[settingMailPreset.value];
-    if (!preset || settingMailPreset.value === "custom") return;
-    if (settingSmtpHost) settingSmtpHost.value = preset.smtpHost || "";
-    if (settingSmtpPort) settingSmtpPort.value = String(preset.smtpPort || 465);
-    if (settingSmtpSecurity) settingSmtpSecurity.value = preset.smtpSecurity || "tls";
-    if (settingImapHost) settingImapHost.value = preset.imapHost || "";
-    if (settingImapPort) settingImapPort.value = String(preset.imapPort || 993);
-    if (settingMailAliasStrategy) settingMailAliasStrategy.value = preset.defaultAliasStrategy || "none";
-    if (settingMailMaxPerDay) settingMailMaxPerDay.value = String(preset.recommendedMaxEmailsPerDay || 15);
+    if (preset && settingMailPreset.value !== "custom") {
+      if (settingSmtpHost) settingSmtpHost.value = preset.smtpHost || "";
+      if (settingSmtpPort) settingSmtpPort.value = String(preset.smtpPort || 465);
+      if (settingSmtpSecurity) settingSmtpSecurity.value = preset.smtpSecurity || "tls";
+      if (settingImapHost) settingImapHost.value = preset.imapHost || "";
+      if (settingImapPort) settingImapPort.value = String(preset.imapPort || 993);
+      if (settingMailAliasStrategy) settingMailAliasStrategy.value = preset.defaultAliasStrategy || "none";
+      if (settingMailMaxPerDay) settingMailMaxPerDay.value = String(preset.recommendedMaxEmailsPerDay || 15);
+    }
+    if (emailTestFeedback) emailTestFeedback.hidden = true;
+    updateEmailAliasControls();
   });
+}
+
+for (const el of [
+  settingMailAliasStrategy,
+  settingMailFrom,
+  settingMailUsername,
+  settingMailAliasPrefix,
+  settingMailAliasDomain,
+]) {
+  if (!el) continue;
+  el.addEventListener("input", updateEmailAliasControls);
+  el.addEventListener("change", updateEmailAliasControls);
+}
+
+function setEmailTestFeedback(kind, message) {
+  const targetEl = emailTestFeedback || settingsFeedback;
+  if (!targetEl) return;
+  targetEl.className = `callout ${kind === "ok" ? "callout-emerald" : kind === "pending" ? "callout-info" : "callout-danger"}`;
+  targetEl.textContent = message;
+  targetEl.hidden = false;
 }
 
 async function runEmailTransportTest(target, btnEl) {
@@ -4638,6 +4730,7 @@ async function runEmailTransportTest(target, btnEl) {
   btnEl.disabled = true;
   const orig = btnEl.textContent;
   btnEl.textContent = "Testing…";
+  setEmailTestFeedback("pending", `Testing ${target.toUpperCase()} connection…`);
   try {
     const res = await api("/api/settings/test-email", {
       method: "POST",
@@ -4647,14 +4740,19 @@ async function runEmailTransportTest(target, btnEl) {
       }),
     });
     const detail = target === "smtp" ? res.smtp : res.imap;
-    settingsFeedback.className = `callout ${res.ok ? "callout-info" : "callout-warn"}`;
-    settingsFeedback.textContent = res.ok
-      ? `${target.toUpperCase()} verified (${detail?.host}:${detail?.port}${detail?.mailbox ? ` · ${detail.mailbox}` : ""}).`
-      : `${target.toUpperCase()} test failed: ${detail?.error || "Connection failed."}`;
-    settingsFeedback.hidden = false;
+    if (res.ok) {
+      setEmailTestFeedback(
+        "ok",
+        `${target.toUpperCase()} verified (${detail?.host}:${detail?.port}${detail?.mailbox ? ` · ${detail.mailbox}` : ""}) — click Save Settings below to persist.`,
+      );
+    } else {
+      setEmailTestFeedback(
+        "error",
+        `${target.toUpperCase()} test failed: ${detail?.error || "Connection failed."}`,
+      );
+    }
   } catch (err) {
-    settingsError.textContent = err.message;
-    settingsError.hidden = false;
+    setEmailTestFeedback("error", `${target.toUpperCase()} test failed: ${err.message}`);
   } finally {
     btnEl.disabled = false;
     btnEl.textContent = orig;
