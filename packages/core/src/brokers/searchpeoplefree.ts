@@ -11,6 +11,7 @@ import {
 } from "./detection.js";
 import type { SearchCandidate } from "./matching.js";
 import { toUsStateCode } from "./us-states.js";
+import { collectPaginatedCandidates } from "./pagination.js";
 import {
   SearchBlockedError,
   type BrokerAdapter,
@@ -322,7 +323,34 @@ export class SearchPeopleFreeAdapter implements BrokerAdapter {
       if (status === 403 || (await hasAntiBotMarkerOnPage(page)) || looksChallenged(html)) {
         return await useFlareSolverr(targetUrl);
       }
-      return evaluateResponse(status, html, "playwright", targetUrl);
+      const firstEval = evaluateResponse(status, html, "playwright", targetUrl);
+      if (firstEval.candidates.length === 0) return firstEval;
+      const paginated = await collectPaginatedCandidates({
+        initialUrl: (typeof page.url === "function" ? page.url() : "") || targetUrl,
+        maxPages: 5,
+        delayBeforeNextPage: async () => {
+          await page.waitForTimeout(900 + Math.floor(Math.random() * 800));
+        },
+        fetchPage: async (url, pageNumber) => {
+          if (pageNumber === 1) {
+            return { html, finalUrl: (typeof page.url === "function" ? page.url() : "") || targetUrl };
+          }
+          const nextRes = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 25000 });
+          await page.waitForTimeout(1000);
+          const nextStatus = nextRes?.status() ?? 0;
+          const nextHtml = await page.content();
+          if (
+            nextStatus !== 200 ||
+            isExplicitRateLimitResponse(nextStatus, nextHtml) ||
+            looksChallenged(nextHtml)
+          ) {
+            throw new Error(`Pagination stopped on page ${pageNumber} (HTTP ${nextStatus})`);
+          }
+          return { html: nextHtml, finalUrl: (typeof page.url === "function" ? page.url() : "") || url };
+        },
+        parsePage: (pageHtml) => parseSearchPeopleFreeResults(pageHtml),
+      });
+      return { candidates: paginated.candidates, verifiedEmpty: false };
     };
 
     try {

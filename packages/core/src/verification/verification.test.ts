@@ -708,4 +708,62 @@ describe("Spec 015: Full-Loop Verification, Proof Artifacts, Cascade Suppression
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("aborts untrusted confirmation-link redirect hops BEFORE navigation via page.route", async () => {
+    const abortedUrls: string[] = [];
+    const continuedUrls: string[] = [];
+    let registeredHandler: ((route: unknown) => Promise<void>) | null = null;
+    let unrouted = false;
+
+    const fakePage = {
+      route: async (_pattern: string, handler: (route: unknown) => Promise<void>) => {
+        registeredHandler = handler;
+      },
+      unroute: async () => {
+        unrouted = true;
+      },
+      goto: async (url: string) => {
+        // Simulate hop 1 (trusted broker link) -> hop 2 (attacker redirect to metadata IP)
+        if (registeredHandler) {
+          await registeredHandler({
+            request: () => ({ url: () => url, isNavigationRequest: () => true }),
+            continue: async () => {
+              continuedUrls.push(url);
+            },
+            abort: async () => {
+              abortedUrls.push(url);
+            },
+          });
+          await registeredHandler({
+            request: () => ({
+              url: () => "https://169.254.169.254/latest/meta-data",
+              isNavigationRequest: () => true,
+            }),
+            continue: async () => {
+              continuedUrls.push("https://169.254.169.254/latest/meta-data");
+            },
+            abort: async () => {
+              abortedUrls.push("https://169.254.169.254/latest/meta-data");
+            },
+          });
+        }
+        throw new Error("net::ERR_BLOCKED_BY_CLIENT");
+      },
+      url: () => "https://169.254.169.254/latest/meta-data",
+    } as unknown as Page;
+
+    const res = await clickVerifiedConfirmationLink(
+      fakePage,
+      "https://privacy.usphonebook.com/confirm?tok=abc",
+      { allowedUrls: ["https://www.usphonebook.com/opt-out"] },
+      { allowAutoConfirm: true },
+    );
+
+    expect(res.confirmed).toBe(false);
+    expect(res.finalDomainTrusted).toBe(false);
+    expect(res.reason).toContain("Blocked unsafe confirmation redirect hop before navigation");
+    expect(continuedUrls).toEqual(["https://privacy.usphonebook.com/confirm?tok=abc"]);
+    expect(abortedUrls).toEqual(["https://169.254.169.254/latest/meta-data"]);
+    expect(unrouted).toBe(true);
+  });
 });

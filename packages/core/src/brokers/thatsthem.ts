@@ -12,6 +12,7 @@ import { getTurnstileSolverClientFromEnv, TurnstileSolverError } from "../turnst
 import { resolveChallengePageSolver, resolveTurnstileSolver } from "../builtin-solver.js";
 import { solveTurnstileOnPage } from "../turnstile-page-helper.js";
 import { toUsStateCode } from "./us-states.js";
+import { collectPaginatedCandidates } from "./pagination.js";
 
 function slugPart(value: string): string {
   return value.trim().replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "");
@@ -341,7 +342,30 @@ export class ThatsThemAdapter implements BrokerAdapter {
       }
 
       const parsed = parseThatsThemResults(html);
-      if (parsed.length > 0) return parsed;
+      if (parsed.length > 0) {
+        const paginated = await collectPaginatedCandidates({
+          initialUrl: (typeof page.url === "function" ? page.url() : "") || targetUrl,
+          maxPages: 5,
+          delayBeforeNextPage: async () => {
+            await page.waitForTimeout(1000 + Math.floor(Math.random() * 800));
+          },
+          fetchPage: async (url, pageNumber) => {
+            if (pageNumber === 1) {
+              return { html, finalUrl: (typeof page.url === "function" ? page.url() : "") || targetUrl };
+            }
+            const nextRes = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 25000 });
+            await page.waitForTimeout(1200);
+            const nextHtml = await page.content();
+            const nextWaf = detectThatsThemWafState(nextHtml);
+            if ((nextRes?.status() ?? 0) === 429 || nextWaf !== "ok") {
+              throw new Error(`Pagination stopped on page ${pageNumber} (${nextWaf})`);
+            }
+            return { html: nextHtml, finalUrl: (typeof page.url === "function" ? page.url() : "") || url };
+          },
+          parsePage: (pageHtml) => parseThatsThemResults(pageHtml),
+        });
+        return paginated.candidates;
+      }
 
       const status = res?.status() ?? 0;
       if (status === 403) {

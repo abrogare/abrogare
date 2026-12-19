@@ -29,13 +29,67 @@ const TWO_LEVEL_PUBLIC_SUFFIXES: ReadonlySet<string> = new Set([
   "org.uk",
   "ac.uk",
   "gov.uk",
+  "me.uk",
+  "net.uk",
+  "ltd.uk",
+  "plc.uk",
   "com.au",
   "net.au",
   "org.au",
+  "edu.au",
+  "gov.au",
   "co.nz",
+  "org.nz",
+  "net.nz",
+  "govt.nz",
   "com.br",
+  "org.br",
+  "net.br",
+  "gov.br",
   "co.jp",
+  "ne.jp",
+  "or.jp",
+  "go.jp",
+  "ac.jp",
+  "co.kr",
+  "or.kr",
+  "go.kr",
+  "co.in",
+  "org.in",
+  "net.in",
+  "gov.in",
+  "ac.in",
+  "co.za",
+  "org.za",
+  "gov.za",
+  "com.mx",
+  "org.mx",
+  "gob.mx",
+  "com.sg",
+  "org.sg",
+  "gov.sg",
+  "com.hk",
+  "org.hk",
+  "gov.hk",
+  "com.tw",
+  "org.tw",
+  "gov.tw",
+  "com.ar",
+  "com.tr",
+  "com.cn",
+  "org.cn",
+  "gov.cn",
+  "co.il",
+  "org.il",
+  "gov.il",
+  "co.id",
+  "or.id",
+  "go.id",
+  "co.th",
+  "or.th",
+  "go.th",
   "co.ca",
+  "gc.ca",
 ]);
 
 const CONFIRMATION_PATH_HINTS: readonly string[] = [
@@ -71,9 +125,14 @@ export function getRegistrableDomain(hostname: string): string {
   const clean = hostname.trim().toLowerCase().replace(/\.$/, "");
   const withoutWww = clean.startsWith("www.") ? clean.slice(4) : clean;
   const labels = withoutWww.split(".").filter(Boolean);
-  if (labels.length <= 2) return withoutWww;
+  if (labels.length < 2) return "";
   const lastTwo = labels.slice(-2).join(".");
-  return labels.slice(TWO_LEVEL_PUBLIC_SUFFIXES.has(lastTwo) ? -3 : -2).join(".");
+  if (TWO_LEVEL_PUBLIC_SUFFIXES.has(lastTwo)) {
+    // Reject bare two-level public suffixes (e.g. "ac.uk", "co.uk") so they can never be trusted
+    if (labels.length < 3) return "";
+    return labels.slice(-3).join(".");
+  }
+  return lastTwo;
 }
 
 /** Pure-JS IPv4 / IPv6 / integer-IP literal detector (avoids importing node:net). */
@@ -115,7 +174,8 @@ function buildTrustedDomainSet(policy: ConfirmationLinkTrustPolicy): Set<string>
     try {
       const parsed = new URL(raw);
       if (parsed.protocol === "https:" && !isDisallowedHost(parsed.hostname)) {
-        trusted.add(getRegistrableDomain(parsed.hostname));
+        const reg = getRegistrableDomain(parsed.hostname);
+        if (reg) trusted.add(reg);
       }
     } catch {
       // Ignore malformed reference URLs safely.
@@ -124,7 +184,8 @@ function buildTrustedDomainSet(policy: ConfirmationLinkTrustPolicy): Set<string>
   for (const domain of policy.extraAllowedDomains ?? []) {
     const clean = domain.trim().toLowerCase();
     if (clean && !isDisallowedHost(clean)) {
-      trusted.add(getRegistrableDomain(clean));
+      const reg = getRegistrableDomain(clean);
+      if (reg) trusted.add(reg);
     }
   }
   return trusted;
@@ -352,11 +413,41 @@ export async function clickVerifiedConfirmationLink(
     };
   }
 
+  let blockedRedirectReason: string | null = null;
+  let blockedRedirectUrl: string | null = null;
+  const hasRouteApi = typeof page.route === "function" && typeof page.unroute === "function";
+  const navigationGuard = async (route: Parameters<Parameters<Page["route"]>[1]>[0]) => {
+    const req = route.request();
+    const reqUrl = req.url();
+    if (req.isNavigationRequest()) {
+      const hopCheck = verifyConfirmationLinkSafety(reqUrl, policy);
+      if (!hopCheck.safeToVisit) {
+        blockedRedirectUrl = reqUrl;
+        blockedRedirectReason =
+          hopCheck.rejectionReason ?? "Redirect hop targeted an untrusted or non-HTTPS host.";
+        await route.abort("blockedbyclient");
+        return;
+      }
+    }
+    await route.continue();
+  };
+
   try {
+    if (hasRouteApi) {
+      await page.route("**/*", navigationGuard);
+    }
     const response = await page.goto(preCheck.url, {
       waitUntil: "domcontentloaded",
       timeout: options.timeoutMs ?? 20_000,
     });
+    if (blockedRedirectReason) {
+      return {
+        confirmed: false,
+        finalUrl: blockedRedirectUrl ?? preCheck.url,
+        finalDomainTrusted: false,
+        reason: `Blocked unsafe confirmation redirect hop before navigation: ${blockedRedirectReason}`,
+      };
+    }
     const statusCode = response?.status() ?? 0;
     const finalUrl = page.url() || preCheck.url;
     const postCheck = verifyConfirmationLinkSafety(finalUrl, policy);
@@ -389,9 +480,21 @@ export async function clickVerifiedConfirmationLink(
       reason: `Verified confirmation link completed on trusted domain "${postCheck.registrableDomain}" (HTTP ${statusCode}).`,
     };
   } catch (err) {
+    if (blockedRedirectReason) {
+      return {
+        confirmed: false,
+        finalUrl: blockedRedirectUrl ?? preCheck.url,
+        finalDomainTrusted: false,
+        reason: `Blocked unsafe confirmation redirect hop before navigation: ${blockedRedirectReason}`,
+      };
+    }
     return {
       confirmed: false,
       reason: `Confirmation link navigation failed: ${err instanceof Error ? err.message : String(err)}`,
     };
+  } finally {
+    if (hasRouteApi) {
+      await page.unroute("**/*", navigationGuard).catch(() => {});
+    }
   }
 }

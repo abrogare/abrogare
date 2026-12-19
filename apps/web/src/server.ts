@@ -142,6 +142,12 @@ import {
   getPrivacyShieldModule,
   countDueBrokerPairs,
   getBrokerAdapter,
+  buildPipelinePlanForPerson,
+  createAutonomousJobHandlers,
+  evaluateSlaAndVerificationJobs,
+  selectRemovalChannel,
+  validateBrokerConfirmationUrl,
+  runRemoval,
   runBrokersForPerson,
   JsonlRunLogger,
   runLogPathFor,
@@ -712,15 +718,28 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
     const runner = new DurableJobRunner(
       db,
-      {
-        search_broker: async (job, signal) => {
-          const adapter = resolveAdapter(job.brokerId);
-          if (!adapter) return { summaryCode: "ADAPTER_NOT_FOUND" };
+      createAutonomousJobHandlers({
+        db,
+        getHousehold: () => ctx.store.load(),
+        getAdapter: (brokerId) => resolveAdapter(brokerId),
+        channelOptions: () => {
+          const effective = resolveEffectiveSettings(savedSettings, process.env);
+          const mailRuntime = resolveEmailTransportRuntimeConfig(savedSettings, process.env);
+          const hasLocalCaptchaSolver = Boolean(
+            effective.builtinSolverEnabled || effective.turnstileSolverUrl || effective.flaresolverrUrl,
+          );
+          return {
+            hasLocalCaptchaSolver,
+            emailAvailable: mailRuntime.smtpConfigured,
+          };
+        },
+        executeSearch: async (person, _household, adapter, signal) => {
           const logger = new JsonlRunLogger(ctx.logPath);
+          let harvested: NonNullable<BrokerRunResult["scoredCandidates"]> = [];
           await withBrowserPage(async (page) => {
             await runBrokersForPerson({
               store: ctx.store,
-              personId: job.personId,
+              personId: person.id,
               adapters: [adapter],
               page,
               dryRun: true,
@@ -732,52 +751,292 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               proofStore: ctx.proofStore,
               captureProofScreenshots: true,
               onProgress: (ev) => {
-                if (ev.phase === "completed" && ev.result && db.isOpen()) {
-                  db.recordSearchListings(
-                    job.personId,
-                    ev.result.broker,
-                    ev.result.scoredCandidates ?? [],
-                    { observedAt: ev.result.timestamp, statusHint: ev.result.status },
-                  );
+                if (ev.phase === "completed" && ev.result) {
+                  harvested = ev.result.scoredCandidates ?? [];
                 }
               },
             });
           });
-          return { summaryCode: "SEARCH_OK" };
+          return harvested.map((entry) => entry.candidate);
         },
-        verify_removal: async (job, signal) => {
-          const adapter = resolveAdapter(job.brokerId);
-          if (!adapter) return { summaryCode: "ADAPTER_NOT_FOUND" };
-          const logger = new JsonlRunLogger(ctx.logPath);
-          await withBrowserPage(async (page) => {
-            await runBrokersForPerson({
-              store: ctx.store,
-              personId: job.personId,
-              adapters: [adapter],
-              page,
-              dryRun: true,
-              dueOnly: false,
-              logger,
-              signal,
-              serializeSave: withStoreWriteLock,
+        executeWebOptOut: async (person, household, adapter, _minimalProfile, candidate, signal) => {
+          const fullProfile = personToPiiProfile(person, household);
+          return await withBrowserPage((page) =>
+            runRemoval(adapter, page, fullProfile, {
+              dryRun: false,
+              candidateId: candidate.candidateId,
+              dismissedCandidates: person.dismissedCandidates,
               throttler: brokerThrottler,
-              proofStore: ctx.proofStore,
-              captureProofScreenshots: true,
-              onProgress: (ev) => {
-                if (ev.phase === "completed" && ev.result && db.isOpen()) {
-                  db.recordSearchListings(
-                    job.personId,
-                    ev.result.broker,
-                    ev.result.scoredCandidates ?? [],
-                    { observedAt: ev.result.timestamp, statusHint: ev.result.status },
-                  );
-                }
-              },
-            });
-          });
-          return { summaryCode: "VERIFY_OK" };
+              signal,
+            }),
+          );
         },
-      },
+        executeEmailOptOut: async (person, household, adapter, candidate) => {
+          const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
+          if (!runtimeMail.smtpConfigured || !runtimeMail.fromAddress) {
+            const err = new Error("SMTP transport not configured for automated email opt-out.") as Error & {
+              errorCode: string;
+              retryable: boolean;
+            };
+            err.errorCode = "SMTP_NOT_CONFIGURED";
+            err.retryable = false;
+            throw err;
+          }
+          const target = resolveBrokerTarget(adapter.brokerId, household);
+          if (!target?.complianceEmail) {
+            const err = new Error("Broker has no verified compliance email.") as Error & {
+              errorCode: string;
+              retryable: boolean;
+            };
+            err.errorCode = "NO_COMPLIANCE_EMAIL";
+            err.retryable = false;
+            throw err;
+          }
+          const replyAlias = buildBrokerAliasAddress(
+            {
+              fromAddress: runtimeMail.fromAddress,
+              aliasStrategy: runtimeMail.aliasStrategy,
+              aliasDomain: runtimeMail.aliasDomain,
+              aliasPrefix: runtimeMail.aliasPrefix,
+            },
+            adapter.brokerId,
+          );
+          const pii = personToPiiProfile(person, household);
+          const scoredMatch = scoreCandidate(candidate, pii, {
+            brokerId: adapter.brokerId,
+            dismissedCandidates: person.dismissedCandidates,
+          });
+          const draft = draftRemovalEmail({
+            brokerId: adapter.brokerId,
+            brokerName: target.brokerName,
+            legalEntityName: target.legalEntityName,
+            complianceEmail: target.complianceEmail,
+            person: pii,
+            match: scoredMatch,
+            allowedProfileHosts: target.allowedProfileHosts,
+            authorizationRole: person.authorizationRole,
+            writtenPermissionOnFile: person.writtenPermissionOnFile,
+            replyToEmail: replyAlias,
+            brokerDisclosures: target.tierBEntry?.disclosures,
+          });
+          const sent = await sendRemovalEmailViaTransport({
+            draft,
+            brokerId: adapter.brokerId,
+            transport: runtimeMail,
+            household,
+            replyAlias,
+            now: new Date(now()),
+            sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail,
+          });
+          const dueAt = new Date(
+            Date.parse(sent.sentAt) + draft.responseDeadlineDays * 86_400_000,
+          ).toISOString();
+          await withStoreWriteLock(() =>
+            saveBrokerEmailRequest(ctx.store, person.id, adapter.brokerId, {
+              ref: draft.referenceId,
+              state: "sent",
+              sentAt: sent.sentAt,
+              dueAt,
+              refusalCount: 0,
+              lastUpdatedAt: sent.sentAt,
+              transport: "smtp",
+              messageId: sent.messageId,
+              replyAlias: sent.replyAlias,
+              jurisdictionId: draft.jurisdictionId,
+            }),
+          );
+          return {
+            referenceId: draft.referenceId,
+            subject: draft.subject,
+            body: draft.body,
+            recipient: draft.to,
+            messageId: sent.messageId,
+            slaDueAt: dueAt,
+          };
+        },
+        executeEmailFollowUp: async (person, household, adapter, kind) => {
+          const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
+          if (!runtimeMail.smtpConfigured || !runtimeMail.fromAddress) {
+            const err = new Error("SMTP transport not configured for follow-up email.") as Error & {
+              errorCode: string;
+              retryable: boolean;
+            };
+            err.errorCode = "SMTP_NOT_CONFIGURED";
+            err.retryable = false;
+            throw err;
+          }
+          const existing = person.brokerRunHistory?.[adapter.brokerId]?.emailRequest;
+          const target = resolveBrokerTarget(adapter.brokerId, household);
+          if (!existing || !target?.complianceEmail) {
+            const err = new Error("No prior sent email request found for follow-up.") as Error & {
+              errorCode: string;
+              retryable: boolean;
+            };
+            err.errorCode = "NO_PRIOR_EMAIL_REQUEST";
+            err.retryable = false;
+            throw err;
+          }
+          const replyAlias =
+            existing.replyAlias ??
+            buildBrokerAliasAddress(
+              {
+                fromAddress: runtimeMail.fromAddress,
+                aliasStrategy: runtimeMail.aliasStrategy,
+                aliasDomain: runtimeMail.aliasDomain,
+                aliasPrefix: runtimeMail.aliasPrefix,
+              },
+              adapter.brokerId,
+            );
+          const followUpKind: FollowUpEmailKind =
+            kind === "final_notice" ? "final_notice" : "overdue_reminder";
+          const draft = draftFollowUpEmail({
+            kind: followUpKind,
+            brokerId: adapter.brokerId,
+            brokerName: target.brokerName,
+            legalEntityName: target.legalEntityName,
+            complianceEmail: target.complianceEmail,
+            person: personToPiiProfile(person, household),
+            referenceId: existing.ref,
+            originalSentAt: existing.sentAt,
+            brokerTicketId: existing.brokerTicketId,
+            profileUrl: existing.observedTarget?.profileUrl,
+            isTierA: target.tier === "tier_a",
+            observedName: existing.observedTarget?.observedName,
+            observedCity: existing.observedTarget?.observedCity,
+            observedState: existing.observedTarget?.observedState,
+            allowedProfileHosts: target.allowedProfileHosts,
+            authorizationRole: person.authorizationRole,
+            writtenPermissionOnFile: person.writtenPermissionOnFile,
+            replyToEmail: replyAlias,
+          });
+          const sent = await sendRemovalEmailViaTransport({
+            draft,
+            brokerId: adapter.brokerId,
+            transport: runtimeMail,
+            household,
+            existingRequest: existing,
+            replyAlias,
+            now: new Date(now()),
+            sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail,
+          });
+          await withStoreWriteLock(() =>
+            saveBrokerEmailRequest(ctx.store, person.id, adapter.brokerId, {
+              ...existing,
+              state: kind === "final_notice" ? "final_notice_sent" : existing.state,
+              lastUpdatedAt: sent.sentAt,
+              messageId: sent.messageId,
+            }),
+          );
+          return {
+            referenceId: draft.referenceId,
+            subject: draft.subject,
+            body: draft.body,
+            recipient: draft.to,
+            messageId: sent.messageId,
+          };
+        },
+        executeImapSync: async (household) => {
+          const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
+          if (!runtimeMail.imapConfigured) return [];
+          const results: Array<{
+            personId: string;
+            brokerId: string;
+            referenceId?: string;
+            messageId?: string;
+            subject: string;
+            body: string;
+            sender: string;
+            classification: "confirmed" | "click_link" | "need_info" | "refused" | "bounced" | "unknown";
+            confirmationUrl?: string;
+            receivedAt?: string;
+          }> = [];
+          for (const person of household.people) {
+            for (const [brokerId, entry] of Object.entries(person.brokerRunHistory ?? {})) {
+              const existing = entry.emailRequest;
+              if (!existing || existing.state === "done_claimed" || existing.state === "no_record") continue;
+              const target = resolveBrokerTarget(brokerId, household);
+              if (!target?.complianceEmail) continue;
+              const confirmationLinkPolicy = buildBrokerConfirmationPolicy(brokerId, household) ?? undefined;
+              const synced = await syncBrokerRepliesViaImap({
+                transport: runtimeMail,
+                brokerComplianceEmail: target.complianceEmail,
+                existingRequest: existing,
+                now: new Date(now()),
+                confirmationLinkPolicy,
+                fetchFn: options.fetchImapRepliesFn ?? fetchBrokerRepliesViaImap,
+              });
+              if (synced.newRepliesCount > 0 && synced.classification) {
+                await withStoreWriteLock(() =>
+                  saveBrokerEmailRequest(ctx.store, person.id, brokerId, synced.updatedRequest),
+                );
+                const cat = synced.classification.category;
+                const firstConfirmUrl = synced.confirmationLinks?.find(
+                  (l) => l.safeToVisit && l.domainTrusted,
+                )?.url;
+                const mappedClass =
+                  cat === "done_claimed" || cat === "no_record"
+                    ? "confirmed"
+                    : cat === "click_link" && firstConfirmUrl
+                      ? "click_link"
+                      : cat === "wants_details" || cat === "wants_id" || cat === "use_form"
+                        ? "need_info"
+                        : cat === "refused"
+                          ? "refused"
+                          : cat === "bounced"
+                            ? "bounced"
+                            : "unknown";
+                results.push({
+                  personId: person.id,
+                  brokerId,
+                  referenceId: existing.ref,
+                  subject: `Broker reply (${brokerId})`,
+                  body: synced.classification.summary,
+                  sender: target.complianceEmail,
+                  classification: mappedClass,
+                  ...(firstConfirmUrl ? { confirmationUrl: firstConfirmUrl } : {}),
+                  receivedAt: new Date(now()).toISOString(),
+                });
+              }
+            }
+          }
+          return results;
+        },
+        executeConfirmLink: async (validatedUrl, adapter) => {
+          const household = await ctx.store.load();
+          const confirmationLinkPolicy = buildBrokerConfirmationPolicy(adapter.brokerId, household);
+          if (!confirmationLinkPolicy) {
+            return { ok: false, summaryCode: "CONFIRM_POLICY_MISSING" };
+          }
+          const outcome = options.confirmLinkClickFn
+            ? await options.confirmLinkClickFn(validatedUrl, confirmationLinkPolicy)
+            : await withBrowserPage((page) =>
+                clickVerifiedConfirmationLink(page, validatedUrl, confirmationLinkPolicy, {
+                  allowAutoConfirm: true,
+                }),
+              );
+          return {
+            ok: outcome.confirmed,
+            summaryCode: outcome.confirmed ? "CONFIRM_LINK_VERIFIED" : "CONFIRM_LINK_FAILED",
+          };
+        },
+        executeHealthProbe: async (adapter, signal) => {
+          const check = validateBrokerConfirmationUrl(adapter.searchUrl, adapter.optOutUrl, adapter.searchUrl);
+          if (!check.valid || !check.normalizedUrl) {
+            return { ok: false };
+          }
+          try {
+            const res = await fetch(check.normalizedUrl, {
+              method: "HEAD",
+              redirect: "manual",
+              signal,
+            });
+            return { ok: res.status > 0 && res.status < 500, statusCode: res.status };
+          } catch {
+            return { ok: false };
+          }
+        },
+        now: () => new Date(now()),
+      }),
       { now: () => new Date(now()) },
     );
     runner.start();
@@ -5484,30 +5743,55 @@ export function buildServer(options: WebServerOptions = {}): Hono {
   const SAFE_ENGINE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
   const MAX_ENGINE_JOB_BODY_BYTES = 20_480;
   const MAX_ENGINE_JOB_PAYLOAD_BYTES = 16_384;
+  /** Outbound side-effect job types that default to awaiting_approval unless explicitly opted into auto mode (Spec 023). */
+  const APPROVAL_GATED_ENGINE_JOB_TYPES = new Set<EngineJobType>([
+    "web_opt_out",
+    "email_opt_out",
+    "email_follow_up",
+    "confirm_link",
+  ]);
+
+  async function readBoundedJsonObject(
+    c: { req: { header: (name: string) => string | undefined; text: () => Promise<string> } },
+    maxBytes: number,
+    options?: { allowEmpty?: boolean },
+  ): Promise<
+    | { ok: true; body: Record<string, unknown> }
+    | { ok: false; status: 400 | 413; error: string }
+  > {
+    const contentLengthHeader = Number(c.req.header("content-length") || "0");
+    if (Number.isFinite(contentLengthHeader) && contentLengthHeader > maxBytes) {
+      return { ok: false, status: 413, error: "Request body exceeds maximum allowed size (20 KiB)." };
+    }
+    const rawBody = await c.req.text().catch(() => "");
+    if (Buffer.byteLength(rawBody, "utf8") > maxBytes) {
+      return { ok: false, status: 413, error: "Request body exceeds maximum allowed size (20 KiB)." };
+    }
+    if (options?.allowEmpty && rawBody.trim().length === 0) {
+      return { ok: true, body: {} };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      return { ok: false, status: 400, error: "Invalid JSON body." };
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, status: 400, error: "Invalid JSON body." };
+    }
+    return { ok: true, body: parsed as Record<string, unknown> };
+  }
 
   app.post("/api/engine/jobs", async (c) => {
     const ctx = resolveHouseholdContext();
     if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
 
     // Enforce hard request-body byte limit BEFORE JSON.parse to prevent memory/CPU DoS (V-222610)
-    const contentLengthHeader = Number(c.req.header("content-length") || "0");
-    if (Number.isFinite(contentLengthHeader) && contentLengthHeader > MAX_ENGINE_JOB_BODY_BYTES) {
-      return c.json({ error: "Job request body exceeds maximum allowed size (20 KiB)." }, 413);
+    const bounded = await readBoundedJsonObject(c, MAX_ENGINE_JOB_BODY_BYTES);
+    if (!bounded.ok) {
+      return c.json({ error: bounded.error }, bounded.status);
     }
-    const rawBody = await c.req.text().catch(() => "");
-    if (Buffer.byteLength(rawBody, "utf8") > MAX_ENGINE_JOB_BODY_BYTES) {
-      return c.json({ error: "Job request body exceeds maximum allowed size (20 KiB)." }, 413);
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawBody);
-    } catch {
-      parsed = undefined;
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return c.json({ error: "Invalid JSON body." }, 400);
-    }
-    const body = parsed as Record<string, unknown>;
+    const body = bounded.body;
     const personId = typeof body.personId === "string" ? body.personId.trim() : "";
     const brokerId = typeof body.brokerId === "string" ? body.brokerId.trim() : "";
     const jobType = typeof body.jobType === "string" ? (body.jobType.trim() as EngineJobType) : null;
@@ -5525,8 +5809,14 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       return c.json({ error: "Person not found" }, 404);
     }
 
+    // Server-side approval gate: removal/follow-up/confirm-link jobs ALWAYS default to
+    // awaiting_approval unless the caller explicitly opts into autonomous mode (`approvalPolicy: "auto"`).
+    const explicitAuto = body.approvalPolicy === "auto";
     const status =
-      body.status === "awaiting_approval" ? ("awaiting_approval" as const) : ("queued" as const);
+      body.status === "awaiting_approval" ||
+      (APPROVAL_GATED_ENGINE_JOB_TYPES.has(jobType) && !explicitAuto)
+        ? ("awaiting_approval" as const)
+        : ("queued" as const);
     const rawPriority =
       typeof body.priority === "number" && Number.isFinite(body.priority) ? Math.trunc(body.priority) : 0;
     const priority = Math.max(-100, Math.min(100, rawPriority));
@@ -5566,10 +5856,11 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     const ctx = resolveHouseholdContext();
     if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
 
-    const parsed = await c.req.json<unknown>().catch(() => ({}));
-    const body = parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
+    const bounded = await readBoundedJsonObject(c, MAX_ENGINE_JOB_BODY_BYTES, { allowEmpty: true });
+    if (!bounded.ok) {
+      return c.json({ error: bounded.error }, bounded.status);
+    }
+    const body = bounded.body;
     const personId = typeof body.personId === "string" && body.personId.trim() ? body.personId.trim() : undefined;
     const household = await ctx.store.load();
     const approved = await withEngineDb(ctx, household, (engineDb) =>
@@ -5609,6 +5900,194 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     );
     if (!ok) return c.json({ error: "Job not found or not awaiting approval." }, 404);
     return c.json({ ok: true });
+  });
+
+  // ── Spec 023: Autonomous Removal Pipeline & SLA Orchestration ──────────
+  app.get("/api/people/:id/pipeline/plan", async (c) => {
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+
+    const personId = c.req.param("id");
+    const household = await ctx.store.load();
+    const person = household.people.find((p) => p.id === personId);
+    if (!person) return c.json({ error: "Person not found" }, 404);
+
+    const effective = resolveEffectiveSettings(household.settings, process.env);
+    const mailRuntime = resolveEmailTransportRuntimeConfig(household.settings, process.env);
+    const hasLocalCaptchaSolver = Boolean(
+      effective.builtinSolverEnabled || effective.turnstileSolverUrl || effective.flaresolverrUrl,
+    );
+    const adapters = listBrokerAdapters().filter((a) => !isBrokerExcluded(household, a.brokerId));
+
+    const plan = await withEngineDb(ctx, household, (engineDb) => {
+      const lifecycles = [...engineDb.listBrokerLifecyclesForPerson(personId, new Date(now())).values()];
+      return buildPipelinePlanForPerson(person, adapters, lifecycles, {
+        hasLocalCaptchaSolver,
+        emailAvailable: mailRuntime.smtpConfigured,
+        now: new Date(now()),
+      });
+    });
+
+    return c.json({
+      ...plan,
+      smtpConfigured: mailRuntime.smtpConfigured,
+      imapConfigured: mailRuntime.imapConfigured,
+      hasLocalCaptchaSolver,
+    });
+  });
+
+  app.post("/api/people/:id/pipeline/run", async (c) => {
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+
+    const bounded = await readBoundedJsonObject(c, MAX_ENGINE_JOB_BODY_BYTES, { allowEmpty: true });
+    if (!bounded.ok) {
+      return c.json({ error: bounded.error }, bounded.status);
+    }
+    const body = bounded.body;
+    const mode = body.mode === "autonomous" ? "autonomous" : "review_before_send";
+    const approvalPolicy = mode === "autonomous" ? ("auto" as const) : ("require_approval" as const);
+    const personId = c.req.param("id");
+    const household = await ctx.store.load();
+    const person = household.people.find((p) => p.id === personId);
+    if (!person) return c.json({ error: "Person not found" }, 404);
+
+    let requestedBrokerIds: string[] | undefined;
+    if (Array.isArray(body.brokerIds)) {
+      if (body.brokerIds.length > 100) {
+        return c.json({ error: "brokerIds cannot exceed 100 items." }, 400);
+      }
+      requestedBrokerIds = [];
+      for (const item of body.brokerIds) {
+        if (typeof item !== "string" || !SAFE_ENGINE_ID_RE.test(item.trim())) {
+          return c.json({ error: "Invalid brokerId in brokerIds." }, 400);
+        }
+        requestedBrokerIds.push(item.trim());
+      }
+    }
+
+    const allAdapters = listBrokerAdapters().filter((a) => !isBrokerExcluded(household, a.brokerId));
+    const targetAdapters = requestedBrokerIds
+      ? allAdapters.filter((a) => requestedBrokerIds!.includes(a.brokerId))
+      : allAdapters.filter(
+          (a) =>
+            a.searchCapability === "working" ||
+            a.searchCapability === "requires_flaresolverr" ||
+            a.searchCapability === "requires_turnstile_solver",
+        );
+
+    const effective = resolveEffectiveSettings(household.settings, process.env);
+    const mailRuntime = resolveEmailTransportRuntimeConfig(household.settings, process.env);
+    const hasLocalCaptchaSolver = Boolean(
+      effective.builtinSolverEnabled || effective.turnstileSolverUrl || effective.flaresolverrUrl,
+    );
+    const nowDate = new Date(now());
+    const nowIso = nowDate.toISOString();
+    const dayBucket = nowIso.slice(0, 10);
+
+    const result = await withEngineDb(ctx, household, (engineDb) => {
+      const queuedSearches: Array<{ brokerId: string; jobId: string; deduplicated: boolean }> = [];
+      const queuedRemovals: Array<{
+        brokerId: string;
+        jobId: string;
+        channel: string;
+        deduplicated: boolean;
+      }> = [];
+
+      for (const adapter of targetAdapters) {
+        const activeListings = engineDb.listObservedListings(personId, adapter.brokerId, {
+          status: "active",
+        });
+        const topMatch = activeListings
+          .filter((l) => l.score >= MATCH_CONFIDENCE_THRESHOLD)
+          .sort((a, b) => b.score - a.score)[0];
+
+        if (topMatch) {
+          const decision = selectRemovalChannel(adapter, {
+            hasLocalCaptchaSolver,
+            emailAvailable: mailRuntime.smtpConfigured,
+          });
+          if (decision.primaryChannel === "web_opt_out" || decision.primaryChannel === "email_opt_out") {
+            const enq = engineDb.enqueueJob({
+              personId,
+              brokerId: adapter.brokerId,
+              jobType: decision.primaryChannel,
+              status: approvalPolicy === "require_approval" ? "awaiting_approval" : "queued",
+              priority: decision.primaryChannel === "web_opt_out" ? 20 : 25,
+              runAfter: nowIso,
+              dedupeKey: `pipeline:${decision.primaryChannel}:${personId}:${adapter.brokerId}:${dayBucket}`,
+              payload: { candidateId: topMatch.candidateId, approvalPolicy },
+            });
+            queuedRemovals.push({
+              brokerId: adapter.brokerId,
+              jobId: enq.id,
+              channel: decision.primaryChannel,
+              deduplicated: enq.deduplicated,
+            });
+            continue;
+          }
+        }
+
+        const enq = engineDb.enqueueJob({
+          personId,
+          brokerId: adapter.brokerId,
+          jobType: "search_broker",
+          status: "queued",
+          priority: 10,
+          runAfter: nowIso,
+          dedupeKey: `pipeline:search:${personId}:${adapter.brokerId}:${dayBucket}`,
+          payload: { autoRoute: true, approvalPolicy },
+        });
+        queuedSearches.push({
+          brokerId: adapter.brokerId,
+          jobId: enq.id,
+          deduplicated: enq.deduplicated,
+        });
+      }
+
+      const slaSweep = evaluateSlaAndVerificationJobs(engineDb, household, {
+        now: nowDate,
+        approvalPolicy,
+        imapConfigured: mailRuntime.imapConfigured,
+      });
+
+      return {
+        mode,
+        approvalPolicy,
+        queuedSearchesCount: queuedSearches.length,
+        queuedRemovalsCount: queuedRemovals.length,
+        slaJobsEnqueuedCount: slaSweep.enqueued.length,
+        queuedSearches,
+        queuedRemovals,
+        slaSweep,
+      };
+    });
+
+    return c.json(result, 202);
+  });
+
+  app.post("/api/engine/sla/sweep", async (c) => {
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+
+    const bounded = await readBoundedJsonObject(c, MAX_ENGINE_JOB_BODY_BYTES, { allowEmpty: true });
+    if (!bounded.ok) {
+      return c.json({ error: bounded.error }, bounded.status);
+    }
+    const body = bounded.body;
+    const approvalPolicy = body.approvalPolicy === "auto" ? ("auto" as const) : ("require_approval" as const);
+    const household = await ctx.store.load();
+    const mailRuntime = resolveEmailTransportRuntimeConfig(household.settings, process.env);
+
+    const sweep = await withEngineDb(ctx, household, (engineDb) =>
+      evaluateSlaAndVerificationJobs(engineDb, household, {
+        now: new Date(now()),
+        approvalPolicy,
+        imapConfigured: mailRuntime.imapConfigured,
+      }),
+    );
+
+    return c.json(sweep);
   });
 
   // Static asset serving (the frontend) LAST — explicit /api/* routes must
