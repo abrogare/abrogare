@@ -419,9 +419,14 @@ describe("Spec 016b: Consumer Web UI Parity & Playwright Chromium E2E", () => {
       });
       expect(overviewGeometry.queueTop).toBeLessThan(overviewGeometry.kpiTop);
 
-      // Persisted match review on USPhoneBook (seeded on disk, empty RAM) opens candidate-first modal
+      // Spec 022 AC-6: Broker lifecycle duration pill + Review Modal SQLite Timeline + Durable Job Queue modal
       await page.click('[data-nav="brokers"]');
       await page.waitForSelector("#dashboard-screen:not([hidden])");
+      const uspLifeBadge = page.locator('[data-lifecycle-badge="usphonebook"]');
+      await uspLifeBadge.waitFor({ state: "visible", timeout: 10_000 });
+      expect(await uspLifeBadge.textContent()).toContain("1 seen");
+
+      // Persisted match review on USPhoneBook (seeded on disk, empty RAM) opens candidate-first modal
       const uspReviewBtn = page.locator('[data-review-broker="usphonebook"]');
       await uspReviewBtn.waitFor({ state: "visible", timeout: 10_000 });
       expect(await uspReviewBtn.textContent()).toContain("Review (1)");
@@ -433,6 +438,14 @@ describe("Spec 016b: Consumer Web UI Parity & Playwright Chromium E2E", () => {
       expect(modalText).toContain("Riley Synthetic");
       expect(modalText).not.toContain("Run a search first");
 
+      // SQLite Timeline drawer inside Review Modal loads history from /timeline
+      const timelineDrawer = page.locator('[data-broker-timeline="usphonebook"]');
+      await timelineDrawer.waitFor({ state: "visible", timeout: 10_000 });
+      await page.waitForFunction(() => {
+        const el = document.querySelector('[data-broker-timeline="usphonebook"]');
+        return Boolean(el && /1 listings seen/i.test(el.textContent ?? ""));
+      });
+
       // Dismissing "Not me" updates status cleanly in-place
       const notMeBtn = page.locator('#review-modal-body button', { hasText: /Not me/i }).first();
       await notMeBtn.click();
@@ -441,6 +454,15 @@ describe("Spec 016b: Consumer Web UI Parity & Playwright Chromium E2E", () => {
         return /0 active · 1 dismissed/i.test(body);
       });
       await page.click("#review-modal-close");
+
+      // Durable Job Queue modal opens cleanly from the System footer and displays live SQLite stats
+      await page.click("#open-queue-modal-btn");
+      await page.waitForSelector("#engine-queue-modal-backdrop:not([hidden])", { timeout: 10_000 });
+      await page.waitForFunction(() => {
+        const stats = document.getElementById("engine-queue-stats")?.textContent ?? "";
+        return /Queued:/i.test(stats) && /Awaiting Approval:/i.test(stats);
+      });
+      await page.click("#engine-queue-modal-close");
 
       expect(pageErrors).toEqual([]);
       await context.close();

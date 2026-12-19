@@ -123,6 +123,11 @@ import {
   getHouseholdProofKey,
   isValidProofKind,
   proofDirForStore,
+  EngineDatabase,
+  DurableJobRunner,
+  ensureHouseholdEngineDbKey,
+  engineDbPathForStore,
+  type EngineJobType,
   MAX_PROOF_ARTIFACT_BYTES,
   type ProofArtifactMime,
   listBrokerAdapters,
@@ -262,6 +267,13 @@ export interface WebServerOptions {
   testSmtpFn?: (config: SmtpTransportConfig) => Promise<{ ok: true; host: string; port: number }>;
   testImapFn?: (config: ImapTransportConfig) => Promise<{ ok: true; host: string; port: number; mailbox: string }>;
   fetchImapRepliesFn?: (config: ImapTransportConfig, query: ImapReplyQuery) => Promise<FetchedImapReply[]>;
+  /**
+   * When true, launches the persistent DurableJobRunner background worker
+   * whenever the household vault unlocks (and stops/closes it on lock/shutdown).
+   * Enabled automatically by `start()`; defaults to false in headless
+   * `buildServer()` unit tests so ephemeral test dirs close handles immediately.
+   */
+  enableBackgroundWorker?: boolean;
   /** Optional test override for confirmation-link verification click navigation. */
   confirmLinkClickFn?: (
     url: string,
@@ -531,11 +543,257 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     return source.kind === "bws" ? bwsUnlocked : passphraseSession.hasPassphrase();
   }
 
+  let activeEngineDb: EngineDatabase | null = null;
+  let activeEngineDbGen = -1;
+  let activeJobRunner: DurableJobRunner | null = null;
+  let backfilledEngineDbKey: string | null = null;
+  let cachedEngineKeyInfo: { gen: number; key: Buffer; dbPath: string } | null = null;
+  let engineKeyInitPromise: Promise<{ loaded: Household; key: Buffer; dbPath: string }> | null = null;
+  let serverDisposed = false;
+
+  function closeEngineDb(): void {
+    if (activeJobRunner) {
+      activeJobRunner.stop();
+      activeJobRunner = null;
+    }
+    if (activeEngineDb) {
+      activeEngineDb.close();
+      activeEngineDb = null;
+    }
+    if (cachedEngineKeyInfo) {
+      cachedEngineKeyInfo.key.fill(0);
+      cachedEngineKeyInfo = null;
+    }
+    engineKeyInitPromise = null;
+    activeEngineDbGen = -1;
+    backfilledEngineDbKey = null;
+  }
+
+  function resolveEngineDbPath(logPath: string): string {
+    const source = resolveUnlockSource();
+    if (source.kind === "bws") {
+      return engineDbPathForStore({
+        bwsSecretId: source.secretId,
+        fallbackDir: dirname(logPath),
+      });
+    }
+    const storePath = readAppEnv("WEB_STORE_PATH");
+    return engineDbPathForStore({
+      ...(storePath ? { storePath } : {}),
+      fallbackDir: dirname(logPath),
+    });
+  }
+
+  async function ensureEngineDbKey(
+    ctx: { store: PeopleStore; logPath: string; proofStore: EncryptedProofStore },
+    household: Household | undefined,
+    insideStoreWriteLock: boolean,
+  ): Promise<{ loaded: Household; key: Buffer; dbPath: string }> {
+    const gen = unlockGeneration;
+    const dbPath = resolveEngineDbPath(ctx.logPath);
+    if (cachedEngineKeyInfo && cachedEngineKeyInfo.gen === gen && cachedEngineKeyInfo.dbPath === dbPath) {
+      return {
+        loaded: household ?? ({ people: [], relationships: [] } as Household),
+        key: Buffer.from(cachedEngineKeyInfo.key),
+        dbPath,
+      };
+    }
+
+    if (engineKeyInitPromise && !insideStoreWriteLock) {
+      const resolved = await engineKeyInitPromise;
+      return {
+        loaded: household ?? (await ctx.store.load()),
+        key: Buffer.from(resolved.key),
+        dbPath: resolved.dbPath,
+      };
+    }
+
+    const init = (async (): Promise<{ loaded: Household; key: Buffer; dbPath: string }> => {
+      const loaded = household ?? (await ctx.store.load());
+      const hadKey = Boolean(loaded.engineDbKey);
+      let key = ensureHouseholdEngineDbKey(loaded);
+      if (!hadKey) {
+        const saveKey = async () => {
+          if (serverDisposed || gen !== unlockGeneration) return;
+          const fresh = await ctx.store.load();
+          if (serverDisposed || gen !== unlockGeneration) return;
+          if (!fresh.engineDbKey) {
+            fresh.engineDbKey = loaded.engineDbKey;
+            await ctx.store.save(fresh);
+          } else {
+            // Another process persisted an engineDbKey first — adopt it instead of using our local random key!
+            loaded.engineDbKey = fresh.engineDbKey;
+            key.fill(0);
+            key = ensureHouseholdEngineDbKey(loaded);
+          }
+        };
+        if (insideStoreWriteLock) {
+          await saveKey();
+        } else {
+          await withStoreWriteLock(saveKey);
+        }
+      }
+      if (!serverDisposed && gen === unlockGeneration) {
+        cachedEngineKeyInfo = { gen, key: Buffer.from(key), dbPath };
+      }
+      return { loaded, key, dbPath };
+    })();
+
+    if (!insideStoreWriteLock) {
+      engineKeyInitPromise = init;
+    }
+    try {
+      return await init;
+    } finally {
+      if (!insideStoreWriteLock && engineKeyInitPromise === init) {
+        engineKeyInitPromise = null;
+      }
+    }
+  }
+
+  /**
+   * Opens the encrypted SQLite operational engine for the duration of `fn`,
+   * executes `fn(db)`, and closes the handle immediately (zeroing the key copy
+   * and releasing OS file locks so Windows never hits EBUSY).
+   * When a persistent background runner is active (e.g. under `start()`), it
+   * reuses the live connection cleanly without double-closing.
+   */
+  async function withEngineDb<T>(
+    ctx: { store: PeopleStore; logPath: string; proofStore: EncryptedProofStore },
+    household: Household | undefined,
+    fn: (db: EngineDatabase) => T,
+    opts: { insideStoreWriteLock?: boolean } = {},
+  ): Promise<T> {
+    if (activeEngineDb && activeEngineDb.isOpen() && activeEngineDbGen === unlockGeneration) {
+      return fn(activeEngineDb);
+    }
+    const { loaded, key, dbPath } = await ensureEngineDbKey(
+      ctx,
+      household,
+      Boolean(opts.insideStoreWriteLock),
+    );
+    const db = new EngineDatabase(dbPath, key);
+    key.fill(0);
+    try {
+      const backfillMarker = `${unlockGeneration}:${dbPath}`;
+      if (backfilledEngineDbKey !== backfillMarker) {
+        db.backfillFromHousehold(loaded);
+        backfilledEngineDbKey = backfillMarker;
+      }
+      return fn(db);
+    } finally {
+      db.close();
+    }
+  }
+
+  /**
+   * Ensures a persistent EngineDatabase + DurableJobRunner is active when the
+   * long-running HTTP server boots (`start()`). Stopped cleanly on lock/close.
+   */
+  async function startPersistentEngineRunner(
+    ctx: { store: PeopleStore; logPath: string; proofStore: EncryptedProofStore },
+    household?: Household,
+  ): Promise<EngineDatabase | null> {
+    const startGen = unlockGeneration;
+    if (serverDisposed) return null;
+    if (activeEngineDb && activeEngineDb.isOpen() && activeEngineDbGen === startGen) {
+      return activeEngineDb;
+    }
+    closeEngineDb();
+    const { loaded, key, dbPath } = await ensureEngineDbKey(ctx, household, false);
+    if (serverDisposed || unlockGeneration !== startGen) {
+      key.fill(0);
+      return null;
+    }
+    const db = new EngineDatabase(dbPath, key);
+    key.fill(0);
+    db.backfillFromHousehold(loaded);
+    backfilledEngineDbKey = `${unlockGeneration}:${dbPath}`;
+
+    const runner = new DurableJobRunner(
+      db,
+      {
+        search_broker: async (job, signal) => {
+          const adapter = resolveAdapter(job.brokerId);
+          if (!adapter) return { summaryCode: "ADAPTER_NOT_FOUND" };
+          const logger = new JsonlRunLogger(ctx.logPath);
+          await withBrowserPage(async (page) => {
+            await runBrokersForPerson({
+              store: ctx.store,
+              personId: job.personId,
+              adapters: [adapter],
+              page,
+              dryRun: true,
+              dueOnly: false,
+              logger,
+              signal,
+              serializeSave: withStoreWriteLock,
+              throttler: brokerThrottler,
+              proofStore: ctx.proofStore,
+              captureProofScreenshots: true,
+              onProgress: (ev) => {
+                if (ev.phase === "completed" && ev.result && db.isOpen()) {
+                  db.recordSearchListings(
+                    job.personId,
+                    ev.result.broker,
+                    ev.result.scoredCandidates ?? [],
+                    { observedAt: ev.result.timestamp, statusHint: ev.result.status },
+                  );
+                }
+              },
+            });
+          });
+          return { summaryCode: "SEARCH_OK" };
+        },
+        verify_removal: async (job, signal) => {
+          const adapter = resolveAdapter(job.brokerId);
+          if (!adapter) return { summaryCode: "ADAPTER_NOT_FOUND" };
+          const logger = new JsonlRunLogger(ctx.logPath);
+          await withBrowserPage(async (page) => {
+            await runBrokersForPerson({
+              store: ctx.store,
+              personId: job.personId,
+              adapters: [adapter],
+              page,
+              dryRun: true,
+              dueOnly: false,
+              logger,
+              signal,
+              serializeSave: withStoreWriteLock,
+              throttler: brokerThrottler,
+              proofStore: ctx.proofStore,
+              captureProofScreenshots: true,
+              onProgress: (ev) => {
+                if (ev.phase === "completed" && ev.result && db.isOpen()) {
+                  db.recordSearchListings(
+                    job.personId,
+                    ev.result.broker,
+                    ev.result.scoredCandidates ?? [],
+                    { observedAt: ev.result.timestamp, statusHint: ev.result.status },
+                  );
+                }
+              },
+            });
+          });
+          return { summaryCode: "VERIFY_OK" };
+        },
+      },
+      { now: () => new Date(now()) },
+    );
+    runner.start();
+
+    activeEngineDb = db;
+    activeEngineDbGen = unlockGeneration;
+    activeJobRunner = runner;
+    return db;
+  }
+
   function lockSession(reason: "manual" | "idle_timeout"): void {
     const wasUnlocked = isSessionUnlocked();
     const expiredMinutes = idleTimeoutMinutes || DEFAULT_SESSION_IDLE_MINUTES;
     const keepBackground = reason === "idle_timeout" && backgroundSchedulerArmed;
     unlockGeneration += 1;
+    closeEngineDb();
     passphraseSession.lock();
     bwsUnlocked = false;
     sessionToken = null;
@@ -711,6 +969,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     now: () => new Date(now()),
   });
   options.onRegisterCleanup?.(() => {
+    serverDisposed = true;
+    closeEngineDb();
     disarmBackgroundScheduler();
     inAppScheduler.stop();
   });
@@ -2194,6 +2454,12 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       sessionToken = randomBytes(32).toString("base64url");
       lastActivityAt = now();
       applyRuntimeSettings(loadedSettings, unlockGeneration);
+      if (options.enableBackgroundWorker) {
+        const unlockedCtx = resolveHouseholdContext();
+        if (unlockedCtx) {
+          await startPersistentEngineRunner(unlockedCtx).catch(() => undefined);
+        }
+      }
       c.header("Set-Cookie", buildSessionCookieHeader(sessionToken, isSecureCookie));
       return c.json({ locked: false });
     }
@@ -2234,6 +2500,12 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     sessionToken = randomBytes(32).toString("base64url");
     lastActivityAt = now();
     applyRuntimeSettings(loadedSettings, unlockGeneration);
+    if (options.enableBackgroundWorker && alreadyExists) {
+      const unlockedCtx = resolveHouseholdContext();
+      if (unlockedCtx) {
+        await startPersistentEngineRunner(unlockedCtx).catch(() => undefined);
+      }
+    }
     c.header("Set-Cookie", buildSessionCookieHeader(sessionToken, isSecureCookie));
     return c.json({ locked: false });
   });
@@ -2343,7 +2615,23 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         if (gen !== unlockGeneration || !isSessionUnlocked()) {
           return c.json({ error: "Household store is locked or not configured." }, 423);
         }
-        return c.json(updated);
+        let engineRescoreWarning = false;
+        try {
+          const freshHousehold = await ctx.store.load();
+          await withEngineDb(
+            ctx,
+            freshHousehold,
+            (engineDb) => {
+              engineDb.rescoreListingsForPerson(updated, freshHousehold);
+            },
+            { insideStoreWriteLock: true },
+          );
+          rescoreInMemoryRunsForPerson(updated, freshHousehold);
+        } catch {
+          // Non-fatal: profile edit already persisted; surface partial-sync warning cleanly.
+          engineRescoreWarning = true;
+        }
+        return c.json(engineRescoreWarning ? { ...updated, engineRescoreWarning: true } : updated);
       } catch (err) {
         if (isZodError(err)) {
           return c.json({ error: formatZodError(err) }, 400);
@@ -3391,10 +3679,18 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     if (!person) return c.json({ error: "Person not found" }, 404);
 
     // Read-only broker status + metadata for every registered broker.
-    const now = new Date();
+    const nowDate = new Date(now());
+    const lifecycles = await withEngineDb(ctx, household, (engineDb) =>
+      engineDb.listBrokerLifecyclesForPerson(person.id, nowDate),
+    );
     const rows = listBrokerIds().map((brokerId) => {
       const adapter = resolveAdapter(brokerId);
       const history = person.brokerRunHistory[brokerId];
+      const lifecycle = lifecycles.get(brokerId);
+      const fallbackPendingCount = (history?.pendingMatches?.candidates ?? []).filter(
+        (cand) => !cand.dismissed,
+      ).length;
+      const pendingMatchCount = lifecycle ? lifecycle.activeListingCount : fallbackPendingCount;
       return {
         brokerId,
         brokerName: adapter?.brokerName ?? brokerId,
@@ -3421,10 +3717,20 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         complianceSource: adapter?.complianceSource ?? null,
         sharedPortalFamily: adapter?.sharedPortalFamily ?? null,
         excluded: isBrokerExcluded(household, brokerId),
-        lastRunAt: history?.lastRunAt ?? null,
+        lastRunAt: history?.lastRunAt ?? lifecycle?.lastSearchAt ?? null,
         lastStatus: history?.lastStatus ?? null,
-        pendingMatchCount: (history?.pendingMatches?.candidates ?? []).filter((cand) => !cand.dismissed).length,
-        pendingMatchesCapturedAt: history?.pendingMatches?.capturedAt ?? null,
+        pendingMatchCount,
+        pendingMatchesCapturedAt:
+          history?.pendingMatches?.capturedAt ?? lifecycle?.lastSearchAt ?? null,
+        lifecycleStage: lifecycle?.stage ?? "unscanned",
+        stageEnteredAt: lifecycle?.stageEnteredAt ?? null,
+        daysInStage: lifecycle?.daysInStage ?? 0,
+        slaDueAt: lifecycle?.slaDueAt ?? history?.emailRequest?.dueAt ?? null,
+        slaDaysRemaining: lifecycle?.slaDaysRemaining ?? null,
+        totalListingsSeen: lifecycle?.totalListingsSeen ?? fallbackPendingCount,
+        activeListingCount: lifecycle?.activeListingCount ?? fallbackPendingCount,
+        reappearedCount: lifecycle?.reappearedCount ?? 0,
+        optOutChannel: lifecycle?.optOutChannel ?? null,
         emailRequest: history?.emailRequest ?? null,
         statutoryDeadlines: history?.emailRequest
           ? computeStatutoryDeadlines({
@@ -3432,10 +3738,10 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               jurisdictionId: history.emailRequest.jurisdictionId,
               addresses: person.addresses,
               state: history.emailRequest.state,
-              now,
+              now: nowDate,
             })
           : null,
-        isDue: isDue(person, brokerId, now),
+        isDue: isDue(person, brokerId, nowDate),
         recheckIntervalDays: getRecheckIntervalDays(brokerId),
       };
     });
@@ -3550,9 +3856,9 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           if (typeof body.candidateId !== "string" || body.candidateId.trim().length === 0) {
             return c.json({ error: "candidateId is required for an initial email draft." }, 400);
           }
-          const match = resolveScoredCandidatesForBroker(person, household, brokerId).find(
-            (candidate) => candidate.candidate.candidateId === body.candidateId,
-          );
+          const match = (
+            await resolveScoredCandidatesForBroker(ctx, person, household, brokerId)
+          ).find((candidate) => candidate.candidate.candidateId === body.candidateId);
           if (!match) {
             return c.json(
               { error: "No scored candidate found for this broker. Run a search first." },
@@ -3600,7 +3906,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         let boundTarget = existing.observedTarget;
         if (target.tier === "tier_a" && !boundTarget) {
           // Legacy fallback for pre-Spec-011 requests lacking persisted observedTarget.
-          const latestConfirmed = resolveScoredCandidatesForBroker(person, household, brokerId).find(
+          const latestConfirmed = (await resolveScoredCandidatesForBroker(ctx, person, household, brokerId)).find(
             (candidate) => !candidate.dismissed && candidate.score >= MATCH_CONFIDENCE_THRESHOLD,
           );
           if (latestConfirmed) {
@@ -3757,7 +4063,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         if (action === "mark_sent") {
           const matchedCandidate =
             target.tier === "tier_a"
-              ? resolveScoredCandidatesForBroker(person, household, brokerId).find((candidate) =>
+              ? (await resolveScoredCandidatesForBroker(ctx, person, household, brokerId, true)).find((candidate) =>
                   typeof body.candidateId === "string" && body.candidateId.trim().length > 0
                     ? candidate.candidate.candidateId === body.candidateId.trim() &&
                       !candidate.dismissed &&
@@ -3809,6 +4115,35 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             ...(observedTarget ? { observedTarget } : {}),
           };
           await saveBrokerEmailRequest(ctx.store, person.id, brokerId, emailRequest);
+          try {
+            const freshHousehold = await ctx.store.load();
+            await withEngineDb(
+              ctx,
+              freshHousehold,
+              (engineDb) => {
+                engineDb.markBrokerListingsSubmitted(person.id, brokerId);
+                engineDb.recordEmailMessage({
+                  personId: person.id,
+                  brokerId,
+                  direction: "outbound",
+                  kind: "initial",
+                  referenceId: emailRequest.ref,
+                  createdAt: emailRequest.sentAt,
+                });
+                engineDb.transitionBrokerStage(person.id, brokerId, {
+                  stage: "awaiting_broker_response",
+                  slaDueAt: emailRequest.dueAt,
+                  optOutChannel: "email",
+                  at: emailRequest.sentAt,
+                  eventType: "email_sent",
+                  summaryCode: "MANUAL_EMAIL_MARKED_SENT",
+                });
+              },
+              { insideStoreWriteLock: true },
+            );
+          } catch {
+            // Non-fatal: vault emailRequest already persisted.
+          }
           await record("submitted", { method: "email", emailMarkedSent: true, ref: emailRequest.ref });
           return c.json({ emailRequest });
         }
@@ -3985,9 +4320,9 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             if (typeof body.candidateId !== "string" || body.candidateId.trim().length === 0) {
               return c.json({ error: "candidateId is required for an initial removal email." }, 400);
             }
-            const match = resolveScoredCandidatesForBroker(person, household, brokerId).find(
-              (candidate) => candidate.candidate.candidateId === body.candidateId,
-            );
+            const match = (
+              await resolveScoredCandidatesForBroker(ctx, person, household, brokerId, true)
+            ).find((candidate) => candidate.candidate.candidateId === body.candidateId);
             if (!match) {
               return c.json(
                 { error: "No scored candidate found for this broker. Run a search first." },
@@ -4040,10 +4375,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             throw new NonPublicBrokerAcknowledgementError();
           }
           if (target.tier === "tier_a" && !boundObservedTarget) {
-            const latestConfirmed = resolveScoredCandidatesForBroker(
-              person,
-              household,
-              brokerId,
+            const latestConfirmed = (
+              await resolveScoredCandidatesForBroker(ctx, person, household, brokerId, true)
             ).find(
               (candidate) => !candidate.dismissed && candidate.score >= MATCH_CONFIDENCE_THRESHOLD,
             );
@@ -4135,6 +4468,40 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         };
 
         await saveBrokerEmailRequest(ctx.store, person.id, brokerId, emailRequest);
+        try {
+          const freshHousehold = await ctx.store.load();
+          await withEngineDb(
+            ctx,
+            freshHousehold,
+            (engineDb) => {
+              engineDb.markBrokerListingsSubmitted(person.id, brokerId);
+              engineDb.recordEmailMessage({
+                personId: person.id,
+                brokerId,
+                direction: "outbound",
+                kind: kind === "final_notice" ? "final_notice" : kind === "initial" ? "initial" : "follow_up",
+                referenceId: draft.referenceId,
+                createdAt: nowIso,
+                subject: draft.subject,
+                body: draft.body,
+                recipient: draft.to,
+                sender: sent.replyAlias,
+                messageId: sent.messageId,
+              });
+              engineDb.transitionBrokerStage(person.id, brokerId, {
+                stage: kind === "final_notice" ? "escalated" : "awaiting_broker_response",
+                slaDueAt: dueAt,
+                optOutChannel: "email",
+                at: nowIso,
+                eventType: kind === "initial" ? "email_sent" : "follow_up_sent",
+                summaryCode: `SMTP_${kind.toUpperCase()}_SENT`,
+              });
+            },
+            { insideStoreWriteLock: true },
+          );
+        } catch {
+          // Non-fatal: vault emailRequest already persisted.
+        }
         try {
           const logger = new JsonlRunLogger(ctx.logPath);
           await logger.record({
@@ -4246,6 +4613,60 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         if (synced.newRepliesCount > 0 && synced.classification) {
           await saveBrokerEmailRequest(ctx.store, person.id, brokerId, synced.updatedRequest);
           try {
+            const freshHousehold = await ctx.store.load();
+            await withEngineDb(
+              ctx,
+              freshHousehold,
+              (engineDb) => {
+                engineDb.recordEmailMessage({
+                  personId: person.id,
+                  brokerId,
+                  direction: "inbound",
+                  kind:
+                    synced.classification!.category === "click_link"
+                      ? "confirmation_link"
+                      : synced.classification!.category === "bounced"
+                        ? "bounce"
+                        : "reply",
+                  referenceId: existing.ref,
+                  classification: synced.classification!.category,
+                  createdAt: synced.updatedRequest.lastUpdatedAt,
+                  ...(synced.updatedRequest.lastReplyMessageId
+                    ? { messageId: synced.updatedRequest.lastReplyMessageId }
+                    : {}),
+                  ...(synced.updatedRequest.pendingConfirmationUrl
+                    ? { confirmationUrl: synced.updatedRequest.pendingConfirmationUrl }
+                    : {}),
+                });
+                const replyStage =
+                  synced.updatedRequest.state === "done_claimed" || synced.updatedRequest.state === "no_record"
+                    ? "verified_gone"
+                    : synced.updatedRequest.state === "click_link"
+                      ? "awaiting_confirmation_link"
+                      : synced.updatedRequest.state === "bounced"
+                        ? "manual_blocked"
+                        : synced.updatedRequest.state === "refused" ||
+                            synced.updatedRequest.state === "wants_id" ||
+                            synced.updatedRequest.state === "wants_details" ||
+                            synced.updatedRequest.state === "escalated" ||
+                            synced.updatedRequest.state === "final_notice_sent"
+                          ? "escalated"
+                          : "awaiting_broker_response";
+                engineDb.transitionBrokerStage(person.id, brokerId, {
+                  stage: replyStage,
+                  slaDueAt: synced.updatedRequest.dueAt,
+                  optOutChannel: "email",
+                  at: synced.updatedRequest.lastUpdatedAt,
+                  eventType: "email_reply_received",
+                  summaryCode: `IMAP_${synced.classification!.category.toUpperCase()}`,
+                });
+              },
+              { insideStoreWriteLock: true },
+            );
+          } catch {
+            // Non-fatal: vault emailRequest already persisted.
+          }
+          try {
             const logger = new JsonlRunLogger(ctx.logPath);
             await logger.record({
               personId: person.id,
@@ -4282,11 +4703,34 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     });
   });
 
-  function resolveScoredCandidatesForBroker(
+  async function resolveScoredCandidatesForBroker(
+    ctx: { store: PeopleStore; logPath: string; proofStore: EncryptedProofStore },
     person: PersonRecord,
     household: Household,
     brokerId: string,
-  ): MatchScoreResult[] {
+    insideStoreWriteLock = false,
+  ): Promise<MatchScoreResult[]> {
+    try {
+      const stored = await withEngineDb(
+        ctx,
+        household,
+        (engineDb) => engineDb.listObservedListings(person.id, brokerId),
+        { insideStoreWriteLock },
+      );
+      if (stored.length > 0) {
+        return stored.map((row) => ({
+          candidate: row.candidate,
+          score: row.score,
+          matchedFields: row.matchedFields,
+          signals: row.signals,
+          ...(row.matchedName ? { matchedName: row.matchedName } : {}),
+          ...(row.status === "dismissed" || row.dismissed ? { dismissed: true } : {}),
+          ...(row.doppelgangerMatch ? { doppelgangerMatch: row.doppelgangerMatch } : {}),
+        }));
+      }
+    } catch {
+      // Fall back to in-memory runs and legacy snapshot below.
+    }
     const inMemory = Array.from(runJobs.values())
       .filter((job) => job.personId === person.id)
       .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
@@ -4407,8 +4851,21 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         ...(typeof body.reason === "string" ? { reason: body.reason } : {}),
       });
       const household = await ctx.store.load();
+      const targetBrokerId = typeof body.brokerId === "string" ? body.brokerId.trim() : "";
+      let engineRescoreWarning = false;
+      try {
+        await withEngineDb(ctx, household, (engineDb) => {
+          engineDb.rescoreListingsForPerson(updated, household, targetBrokerId);
+        });
+      } catch {
+        // Non-fatal: dismissal is already saved; surface partial-sync warning cleanly.
+        engineRescoreWarning = true;
+      }
       rescoreInMemoryRunsForPerson(updated, household);
-      return c.json({ dismissedCandidates: updated.dismissedCandidates });
+      return c.json({
+        dismissedCandidates: updated.dismissedCandidates,
+        ...(engineRescoreWarning ? { engineRescoreWarning: true } : {}),
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.startsWith("Person not found")) return c.json({ error: msg }, 404);
@@ -4442,8 +4899,21 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         typeof body.profileUrl === "string" ? body.profileUrl : undefined,
       );
       const household = await ctx.store.load();
+      const targetBrokerId = typeof body.brokerId === "string" ? body.brokerId.trim() : "";
+      let engineRescoreWarning = false;
+      try {
+        await withEngineDb(ctx, household, (engineDb) => {
+          engineDb.rescoreListingsForPerson(updated, household, targetBrokerId);
+        });
+      } catch {
+        // Non-fatal: dismissal is already saved; surface partial-sync warning cleanly.
+        engineRescoreWarning = true;
+      }
       rescoreInMemoryRunsForPerson(updated, household);
-      return c.json({ dismissedCandidates: updated.dismissedCandidates });
+      return c.json({
+        dismissedCandidates: updated.dismissedCandidates,
+        ...(engineRescoreWarning ? { engineRescoreWarning: true } : {}),
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.startsWith("Person not found")) return c.json({ error: msg }, 404);
@@ -4562,38 +5032,90 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       const profile = personToPiiProfile(person, household);
       const hydratedResults: BrokerRunResult[] = [];
       let newestCapturedAt = "";
-      for (const [brokerId, entry] of Object.entries(person.brokerRunHistory ?? {})) {
-        if (coveredBrokers.has(brokerId)) continue;
-        if (!entry?.pendingMatches || entry.pendingMatches.candidates.length === 0) continue;
-        const rescored = rescorePendingMatchSnapshot(
-          entry.pendingMatches,
-          profile,
-          brokerId,
-          person.dismissedCandidates ?? [],
-        );
-        const active = rescored.scoredCandidates.filter((s) => !s.dismissed);
-        const bestActive = active[0];
-        const capturedAt = entry.pendingMatches.capturedAt || entry.lastRunAt;
-        if (capturedAt > newestCapturedAt) newestCapturedAt = capturedAt;
-        hydratedResults.push({
-          broker: brokerId,
-          status:
-            entry.lastStatus === "dry_run_match_found" || entry.lastStatus === "no_match_found"
-              ? rescored.hasEligibleActiveMatch
-                ? "dry_run_match_found"
-                : "no_match_found"
-              : (entry.lastStatus as BrokerRunResult["status"]),
-          timestamp: capturedAt,
-          evidence: {
-            persistedSnapshot: true,
-            candidateCount: rescored.scoredCandidates.length,
-            activeCandidateCount: active.length,
-            bestScore: Math.round((bestActive?.score ?? 0) * 100) / 100,
-          },
-          matchDetails: bestActive ?? rescored.scoredCandidates[0],
-          scoredCandidates: rescored.scoredCandidates,
-        });
-      }
+      await withEngineDb(ctx, household, (engineDb) => {
+        const lifecycles = engineDb.listBrokerLifecyclesForPerson(person.id, new Date(now()));
+        const brokerIdsToHydrate = new Set<string>([
+          ...Object.keys(person.brokerRunHistory ?? {}),
+          ...lifecycles.keys(),
+        ]);
+
+        for (const brokerId of brokerIdsToHydrate) {
+          if (coveredBrokers.has(brokerId)) continue;
+          const entry = person.brokerRunHistory?.[brokerId];
+          const sqlListings = engineDb.listObservedListings(person.id, brokerId);
+          if (sqlListings.length > 0) {
+            const scoredCandidates: MatchScoreResult[] = sqlListings.map((row) => ({
+              candidate: row.candidate,
+              score: row.score,
+              matchedFields: row.matchedFields,
+              signals: row.signals,
+              ...(row.matchedName ? { matchedName: row.matchedName } : {}),
+              ...(row.status === "dismissed" || row.dismissed ? { dismissed: true } : {}),
+              ...(row.doppelgangerMatch ? { doppelgangerMatch: row.doppelgangerMatch } : {}),
+            }));
+            const active = scoredCandidates.filter((s) => !s.dismissed);
+            const bestActive = active[0];
+            const hasEligibleActiveMatch = Boolean(
+              bestActive && bestActive.score >= MATCH_CONFIDENCE_THRESHOLD,
+            );
+            const capturedAt =
+              lifecycles.get(brokerId)?.lastSearchAt ||
+              entry?.pendingMatches?.capturedAt ||
+              entry?.lastRunAt ||
+              sqlListings[0]!.lastSeenAt;
+            if (capturedAt > newestCapturedAt) newestCapturedAt = capturedAt;
+            hydratedResults.push({
+              broker: brokerId,
+              status:
+                !entry || entry.lastStatus === "dry_run_match_found" || entry.lastStatus === "no_match_found"
+                  ? hasEligibleActiveMatch
+                    ? "dry_run_match_found"
+                    : "no_match_found"
+                  : (entry.lastStatus as BrokerRunResult["status"]),
+              timestamp: capturedAt,
+              evidence: {
+                persistedSnapshot: true,
+                engineDb: true,
+                candidateCount: scoredCandidates.length,
+                activeCandidateCount: active.length,
+                bestScore: Math.round((bestActive?.score ?? 0) * 100) / 100,
+              },
+              matchDetails: bestActive ?? scoredCandidates[0],
+              scoredCandidates,
+            });
+            continue;
+          }
+          if (!entry?.pendingMatches || entry.pendingMatches.candidates.length === 0) continue;
+          const rescored = rescorePendingMatchSnapshot(
+            entry.pendingMatches,
+            profile,
+            brokerId,
+            person.dismissedCandidates ?? [],
+          );
+          const active = rescored.scoredCandidates.filter((s) => !s.dismissed);
+          const bestActive = active[0];
+          const capturedAt = entry.pendingMatches.capturedAt || entry.lastRunAt;
+          if (capturedAt > newestCapturedAt) newestCapturedAt = capturedAt;
+          hydratedResults.push({
+            broker: brokerId,
+            status:
+              entry.lastStatus === "dry_run_match_found" || entry.lastStatus === "no_match_found"
+                ? rescored.hasEligibleActiveMatch
+                  ? "dry_run_match_found"
+                  : "no_match_found"
+                : (entry.lastStatus as BrokerRunResult["status"]),
+            timestamp: capturedAt,
+            evidence: {
+              persistedSnapshot: true,
+              candidateCount: rescored.scoredCandidates.length,
+              activeCandidateCount: active.length,
+              bestScore: Math.round((bestActive?.score ?? 0) * 100) / 100,
+            },
+            matchDetails: bestActive ?? rescored.scoredCandidates[0],
+            scoredCandidates: rescored.scoredCandidates,
+          });
+        }
+      });
       if (hydratedResults.length > 0) {
         jobs.push({
           jobId: `persisted-${personId}`,
@@ -4769,11 +5291,20 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     const allowPaywallBypass = effectiveRunSettings.allowPaywallBypass;
     const strictNameOnlySearch = effectiveRunSettings.strictNameOnlySearch;
 
+    const { key: runEngineKey, dbPath: runEngineDbPath, loaded: runLoadedHousehold } =
+      await ensureEngineDbKey(ctx, household, false);
+
     // Launch asynchronously so long browser searches return immediately with
     // 202 and the WebUI can poll GET /api/runs/:jobId for live progress.
     const runController = new AbortController();
     activeRunController = runController;
     void (async () => {
+      const runDb = new EngineDatabase(runEngineDbPath, runEngineKey);
+      const backfillMarker = `${unlockGeneration}:${runEngineDbPath}`;
+      if (backfilledEngineDbKey !== backfillMarker) {
+        runDb.backfillFromHousehold(runLoadedHousehold);
+        backfilledEngineDbKey = backfillMarker;
+      }
       try {
         await withBrowserPage(async (page) => {
           await runBrokersForPerson({
@@ -4800,7 +5331,49 @@ export function buildServer(options: WebServerOptions = {}): Hono {
                 job.skippedBrokers.push(ev.brokerId);
                 job.completedBrokers++;
               } else if (ev.phase === "completed") {
-                if (ev.result) job.results.push(ev.result);
+                if (ev.result) {
+                  job.results.push(ev.result);
+                  if (runDb.isOpen()) {
+                    try {
+                      if (
+                        Array.isArray(ev.result.scoredCandidates) &&
+                        ev.result.scoredCandidates.length > 0
+                      ) {
+                        runDb.recordSearchListings(
+                          personId,
+                          ev.result.broker,
+                          ev.result.scoredCandidates,
+                          {
+                            observedAt: ev.result.timestamp,
+                            statusHint: ev.result.status,
+                          },
+                        );
+                      } else if (ev.result.status === "no_match_found") {
+                        runDb.recordSearchListings(personId, ev.result.broker, [], {
+                          observedAt: ev.result.timestamp,
+                          statusHint: ev.result.status,
+                        });
+                      } else if (ev.result.status === "submitted") {
+                        runDb.markBrokerListingsSubmitted(personId, ev.result.broker);
+                        runDb.transitionBrokerStage(personId, ev.result.broker, {
+                          stage: "awaiting_broker_response",
+                          optOutChannel: "web",
+                          at: ev.result.timestamp,
+                          eventType: "web_opt_out_succeeded",
+                          summaryCode: "WEB_OPT_OUT_SUBMITTED",
+                        });
+                      } else if (ev.result.status === "requires_manual_verification") {
+                        runDb.transitionBrokerStage(personId, ev.result.broker, {
+                          stage: "manual_blocked",
+                          at: ev.result.timestamp,
+                          summaryCode: "REQUIRES_MANUAL_VERIFICATION",
+                        });
+                      }
+                    } catch {
+                      // Non-fatal: in-memory job & household vault remain intact.
+                    }
+                  }
+                }
                 job.completedBrokers++;
               }
             },
@@ -4814,6 +5387,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         job.status = "failed";
         job.error = err instanceof Error ? err.message : String(err);
       } finally {
+        runDb.close();
+        runEngineKey.fill(0);
         job.currentBroker = null;
         job.completedAt = new Date().toISOString();
         if (activeRunController === runController) {
@@ -4826,6 +5401,214 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     })();
 
     return c.json(job, 202);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Spec 022: Broker Timeline (unlimited listings + events + email ledger) &
+  // Durable Job Queue endpoints
+  // ---------------------------------------------------------------------------
+
+  const ALLOWED_ENGINE_JOB_TYPES = new Set<EngineJobType>([
+    "search_broker",
+    "web_opt_out",
+    "email_opt_out",
+    "email_follow_up",
+    "imap_sync",
+    "confirm_link",
+    "verify_removal",
+    "health_probe",
+  ]);
+
+  app.get("/api/people/:id/brokers/:brokerId/timeline", async (c) => {
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+
+    const personId = c.req.param("id");
+    const brokerId = c.req.param("brokerId");
+    const household = await ctx.store.load();
+    const person = household.people.find((p) => p.id === personId);
+    if (!person) return c.json({ error: "Person not found" }, 404);
+
+    const listingsLimitParam = Number(c.req.query("listingsLimit") || "200");
+    const listingsOffsetParam = Number(c.req.query("listingsOffset") || "0");
+    const boundedListingsLimit = Number.isFinite(listingsLimitParam)
+      ? Math.max(1, Math.min(1000, Math.trunc(listingsLimitParam)))
+      : 200;
+    const boundedListingsOffset = Number.isFinite(listingsOffsetParam)
+      ? Math.max(0, Math.trunc(listingsOffsetParam))
+      : 0;
+
+    const timeline = await withEngineDb(ctx, household, (engineDb) =>
+      engineDb.getBrokerTimeline(personId, brokerId, new Date(now()), {
+        listingsLimit: boundedListingsLimit,
+        listingsOffset: boundedListingsOffset,
+      }),
+    );
+    return c.json(timeline);
+  });
+
+  app.get("/api/engine/queue", async (c) => {
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+
+    const household = await ctx.store.load();
+    const personId = c.req.query("personId") || undefined;
+    const brokerId = c.req.query("brokerId") || undefined;
+    const statusParam = c.req.query("status") || undefined;
+    const limitParam = Number(c.req.query("limit") || "100");
+    const boundedLimit = Number.isFinite(limitParam)
+      ? Math.max(1, Math.min(500, Math.trunc(limitParam)))
+      : 100;
+    const nowIso = new Date(now()).toISOString();
+
+    const result = await withEngineDb(ctx, household, (engineDb) => ({
+      stats: engineDb.getQueueStats(nowIso),
+      jobs: engineDb.listJobs({
+        ...(personId ? { personId } : {}),
+        ...(brokerId ? { brokerId } : {}),
+        ...(statusParam === "active" ||
+        statusParam === "queued" ||
+        statusParam === "running" ||
+        statusParam === "awaiting_approval" ||
+        statusParam === "completed" ||
+        statusParam === "failed" ||
+        statusParam === "cancelled"
+          ? { status: statusParam }
+          : {}),
+        limit: boundedLimit,
+      }),
+    }));
+    return c.json(result);
+  });
+
+  const SAFE_ENGINE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+  const MAX_ENGINE_JOB_BODY_BYTES = 20_480;
+  const MAX_ENGINE_JOB_PAYLOAD_BYTES = 16_384;
+
+  app.post("/api/engine/jobs", async (c) => {
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+
+    // Enforce hard request-body byte limit BEFORE JSON.parse to prevent memory/CPU DoS (V-222610)
+    const contentLengthHeader = Number(c.req.header("content-length") || "0");
+    if (Number.isFinite(contentLengthHeader) && contentLengthHeader > MAX_ENGINE_JOB_BODY_BYTES) {
+      return c.json({ error: "Job request body exceeds maximum allowed size (20 KiB)." }, 413);
+    }
+    const rawBody = await c.req.text().catch(() => "");
+    if (Buffer.byteLength(rawBody, "utf8") > MAX_ENGINE_JOB_BODY_BYTES) {
+      return c.json({ error: "Job request body exceeds maximum allowed size (20 KiB)." }, 413);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      parsed = undefined;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return c.json({ error: "Invalid JSON body." }, 400);
+    }
+    const body = parsed as Record<string, unknown>;
+    const personId = typeof body.personId === "string" ? body.personId.trim() : "";
+    const brokerId = typeof body.brokerId === "string" ? body.brokerId.trim() : "";
+    const jobType = typeof body.jobType === "string" ? (body.jobType.trim() as EngineJobType) : null;
+    if (
+      !SAFE_ENGINE_ID_RE.test(personId) ||
+      !SAFE_ENGINE_ID_RE.test(brokerId) ||
+      !jobType ||
+      !ALLOWED_ENGINE_JOB_TYPES.has(jobType)
+    ) {
+      return c.json({ error: "Valid personId, brokerId, and jobType are required." }, 400);
+    }
+
+    const household = await ctx.store.load();
+    if (!household.people.some((p) => p.id === personId)) {
+      return c.json({ error: "Person not found" }, 404);
+    }
+
+    const status =
+      body.status === "awaiting_approval" ? ("awaiting_approval" as const) : ("queued" as const);
+    const rawPriority =
+      typeof body.priority === "number" && Number.isFinite(body.priority) ? Math.trunc(body.priority) : 0;
+    const priority = Math.max(-100, Math.min(100, rawPriority));
+    const runAfter = typeof body.runAfter === "string" && body.runAfter.trim() ? body.runAfter.trim() : undefined;
+    if (runAfter && Number.isNaN(Date.parse(runAfter))) {
+      return c.json({ error: "runAfter must be a valid ISO-8601 timestamp." }, 400);
+    }
+    const dedupeKey =
+      typeof body.dedupeKey === "string" && body.dedupeKey.trim() ? body.dedupeKey.trim() : undefined;
+    if (dedupeKey && !SAFE_ENGINE_ID_RE.test(dedupeKey)) {
+      return c.json({ error: "Invalid dedupeKey format." }, 400);
+    }
+    const payload =
+      body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)
+        ? (body.payload as Record<string, unknown>)
+        : undefined;
+    if (payload && Buffer.byteLength(JSON.stringify(payload), "utf8") > MAX_ENGINE_JOB_PAYLOAD_BYTES) {
+      return c.json({ error: "Job payload exceeds maximum allowed size (16 KiB)." }, 413);
+    }
+
+    const result = await withEngineDb(ctx, household, (engineDb) =>
+      engineDb.enqueueJob({
+        personId,
+        brokerId,
+        jobType,
+        status,
+        priority,
+        ...(runAfter ? { runAfter } : {}),
+        ...(dedupeKey ? { dedupeKey } : {}),
+        ...(payload ? { payload } : {}),
+      }),
+    );
+    return c.json(result, 201);
+  });
+
+  app.post("/api/engine/jobs/approve-all", async (c) => {
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+
+    const parsed = await c.req.json<unknown>().catch(() => ({}));
+    const body = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+    const personId = typeof body.personId === "string" && body.personId.trim() ? body.personId.trim() : undefined;
+    const household = await ctx.store.load();
+    const approved = await withEngineDb(ctx, household, (engineDb) =>
+      engineDb.approveAllPendingJobs(personId, new Date(now()).toISOString()),
+    );
+    return c.json({ approved });
+  });
+
+  app.post("/api/engine/jobs/:jobId/cancel", async (c) => {
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+    const household = await ctx.store.load();
+    const ok = await withEngineDb(ctx, household, (engineDb) =>
+      engineDb.cancelJob(c.req.param("jobId"), new Date(now()).toISOString()),
+    );
+    if (!ok) return c.json({ error: "Job not found or cannot be cancelled." }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/engine/jobs/:jobId/retry", async (c) => {
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+    const household = await ctx.store.load();
+    const ok = await withEngineDb(ctx, household, (engineDb) =>
+      engineDb.retryJob(c.req.param("jobId"), new Date(now()).toISOString()),
+    );
+    if (!ok) return c.json({ error: "Job not found or cannot be retried." }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/engine/jobs/:jobId/approve", async (c) => {
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+    const household = await ctx.store.load();
+    const ok = await withEngineDb(ctx, household, (engineDb) =>
+      engineDb.approveJob(c.req.param("jobId"), new Date(now()).toISOString()),
+    );
+    if (!ok) return c.json({ error: "Job not found or not awaiting approval." }, 404);
+    return c.json({ ok: true });
   });
 
   // Static asset serving (the frontend) LAST — explicit /api/* routes must
@@ -4852,6 +5635,7 @@ export function start(
   let cleanup: (() => void) | undefined;
   const app = buildServer({
     ...options,
+    enableBackgroundWorker: options?.enableBackgroundWorker ?? true,
     enableHsts,
     tlsEnabled,
     onRegisterCleanup: (fn) => {

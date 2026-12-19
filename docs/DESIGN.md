@@ -348,6 +348,18 @@ headers, and CIS/DISA STIG container hardening.
   draft removal emails across restarts, vault locks, and scheduled runs. Both
   fields are stripped by `JsonlRunLogger` before writing to `.runs.jsonl` and
   are never exposed over MCP tools.
+- **Encrypted SQLite Operational Engine, Unlimited Listings & Durable Job Queue (Spec 022):**
+  `packages/core/src/engine-db/` (`EngineDatabase`, `DurableJobRunner`, `crypto.ts`, `types.ts`)
+  provides a zero-dependency embedded SQLite WAL engine (`node:sqlite`, `<storePath>.engine.db`)
+  with **row-level AES-256-GCM + AAD encryption** keyed from a vault-resident 32-byte `engineDbKey`
+  (never exposed in API responses and zeroed immediately on lock/shutdown). Every broker search
+  candidate is preserved without a 25-item cap in `observed_listings` (`first_seen_at`,
+  `last_seen_at`, `disappeared_at`, `reappeared_count`), enabling instant local re-scoring whenever
+  profile identifiers or dismissals change without re-scraping. Per-broker `broker_lifecycle`
+  tracks 14 operational stages, `daysInStage`, and `slaDaysRemaining`, backed by append-only
+  `broker_events`, encrypted `email_messages`, and a crash-recoverable `jobs` queue exposed via
+  `GET /api/people/:id/brokers/:brokerId/timeline`, `GET /api/engine/queue`, and
+  `POST /api/engine/jobs` (`/approve`, `/approve-all`, `/cancel`, `/retry`).
 - **Email deletion letters, reply triage, and encrypted lifecycle (issue
   #9, shipped 2026-12-14):**
   `packages/core/src/email/` (`jurisdictions.ts`, `letter-generator.ts`,

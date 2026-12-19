@@ -10,7 +10,7 @@
     "apps/*"
   ],
   "engines": {
-    "node": ">=22.12"
+    "node": ">=22.13"
   },
   "scripts": {
     "prepare": "node -e \"import('node:fs').then(async fs=>{if(fs.existsSync('.git')&&fs.existsSync('.githooks')){const cp=await import('node:child_process');cp.spawnSync('git',['config','core.hooksPath','.githooks'],{stdio:'inherit'})}})\"",

@@ -253,6 +253,10 @@
           <span id="sidebar-vault-label">Vault unlocked</span>
         </div>
         <div class="sidebar-footer-actions">
+          <button id="open-queue-modal-btn" type="button" class="btn btn-secondary btn-sm" title="Durable background job queue">
+            <span>Queue</span>
+            <span id="queue-count-badge" class="badge badge-muted" hidden>0</span>
+          </button>
           <button id="app-theme-toggle" type="button" class="btn btn-secondary btn-sm" title="Switch theme"></button>
           <button id="lock-button" type="button" class="btn btn-outline-danger btn-sm" hidden>
             <span class="btn-icon-slot" data-icon="lock"></span>
@@ -1725,6 +1729,30 @@
           <button id="import-cppa-cancel-btn" type="button" class="btn btn-secondary">Close</button>
           <button id="import-cppa-submit-btn" type="button" class="btn btn-primary" disabled>Import CSV</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: DURABLE JOB QUEUE (SPEC 022) ==================== -->
+  <div id="engine-queue-modal-backdrop" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-dialog-lg" role="dialog" aria-modal="true" aria-labelledby="engine-queue-modal-title">
+      <div class="modal-header">
+        <div>
+          <h2 id="engine-queue-modal-title" class="modal-title">Durable Job Queue</h2>
+          <p class="modal-subtitle">Encrypted SQLite WAL operational queue — survives restarts and manages searches, opt-outs, and SLA follow-ups.</p>
+        </div>
+        <button id="engine-queue-modal-close" type="button" class="btn-icon" aria-label="Close modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="engine-queue-stats" class="chip-wrap" style="margin-bottom: 12px;"></div>
+        <div id="engine-queue-list"></div>
+      </div>
+      <div class="modal-footer modal-footer-between">
+        <div class="chip-wrap">
+          <button id="engine-queue-approve-all-btn" type="button" class="btn btn-primary btn-sm" hidden>Approve All Pending</button>
+          <button id="engine-queue-refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+        </div>
+        <button id="engine-queue-modal-done" type="button" class="btn btn-secondary">Close</button>
       </div>
     </div>
   </div>

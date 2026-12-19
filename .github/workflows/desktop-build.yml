@@ -7,6 +7,7 @@ on:
       - "apps/desktop/**"
       - "apps/web/**"
       - "packages/core/src/env.ts"
+      - "packages/core/src/engine-db/**"
       - "scripts/stage-desktop-resources.mjs"
       - ".github/workflows/desktop-build.yml"
   push:
@@ -18,6 +19,7 @@ on:
       - "apps/web/src/desktop-host.ts"
       - "apps/web/src/server.ts"
       - "packages/core/src/env.ts"
+      - "packages/core/src/engine-db/**"
       - "scripts/stage-desktop-resources.mjs"
       - ".github/workflows/desktop-build.yml"
   workflow_dispatch:

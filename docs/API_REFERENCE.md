@@ -69,6 +69,7 @@ All `ABROGARE_*` variables also honor legacy `OPTOUTOS_*` aliases where document
 | **Email Transport & Verification** | `GET/PUT /api/settings/email`, `POST /api/email/send`, `POST /api/email/sync-replies` | Zero-credential `mailto:`/copy or optional TLS SMTP/IMAPS with domain-verified confirmation-link safety |
 | **Scheduler** | `GET/PUT /api/scheduler`, `POST /api/scheduler/run-now` | Configure recurring search-only re-scans and optional keep-running-when-locked policy |
 | **BYO E2EE Sync** | `GET/PUT /api/sync/config`, `POST /api/sync/run` | Synchronize AES-256-GCM encrypted vault envelopes over Folder, WebDAV, or S3 SigV4 |
+| **Timeline & Durable Engine Queue** | `GET /api/people/:id/brokers/:brokerId/timeline`, `GET /api/engine/queue`, `POST /api/engine/jobs`, `POST /api/engine/jobs/:jobId/{approve,cancel,retry}`, `POST /api/engine/jobs/approve-all` | Query unlimited encrypted SQLite listings, broker lifecycle/SLA timelines, email ledgers, and durable background jobs |
 | **Privacy Shield & Jurisdictions** | `GET /api/privacy-shield`, `PUT /api/privacy-shield/:id`, `GET /api/jurisdictions` | Track 22 Direct Defense checklists and query 25 statutory privacy-law jurisdictions |
 
 ---

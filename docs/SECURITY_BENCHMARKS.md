@@ -39,7 +39,21 @@ Abrogare targets practical compliance with applicable controls from the **CIS Do
 | **V-222609** | CAT II | Protect against clickjacking | **Implemented** | Both `X-Frame-Options: DENY` and CSP `frame-ancestors 'none'`. |
 | **V-222555** | CAT II | Do not hardcode credentials or secrets in source/images | **Implemented** | Runtime-only `BWS_ACCESS_TOKEN`; automated `repo-hygiene.test.ts` + GitHub CodeQL + Dependabot guard against leaks and vulnerable deps. |
 
-## 3. Known Remaining Hardening Backlog
+## 3. DISA Database SRG (V2R10 / V3R1) & OWASP SQLite Defense-in-Depth
+
+Because SQLite is an embedded in-process library rather than a networked DBMS server, neither CIS nor DISA publishes a standalone SQLite Benchmark/STIG (CIS DB benchmarks cover PostgreSQL, MySQL, MariaDB, Oracle, SQL Server, and MongoDB). Abrogare maps every applicable control from the **DISA Database Security Requirements Guide (DB SRG)**, **DISA ASD STIG V6R5**, and **OWASP ASVS V5.3 / V6** to `<storePath>.engine.db` (`packages/core/src/engine-db/`):
+
+| Control / SRG ID | Requirement | Status | Implementation in Abrogare |
+|---|---|---|---|
+| **SRG-APP-000428 / 000429 / V-222543** | Encrypt sensitive PII at rest with strong authenticated crypto & key separation | **Implemented** | Every PII-bearing payload in `observed_listings`, `broker_events`, `email_messages`, and `jobs` is encrypted with **AES-256-GCM** using fresh 96-bit CSPRNG IVs and row-bound AAD (`table\|rowId\|personId\|brokerId`). Lookup columns (`candidate_id`, `dedupe_key`) store **128-bit keyed HMAC-SHA256 digests** so URL/name-slug IDs never appear in plaintext in `.engine.db` or active WAL/SHM sidecars. The 256-bit `engineDbKey` lives strictly inside the scrypt+AES-256-GCM household vault, never leaves via API/MCP, and is zeroed (`Buffer.fill(0)`) on close/lock. |
+| **SRG-APP-000243 / NIST SC-4** | Restrict OS file permissions & overwrite deleted storage pages | **Implemented** | Parent directory created `0700`; `.engine.db`, `-wal`, and `-shm` enforced `0600` (POSIX) on open and close; **`PRAGMA secure_delete = ON`** zeroes freed B-tree pages on update/delete; `PRAGMA wal_checkpoint(TRUNCATE)` consolidates WAL on close. |
+| **SRG-APP-000251 / V-222610 / ASVS V5.3.4** | Eliminate SQL injection & enforce strict query/input bounds | **Implemented** | 100% static parameterized prepared statements (`?` bindings), `enableDoubleQuotedStringLiterals: false`, strict ID allowlist regex (`^[A-Za-z0-9._:-]{1,128}$`), `limit` clamped `1..500`, `/timeline` listing pagination (`listingsLimit` 1..1000, `listingsOffset`), raw request body byte limit enforced **before** `JSON.parse` (`20 KiB` body / `16 KiB` payload -> `HTTP 413`), and strict `^[A-Z0-9_]{1,64}$` enum sanitization on error/summary codes. |
+| **SRG-APP-000246** | Prevent storage & resource exhaustion | **Implemented** | `PRAGMA max_page_count = 262144` (~1 GiB ceiling), `PRAGMA busy_timeout = 5000`, `PRAGMA temp_store = MEMORY` (zero temp files on disk; CIS Docker `--read-only` safe). |
+| **SQLite Defense-in-Depth (OWASP)** | Disable dynamic extension loading & untrusted schema execution | **Implemented** | Opened via Node.js built-in `node:sqlite` (`DatabaseSync`) with **`allowExtension: false`**, **`enableForeignKeyConstraints: true`**, **`PRAGMA trusted_schema = OFF`**, and **`PRAGMA cell_size_check = ON`** (verified in unit tests and CI's CIS-hardened Docker smoke test). |
+| **SRG-APP-000095 / V-222445** | Non-PII operational audit trail | **Implemented** | All state transitions and job failures record structured non-PII event/error codes in `broker_events` and `.runs.jsonl` without logging PII or credentials. |
+| **Network DB Auth / TLS / Listener / RBAC Controls** | Client-server listener hardening (`pg_hba`, DB TLS, DB user accounts) | **N/A (Eliminated by Architecture)** | Embedded in-process `node:sqlite` opens zero TCP sockets, zero DB network listeners, and zero separate DB daemon accounts. |
+
+## 4. Known Remaining Hardening Backlog
 
 - **Encrypted `.runs.jsonl` audit log option** — currently `.runs.jsonl` is strictly PII-free (statuses, timestamps, broker IDs, error codes only), so it remains plaintext for easy troubleshooting. Optional at-rest log encryption can be added if desired.
 - **Dedicated non-shared Docker network** — when running alongside other container stacks on the same host, keep Abrogare and its solver sidecar on their own isolated Compose bridge network rather than a shared stack network, and never publish FlareSolverr/Byparr port `8191` to the LAN.

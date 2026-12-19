@@ -322,6 +322,21 @@ function stageAppResources({ nodeBinary, skipNpmInstall }) {
     if (!existsSync(resolvedNode)) {
       throw new Error(`--node-binary path does not exist: ${resolvedNode}`);
     }
+    // Verify the staged Node binary supports unflagged built-in `node:sqlite` (>= 22.13)
+    const probeOut = execFileSync(
+      resolvedNode,
+      [
+        "-e",
+        'import("node:sqlite").then(({ DatabaseSync }) => { const d = new DatabaseSync(":memory:", { allowExtension: false }); d.close(); console.log(process.versions.node); })',
+      ],
+      { encoding: "utf8" },
+    ).trim();
+    const [maj, min] = probeOut.split(".").map((n) => Number.parseInt(n, 10));
+    if (!Number.isFinite(maj) || maj < 22 || (maj === 22 && min < 13)) {
+      throw new Error(
+        `Staged Node binary (${resolvedNode}) is v${probeOut}; Abrogare requires Node >= 22.13 for built-in node:sqlite.`,
+      );
+    }
     const nodeOutDir = join(RESOURCES_DIR, "node");
     mkdirSync(nodeOutDir, { recursive: true });
     const targetName = process.platform === "win32" ? "node.exe" : "node";

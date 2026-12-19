@@ -252,6 +252,49 @@ jobs:
               });
               console.log("Built-in patchright + Xvfb smoke title:", title);
               if (title !== "patchright-xvfb-ok") process.exit(1);
+
+              // Verify embedded SQLite WAL EngineDatabase under CIS --cap-drop=ALL --read-only
+              const { EngineDatabase } = await import("./packages/core/dist/index.js");
+              const { randomBytes } = await import("node:crypto");
+              const { readFileSync, statSync, rmSync } = await import("node:fs");
+              const dbPath = "/tmp/abrogare-cis-smoke.engine.db";
+              const key = randomBytes(32);
+              const edb = new EngineDatabase(dbPath, key);
+              try {
+                const posture = edb.getSecurityPosture();
+                if (
+                  posture.journalMode !== "wal" ||
+                  posture.synchronous !== 2 ||
+                  posture.foreignKeys !== 1 ||
+                  posture.secureDelete !== 1 ||
+                  posture.tempStore !== 2 ||
+                  posture.trustedSchema !== 0 ||
+                  posture.cellSizeCheck !== 1 ||
+                  posture.maxPageCount !== 262144
+                ) {
+                  throw new Error("Unexpected SQLite security posture: " + JSON.stringify(posture));
+                }
+                edb.enqueueJob({
+                  personId: "cis-smoke-person",
+                  brokerId: "usphonebook",
+                  jobType: "search_broker",
+                  payload: { canary: "CIS_ZERO_PLAINTEXT_CANARY_9981" },
+                });
+                const mode = statSync(dbPath).mode & 0o777;
+                if (mode !== 0o600) {
+                  throw new Error("Expected engine.db mode 0600, got 0" + mode.toString(8));
+                }
+              } finally {
+                edb.close();
+              }
+              const rawBytes = readFileSync(dbPath).toString("latin1");
+              if (rawBytes.includes("CIS_ZERO_PLAINTEXT_CANARY_9981")) {
+                throw new Error("Plaintext canary leaked into SQLite engine.db!");
+              }
+              for (const suffix of ["", "-wal", "-shm"]) {
+                rmSync(dbPath + suffix, { force: true });
+              }
+              console.log("CIS/DB-SRG SQLite EngineDatabase posture & 0600/AES-GCM verified");
             })().catch((e) => { console.error(e); process.exit(1); });
           '
 
