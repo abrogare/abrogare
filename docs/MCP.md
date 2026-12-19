@@ -21,10 +21,21 @@ Abrogare enforces a hard two-tier boundary for AI integrations (Spec `004`):
 | --- | --- | --- |
 | `abrogare_list_brokers` | Yes | Lists registered Tier A broker adapters (capabilities, compliance emails, cadence) plus safe aggregate Tier B / custom `catalogSummary` counts. |
 | `abrogare_get_system_status` | Yes | Reports vault lock state, built-in/external solver readiness, and boolean SMTP/IMAP readiness (no URLs or secrets). |
+| `abrogare_get_email_setup_status` | Yes | Reports non-PII email transport readiness (preset, hosts/ports, TLS mode, alias strategy, boolean credential presence, `passwordSource`) plus an optional live MX/SPF/DKIM/DMARC `checkDns: true` check without echoing email addresses or domains. |
+| `abrogare_test_email_transport` | No (`vault_locked`) | Runs live read-only SMTP and/or IMAPS connection verification and scrubs emails, credentials, and household PII from server errors. |
 | `abrogare_get_dashboard_summary` | No (`vault_locked`) | Summarizes per-opaque-person Tier A broker coverage, due checks, aggregate Tier B / custom `registryRequests` counts, overdue statutory email deadlines, and non-PII built-in `scheduler` status + `duePairsCount`. |
+| `abrogare_get_progress_digest` | No (`vault_locked`) | Returns strictly zero-PII household progress metrics (totals, removal counts, active follow-ups). |
 | `abrogare_get_audit_log` | Yes (with log path) | Reads recent entries from the non-PII `.runs.jsonl` audit log using opaque person keys (redacting any `custom-*` broker slug to `"custom_broker"`). |
 | `abrogare_run_due_checks` | No (`vault_locked`) | Runs search-only (`dryRun: true`) due checks and returns candidate counts + confidence bands only. |
 | `abrogare_sync_email_replies` | No (`vault_locked`) | Polls configured IMAPS inbox and returns non-PII request state transitions keyed by `personKey`, `brokerId`, and `ref`. |
+
+## Opt-In Setup Tool (`ABROGARE_MCP_ALLOW_SETUP=1`, Reference-Only Credentials)
+
+By default, MCP is strictly read-only/dry-run and does **not** expose `abrogare_configure_email_transport`. To let an AI assistant configure SMTP/IMAP transport during initial setup without ever pasting passwords into chat, set `ABROGARE_MCP_ALLOW_SETUP=1` (see [`docs/EMAIL_SETUP.md`](./EMAIL_SETUP.md)):
+
+- **`abrogare_configure_email_transport`:** Applies provider-preset defaults (`purelymail`, `migadu`, `fastmail`, `custom`) and persists validated transport settings into the encrypted household vault.
+- **Zero-secret-in-LLM-context rule:** Raw `password`/`imapPassword` arguments are rejected fail-closed by strict schema validation. Credentials bind strictly by reference via `passwordSource: "env"` (`ABROGARE_SMTP_PASSWORD` in process env) or `passwordSource: "bws"` + strict UUID `bwsSecretId` (fetched directly from Bitwarden Secrets Manager into the encrypted vault).
+- **Turn off after setup:** Unset `ABROGARE_MCP_ALLOW_SETUP` once verified to return MCP to default Tier 1 read-only posture.
 
 ## Transport 1: Local `stdio` (`abrogare-mcp`, Recommended)
 
