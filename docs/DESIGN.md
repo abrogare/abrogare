@@ -337,12 +337,17 @@ headers, and CIS/DISA STIG container hardening.
   single-broker `candidateId` targeting (HTTP `400` if paired with multiple
   brokers), resets automatically back to search-only after every run, and
   still flows exclusively through `runRemoval()`'s on-device match gate.
-- **Reviewability and request transparency (in-memory only):** every run
-  result returns `scoredCandidates` (all records sorted by local match score
-  with per-field `signals` and `profileUrl`) and `requestDisclosure` (exact
-  `targetUrl`, `transport`, `valuesSent`, `fieldsWithheld`, and
-  `optOutPreview`). Both fields live strictly in localhost RAM for the Web
-  UI and are stripped by `JsonlRunLogger` before writing to disk.
+- **Reviewability, persistent match snapshots, and request transparency (Spec 021):**
+  every run result returns `scoredCandidates` (all records sorted by local
+  match score with per-field `signals` and `profileUrl`) and
+  `requestDisclosure` (exact `targetUrl`, `transport`, `valuesSent`,
+  `fieldsWithheld`, and `optOutPreview`). Outbound `requestDisclosure` lives
+  strictly in localhost RAM for the Web UI; bounded candidate snapshots
+  (`pendingMatches`, max 25 per broker) persist inside `brokerRunHistory` in
+  the AES-256-GCM encrypted household vault so users can review, dismiss, or
+  draft removal emails across restarts, vault locks, and scheduled runs. Both
+  fields are stripped by `JsonlRunLogger` before writing to `.runs.jsonl` and
+  are never exposed over MCP tools.
 - **Email deletion letters, reply triage, and encrypted lifecycle (issue
   #9, shipped 2026-12-14):**
   `packages/core/src/email/` (`jurisdictions.ts`, `letter-generator.ts`,

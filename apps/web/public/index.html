@@ -171,75 +171,80 @@
           <span class="nav-text">Brokers &amp; Runs</span>
           <span id="nav-count-brokers" class="nav-badge">47</span>
         </button>
-        <button id="nav-directory" type="button" class="nav-item" data-nav="directory">
-          <span class="nav-icon" data-icon="book"></span>
-          <span class="nav-text">Broker Directory</span>
-          <span id="nav-count-directory" class="nav-badge">796</span>
-        </button>
-        <button id="nav-relationships" type="button" class="nav-item" data-nav="relationships">
-          <span class="nav-icon" data-icon="link"></span>
-          <span class="nav-text">Relationships</span>
-          <span id="nav-count-rels" class="nav-badge">0</span>
-        </button>
         <button id="nav-privacy-shield" type="button" class="nav-item" data-nav="privacy-shield">
           <span class="nav-icon" data-icon="shield"></span>
           <span class="nav-text">Direct Defenses</span>
           <span id="nav-badge-shield" class="nav-badge">0/22</span>
         </button>
-        <button id="nav-logs" type="button" class="nav-item" data-nav="logs">
+
+        <div class="nav-section-label nav-section-label-secondary">More Tools</div>
+        <button id="nav-directory" type="button" class="nav-item nav-item-secondary" data-nav="directory">
+          <span class="nav-icon" data-icon="book"></span>
+          <span class="nav-text">Broker Directory</span>
+          <span id="nav-count-directory" class="nav-badge">796</span>
+        </button>
+        <button id="nav-relationships" type="button" class="nav-item nav-item-secondary" data-nav="relationships">
+          <span class="nav-icon" data-icon="link"></span>
+          <span class="nav-text">Relationships</span>
+          <span id="nav-count-rels" class="nav-badge">0</span>
+        </button>
+        <button id="nav-logs" type="button" class="nav-item nav-item-secondary" data-nav="logs">
           <span class="nav-icon" data-icon="file"></span>
           <span class="nav-text">Audit Log</span>
           <span id="nav-count-logs" class="nav-badge">0</span>
         </button>
       </nav>
 
-      <!-- System Readiness Panel -->
+      <!-- Compact Collapsible System Readiness Panel -->
       <div class="sidebar-status">
         <div class="sidebar-status-header">
-          <div class="nav-section-label">Engine Status</div>
-          <button id="open-settings-button" type="button" class="btn btn-secondary btn-xs" title="Configure solvers, paywall bypass, and session timeout">
+          <div class="nav-section-label">System</div>
+          <button id="open-settings-button" type="button" class="btn btn-secondary btn-xs" title="Configure email, solvers, scheduler, and session timeout">
             Settings
           </button>
         </div>
-        <div class="status-list">
-          <div id="status-flaresolverr" class="status-row">
-            <span class="status-dot dot-muted"></span>
-            <span class="status-name">
-              FlareSolverr
-              <button type="button" class="info-tip" aria-label="About FlareSolverr / Byparr" data-tooltip="Optional local Cloudflare clearance proxy (FlareSolverr or drop-in Byparr) used for brokers behind JS challenges like Advanced Background Checks. Never sends data to third-party APIs.">?</button>
-            </span>
-            <span class="status-val">Checking…</span>
+        <details id="sidebar-engine-details" class="sidebar-engine-details">
+          <summary class="sidebar-engine-summary">Engine &amp; Solver Status</summary>
+          <div class="status-list">
+            <div id="status-flaresolverr" class="status-row">
+              <span class="status-dot dot-muted"></span>
+              <span class="status-name">
+                FlareSolverr
+                <button type="button" class="info-tip" aria-label="About FlareSolverr / Byparr" data-tooltip="Optional local Cloudflare clearance proxy (FlareSolverr or drop-in Byparr) used for brokers behind JS challenges like Advanced Background Checks. Never sends data to third-party APIs.">?</button>
+              </span>
+              <span class="status-val">Checking…</span>
+            </div>
+            <div id="status-turnstile" class="status-row">
+              <span class="status-dot dot-muted"></span>
+              <span class="status-name">
+                Turnstile
+                <button type="button" class="info-tip" aria-label="About Turnstile Solver" data-tooltip="Optional self-hosted Cloudflare Turnstile solver (e.g. EzSolver / Turnstile-Solver) on your local machine or Docker network. Configure its local URL in Settings.">?</button>
+              </span>
+              <span class="status-val">—</span>
+            </div>
+            <div id="status-paywall" class="status-row">
+              <span class="status-dot dot-muted"></span>
+              <span class="status-name">
+                Paywall Bypass
+                <button type="button" class="info-tip" aria-label="About Free Paywall Bypass" data-tooltip="Opt-in flag allowing adapters with a verified, free non-paid opt-out path to skip broker upsell screens. Abrogare never pays brokers or stores payment info.">?</button>
+              </span>
+              <span class="status-val">Off</span>
+            </div>
+            <div id="status-brokers" class="status-row">
+              <span class="status-dot dot-sky"></span>
+              <span class="status-name">Adapters</span>
+              <span class="status-val">47 Tier A · 749 dir</span>
+            </div>
+            <div id="status-scheduler" class="status-row">
+              <span class="status-dot dot-muted"></span>
+              <span class="status-name">
+                Scheduler
+                <button type="button" class="info-tip" aria-label="About Built-in Scheduler" data-tooltip="Opt-in in-app recurring search-only re-scans and read-only IMAPS reply syncs. Never auto-submits opt-outs or sends emails.">?</button>
+              </span>
+              <span class="status-val">Off</span>
+            </div>
           </div>
-          <div id="status-turnstile" class="status-row">
-            <span class="status-dot dot-muted"></span>
-            <span class="status-name">
-              Turnstile
-              <button type="button" class="info-tip" aria-label="About Turnstile Solver" data-tooltip="Optional self-hosted Cloudflare Turnstile solver (e.g. EzSolver / Turnstile-Solver) on your local machine or Docker network. Configure its local URL in Settings.">?</button>
-            </span>
-            <span class="status-val">—</span>
-          </div>
-          <div id="status-paywall" class="status-row">
-            <span class="status-dot dot-muted"></span>
-            <span class="status-name">
-              Paywall Bypass
-              <button type="button" class="info-tip" aria-label="About Free Paywall Bypass" data-tooltip="Opt-in flag allowing adapters with a verified, free non-paid opt-out path to skip broker upsell screens. Abrogare never pays brokers or stores payment info.">?</button>
-            </span>
-            <span class="status-val">Off</span>
-          </div>
-          <div id="status-brokers" class="status-row">
-            <span class="status-dot dot-sky"></span>
-            <span class="status-name">Adapters</span>
-            <span class="status-val">47 Tier A · 749 dir</span>
-          </div>
-          <div id="status-scheduler" class="status-row">
-            <span class="status-dot dot-muted"></span>
-            <span class="status-name">
-              Scheduler
-              <button type="button" class="info-tip" aria-label="About Built-in Scheduler" data-tooltip="Opt-in in-app recurring search-only re-scans and read-only IMAPS reply syncs. Never auto-submits opt-outs or sends emails.">?</button>
-            </span>
-            <span class="status-val">Off</span>
-          </div>
-        </div>
+        </details>
       </div>
 
       <div class="sidebar-footer">
@@ -321,8 +326,31 @@
             </div>
           </div>
 
-          <!-- 6 Live Executive KPI Cards -->
-          <div class="overview-kpi-grid">
+          <!-- Unified Action Queue (Promoted First — What Needs Your Attention Now) -->
+          <div id="overview-needs-you-panel" class="panel">
+            <div class="panel-header-inline">
+              <div>
+                <h2 class="panel-title">Action Queue &amp; Matches to Review</h2>
+                <p class="panel-desc">Pending broker matches, confirmation links, overdue deadlines, and pushback across your household.</p>
+              </div>
+              <div id="needs-you-filters" class="needs-filter-bar" role="group" aria-label="Filter action queue">
+                <button type="button" class="btn btn-xs btn-primary" data-needs-filter="all">All</button>
+                <button type="button" class="btn btn-xs btn-secondary" data-needs-filter="match_review">Matches</button>
+                <button type="button" class="btn btn-xs btn-secondary" data-needs-filter="overdue_deadline">Overdue</button>
+                <button type="button" class="btn btn-xs btn-secondary" data-needs-filter="confirmation_required">Confirmations</button>
+                <button type="button" class="btn btn-xs btn-secondary" data-needs-filter="broker_pushback">Pushback</button>
+                <button type="button" class="btn btn-xs btn-secondary" data-needs-filter="ca_drop">CA DROP</button>
+              </div>
+            </div>
+            <div id="needs-you-empty" class="callout callout-emerald" hidden>
+              <div class="callout-title">You're all caught up</div>
+              <p class="callout-body">No pending confirmations, overdue statutory clocks, or unreviewed matches need your action right now.</p>
+            </div>
+            <div id="needs-you-list" class="needs-you-list"></div>
+          </div>
+
+          <!-- Compact Household KPI Summary -->
+          <div class="overview-kpi-grid overview-kpi-compact">
             <div class="kpi-card">
               <div class="kpi-top">
                 <span class="kpi-label">Action Queue</span>
@@ -371,29 +399,6 @@
               <div id="ov-kpi-scheduler" class="kpi-value kpi-value-sm">Off</div>
               <div id="ov-kpi-scheduler-sub" class="kpi-sub">Enable in Settings</div>
             </div>
-          </div>
-
-          <!-- Unified Action Queue -->
-          <div id="overview-needs-you-panel" class="panel">
-            <div class="panel-header-inline">
-              <div>
-                <h2 class="panel-title">Action Queue</h2>
-                <p class="panel-desc">Every overdue deadline, confirmation link, broker pushback, unreviewed match, and California DROP task across your entire household.</p>
-              </div>
-              <div id="needs-you-filters" class="needs-filter-bar" role="group" aria-label="Filter action queue">
-                <button type="button" class="btn btn-xs btn-primary" data-needs-filter="all">All</button>
-                <button type="button" class="btn btn-xs btn-secondary" data-needs-filter="overdue_deadline">Overdue</button>
-                <button type="button" class="btn btn-xs btn-secondary" data-needs-filter="confirmation_required">Confirmations</button>
-                <button type="button" class="btn btn-xs btn-secondary" data-needs-filter="broker_pushback">Pushback</button>
-                <button type="button" class="btn btn-xs btn-secondary" data-needs-filter="match_review">Matches</button>
-                <button type="button" class="btn btn-xs btn-secondary" data-needs-filter="ca_drop">CA DROP</button>
-              </div>
-            </div>
-            <div id="needs-you-empty" class="callout callout-emerald" hidden>
-              <div class="callout-title">You're all caught up</div>
-              <p class="callout-body">No pending confirmations, overdue statutory clocks, or unreviewed matches need your action right now.</p>
-            </div>
-            <div id="needs-you-list" class="needs-you-list"></div>
           </div>
 
           <!-- Lower Split: Per-Person Health + Recent Activity -->
@@ -604,38 +609,20 @@
             </div>
           </div>
 
-          <!-- Issue #15 Run Control Card -->
-          <div class="panel run-panel">
-            <div class="panel-header-inline">
-              <div>
-                <h2 class="panel-title">Run Control</h2>
-                <p class="panel-desc">Search-only dry run is enforced by default on every load and resets automatically after every run.</p>
+          <!-- Compact Run Control Bar -->
+          <div class="panel run-panel run-panel-compact">
+            <div class="run-compact-top">
+              <div class="mode-bar" role="radiogroup" aria-label="Broker run mode">
+                <label class="mode-pill mode-card-safe selected" for="mode-search-only" id="mode-card-search">
+                  <input type="radio" name="run-mode" id="mode-search-only" value="search-only" checked />
+                  <span>Search Only (Safe Default)</span>
+                </label>
+                <label class="mode-pill mode-card-danger" for="mode-execute" id="mode-card-execute">
+                  <input type="radio" name="run-mode" id="mode-execute" value="execute" />
+                  <span>Live Removal (Opt-In)</span>
+                </label>
               </div>
               <span id="run-mode-pill" class="badge badge-sky">SEARCH-ONLY DEFAULT</span>
-            </div>
-
-            <div class="mode-cards">
-              <label class="mode-card mode-card-safe" for="mode-search-only" id="mode-card-search">
-                <input type="radio" name="run-mode" id="mode-search-only" value="search-only" checked />
-                <div class="mode-card-body">
-                  <div class="mode-card-top">
-                    <span class="mode-card-title">Search Only (Dry Run)</span>
-                    <span class="badge badge-emerald">Default · Safe</span>
-                  </div>
-                  <p class="mode-card-desc">Queries brokers with minimal fields and scores matches locally on your device. Never submits opt-out forms.</p>
-                </div>
-              </label>
-
-              <label class="mode-card mode-card-danger" for="mode-execute" id="mode-card-execute">
-                <input type="radio" name="run-mode" id="mode-execute" value="execute" />
-                <div class="mode-card-body">
-                  <div class="mode-card-top">
-                    <span class="mode-card-title">Live Removal (Execute)</span>
-                    <span class="badge badge-danger">Opt-In</span>
-                  </div>
-                  <p class="mode-card-desc">Submits real opt-out requests ONLY when local match confidence reaches ≥ 60%. Fails closed on CAPTCHAs or login walls.</p>
-                </div>
-              </label>
             </div>
 
             <div id="execute-guardrail" class="callout callout-danger guardrail-box" hidden>
@@ -656,7 +643,6 @@
                   <span>Search Live Brokers</span>
                 </button>
                 <button id="run-due-button" type="button" class="btn btn-secondary">Search Due Only</button>
-                <button id="run-all-11-button" type="button" class="btn btn-secondary">Check All 11</button>
               </div>
               <span id="run-mode-hint" class="run-hint">Safe default active — searches only, zero submissions.</span>
             </div>
@@ -681,12 +667,12 @@
 
           <!-- Broker Filter & List -->
           <div class="panel">
-            <div id="broker-coverage-banner" class="callout callout-info coverage-banner">
-              <div class="callout-title" id="broker-coverage-title">Live search coverage</div>
-              <p class="callout-body" id="broker-coverage-body">
+            <details id="broker-coverage-details" class="coverage-details">
+              <summary id="broker-coverage-title" class="coverage-summary">Live search coverage</summary>
+              <p class="coverage-body" id="broker-coverage-body">
                 Loading broker capabilities…
               </p>
-            </div>
+            </details>
 
             <div class="broker-toolbar">
               <div class="filter-pills" role="tablist" aria-label="Filter brokers">

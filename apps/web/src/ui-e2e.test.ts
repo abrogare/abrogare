@@ -132,6 +132,30 @@ describe("Spec 016b: Consumer Web UI Parity & Playwright Chromium E2E", () => {
                 transport: "smtp",
               },
             },
+            usphonebook: {
+              lastRunAt: "2026-12-18T12:00:00.000Z",
+              lastStatus: "dry_run_match_found",
+              pendingMatches: {
+                capturedAt: "2026-12-18T12:00:00.000Z",
+                candidates: [
+                  {
+                    candidateId: "e2e-persisted-cand-1",
+                    profileUrl: "https://www.usphonebook.com/riley-synthetic/e2e-persisted-cand-1",
+                    observedName: "Riley Synthetic",
+                    observedCity: "Los Angeles",
+                    observedState: "CA",
+                    observedZip: "90001",
+                    score: 0.85,
+                    matchedFields: ["name", "city", "state"],
+                    signals: [
+                      { field: "name", weight: 0.45, matched: true, observed: "Riley Synthetic" },
+                      { field: "city", weight: 0.2, matched: true, observed: "Los Angeles" },
+                      { field: "state", weight: 0.2, matched: true, observed: "CA" },
+                    ],
+                  },
+                ],
+              },
+            },
           },
           dismissedCandidates: [],
         },
@@ -374,6 +398,49 @@ describe("Spec 016b: Consumer Web UI Parity & Playwright Chromium E2E", () => {
         const status = document.getElementById("cascade-suppression-status")?.textContent ?? "";
         return /cascade|sibling|suppressed|marked/i.test(status);
       });
+      await page.click("#review-modal-close");
+
+      // Spec 021: UI declutter + persisted candidate-first match review surviving cold start (empty RAM)
+      expect(await page.locator("#run-all-11-button").count()).toBe(0);
+      expect(
+        await page.evaluate(() => Boolean(document.getElementById("sidebar-engine-details")?.hasAttribute("open"))),
+      ).toBe(false);
+      expect(
+        await page.evaluate(() => Boolean(document.getElementById("broker-coverage-details")?.hasAttribute("open"))),
+      ).toBe(false);
+
+      // Action Queue sits above KPI grid on Overview
+      await page.click('[data-nav="overview"]');
+      await page.waitForSelector("#overview-screen:not([hidden])");
+      const overviewGeometry = await page.evaluate(() => {
+        const queue = document.getElementById("overview-needs-you-panel")?.getBoundingClientRect();
+        const kpi = document.querySelector(".overview-kpi-grid")?.getBoundingClientRect();
+        return { queueTop: queue?.top ?? 99999, kpiTop: kpi?.top ?? 0 };
+      });
+      expect(overviewGeometry.queueTop).toBeLessThan(overviewGeometry.kpiTop);
+
+      // Persisted match review on USPhoneBook (seeded on disk, empty RAM) opens candidate-first modal
+      await page.click('[data-nav="brokers"]');
+      await page.waitForSelector("#dashboard-screen:not([hidden])");
+      const uspReviewBtn = page.locator('[data-review-broker="usphonebook"]');
+      await uspReviewBtn.waitFor({ state: "visible", timeout: 10_000 });
+      expect(await uspReviewBtn.textContent()).toContain("Review (1)");
+      await uspReviewBtn.click();
+      await page.waitForSelector("#review-modal-backdrop:not([hidden])", { timeout: 10_000 });
+
+      const modalText = (await page.textContent("#review-modal-body")) ?? "";
+      expect(modalText).toContain("1. Potential Matches to Review");
+      expect(modalText).toContain("Riley Synthetic");
+      expect(modalText).not.toContain("Run a search first");
+
+      // Dismissing "Not me" updates status cleanly in-place
+      const notMeBtn = page.locator('#review-modal-body button', { hasText: /Not me/i }).first();
+      await notMeBtn.click();
+      await page.waitForFunction(() => {
+        const body = document.getElementById("review-modal-body")?.textContent ?? "";
+        return /0 active · 1 dismissed/i.test(body);
+      });
+      await page.click("#review-modal-close");
 
       expect(pageErrors).toEqual([]);
       await context.close();

@@ -17,6 +17,7 @@ import {
   type RelationshipType,
 } from "./types.js";
 import { normalizeProfileUrlForDismissal } from "../brokers/matching.js";
+import { rescorePendingMatchSnapshot } from "../brokers/pending-matches.js";
 import { computeDropAmendUnlockAt } from "../email/cppa-compliance.js";
 
 /**
@@ -362,15 +363,26 @@ export async function saveBrokerEmailRequest(
   }
 
   const prevHistory = existing.brokerRunHistory[brokerId];
+  const isSubmittedEmailState = emailRequest.state !== "bounced";
+  const nextStatus =
+    isSubmittedEmailState &&
+    (!prevHistory?.lastStatus || prevHistory.lastStatus === "dry_run_match_found")
+      ? "submitted"
+      : (prevHistory?.lastStatus ?? "dry_run_match_found");
+  const nextEntry = {
+    ...prevHistory,
+    lastRunAt: prevHistory?.lastRunAt ?? emailRequest.lastUpdatedAt,
+    lastStatus: nextStatus,
+    emailRequest,
+  };
+  if (isSubmittedEmailState) {
+    delete nextEntry.pendingMatches;
+  }
   const updated: PersonRecord = {
     ...existing,
     brokerRunHistory: {
       ...existing.brokerRunHistory,
-      [brokerId]: {
-        lastRunAt: prevHistory?.lastRunAt ?? emailRequest.lastUpdatedAt,
-        lastStatus: prevHistory?.lastStatus ?? "dry_run_match_found",
-        emailRequest,
-      },
+      [brokerId]: nextEntry,
     },
   };
 
@@ -390,6 +402,40 @@ export interface DismissCandidateInput {
   observedRelatives?: string[];
   reason?: string;
   dismissedAt?: string;
+}
+
+function syncPendingMatchesAfterDismissalChange(
+  person: PersonRecord,
+  household: Household,
+): PersonRecord {
+  const historyEntries = Object.entries(person.brokerRunHistory ?? {});
+  if (historyEntries.length === 0) return person;
+
+  const profile = personToPiiProfile(person, household);
+  let changed = false;
+  const nextHistory: PersonRecord["brokerRunHistory"] = { ...person.brokerRunHistory };
+
+  for (const [bId, entry] of historyEntries) {
+    if (!entry?.pendingMatches || entry.pendingMatches.candidates.length === 0) continue;
+    const rescored = rescorePendingMatchSnapshot(
+      entry.pendingMatches,
+      profile,
+      bId,
+      person.dismissedCandidates ?? [],
+    );
+    let nextStatus = entry.lastStatus;
+    if (entry.lastStatus === "dry_run_match_found" || entry.lastStatus === "no_match_found") {
+      nextStatus = rescored.hasEligibleActiveMatch ? "dry_run_match_found" : "no_match_found";
+    }
+    nextHistory[bId] = {
+      ...entry,
+      lastStatus: nextStatus,
+      pendingMatches: rescored.snapshot,
+    };
+    changed = true;
+  }
+
+  return changed ? { ...person, brokerRunHistory: nextHistory } : person;
 }
 
 /**
@@ -435,10 +481,13 @@ export async function dismissCandidate(
     return true;
   });
 
-  const updated: PersonRecord = {
-    ...existing,
-    dismissedCandidates: [...filtered, entry],
-  };
+  const updated = syncPendingMatchesAfterDismissalChange(
+    {
+      ...existing,
+      dismissedCandidates: [...filtered, entry],
+    },
+    household,
+  );
 
   const people = household.people.map((p) => (p.id === personId ? updated : p));
   await store.save({ ...household, people });
@@ -472,10 +521,13 @@ export async function restoreDismissedCandidate(
     return true;
   });
 
-  const updated: PersonRecord = {
-    ...existing,
-    dismissedCandidates: remaining,
-  };
+  const updated = syncPendingMatchesAfterDismissalChange(
+    {
+      ...existing,
+      dismissedCandidates: remaining,
+    },
+    household,
+  );
 
   const people = household.people.map((p) => (p.id === personId ? updated : p));
   await store.save({ ...household, people });

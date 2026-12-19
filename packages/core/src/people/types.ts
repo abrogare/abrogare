@@ -117,6 +117,59 @@ export const BrokerVerificationRecordSchema = z.object({
 
 export type BrokerVerificationRecord = z.infer<typeof BrokerVerificationRecordSchema>;
 
+export const PendingMatchSignalSchema = z.object({
+  field: z.string().max(40),
+  weight: z.number(),
+  matched: z.boolean(),
+  observed: z.string().max(200).optional(),
+});
+
+export type PendingMatchSignal = z.infer<typeof PendingMatchSignalSchema>;
+
+/**
+ * Bounded candidate match snapshot persisted strictly inside the AES-256-GCM
+ * encrypted household vault (`brokerRunHistory[brokerId].pendingMatches`) so
+ * users can inspect, dismiss ("Not me"), or draft removal requests across page
+ * reloads, vault locks, container restarts, and background scheduled scans.
+ *
+ * NEVER written to plaintext JSONL audit logs and NEVER exposed via MCP tools.
+ */
+export const PendingMatchCandidateSchema = z.object({
+  candidateId: z.string().trim().min(1).max(200),
+  profileUrl: z.string().max(1024).optional(),
+  observedName: z.string().max(200).optional(),
+  observedAge: z.number().int().min(0).max(130).optional(),
+  observedAgeRange: z.string().max(40).optional(),
+  observedStreet: z.string().max(200).optional(),
+  observedCity: z.string().max(120).optional(),
+  observedState: z.string().max(40).optional(),
+  observedZip: z.string().max(20).optional(),
+  observedPhone: z.string().max(60).optional(),
+  observedEmail: z.string().max(254).optional(),
+  observedRelatives: z.array(z.string().max(120)).max(20).default([]),
+  priorAddresses: z.array(z.string().max(160)).max(12).default([]),
+  score: z.number().min(0).max(1),
+  matchedFields: z.array(z.string().max(40)).max(20).default([]),
+  signals: z.array(PendingMatchSignalSchema).max(20).default([]),
+  matchedName: z.string().max(200).optional(),
+  dismissed: z.boolean().optional(),
+  doppelgangerMatch: z
+    .object({
+      fromBrokerId: z.string().max(80),
+      reasons: z.array(z.string().max(160)).max(8),
+    })
+    .optional(),
+});
+
+export type PendingMatchCandidate = z.infer<typeof PendingMatchCandidateSchema>;
+
+export const PendingMatchSnapshotSchema = z.object({
+  capturedAt: z.string().datetime(),
+  candidates: z.array(PendingMatchCandidateSchema).max(25),
+});
+
+export type PendingMatchSnapshot = z.infer<typeof PendingMatchSnapshotSchema>;
+
 /**
  * Record of a broker candidate that the user explicitly marked "Not a match"
  * ("Not me"). Stored strictly inside the encrypted household store — never
@@ -267,6 +320,7 @@ export const PersonRecordSchema = z.object({
         lastStatus: z.string(),
         emailRequest: BrokerEmailRequestSchema.optional(),
         verification: BrokerVerificationRecordSchema.optional(),
+        pendingMatches: PendingMatchSnapshotSchema.optional(),
       }),
     )
     .default({}),

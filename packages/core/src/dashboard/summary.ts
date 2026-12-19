@@ -485,6 +485,9 @@ export function buildHouseholdDashboard(
         lastStatus === "dry_run_match_found"
       ) {
         pNeedsAction += 1;
+        const activePendingCount = (history?.pendingMatches?.candidates ?? []).filter(
+          (cand) => !cand.dismissed,
+        ).length;
         pushNeedsYou({
           id: `${person.id}:${brokerId}:match_review`,
           severity: "medium",
@@ -493,9 +496,15 @@ export function buildHouseholdDashboard(
           personName,
           brokerId,
           brokerName,
-          title: "Exposed listing match waiting for review",
-          detail: `A search found a candidate listing for ${personName} on ${brokerName}. Review the match and submit an opt-out or deletion email.`,
-          ctaLabel: "Review & Remove",
+          title:
+            activePendingCount > 0
+              ? `${activePendingCount} potential listing${activePendingCount === 1 ? "" : "s"} waiting for review`
+              : "Exposed listing match waiting for review",
+          detail:
+            activePendingCount > 0
+              ? `A search found ${activePendingCount} candidate listing${activePendingCount === 1 ? "" : "s"} for ${personName} on ${brokerName}. Review and dismiss or submit a removal.`
+              : `A search found a candidate listing for ${personName} on ${brokerName}. Review the match and submit an opt-out or deletion email.`,
+          ctaLabel: activePendingCount > 0 ? `Review (${activePendingCount})` : "Review & Remove",
           actionKind: "review_match",
           occurredAt: history?.lastRunAt,
         });

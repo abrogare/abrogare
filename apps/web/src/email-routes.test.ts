@@ -197,9 +197,11 @@ describe("email draft, status, and jurisdiction routes", () => {
 
     household.people[0]!.emails = [PERSON_EMAIL];
     await store.save(household);
-    response = await postJson(draftPath(), { candidateId: "candidate-123" });
+    response = await postJson(draftPath(), { candidateId: "candidate-1" });
     expect(response.status).toBe(400);
-    expect((await response.json()).error).toBe("No in-memory scored candidate found for this broker. Run a search first.");
+    expect((await response.json()).error).toBe(
+      "No scored candidate found for this broker. Run a search first.",
+    );
   });
 
   it("requires a confirmed candidate and returns a privacy-minimized initial draft", async () => {

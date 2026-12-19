@@ -228,7 +228,6 @@ const executeGuardrail = el("execute-guardrail");
 const confirmExecuteCheckbox = el("confirm-execute-checkbox");
 const runAllButton = el("run-all-button");
 const runDueButton = el("run-due-button");
-const runAll11Button = el("run-all-11-button");
 const runModeHint = el("run-mode-hint");
 const runProgressBox = el("run-progress-box");
 const runProgressText = el("run-progress-text");
@@ -2824,16 +2823,38 @@ function renderReviewModal() {
   reviewModalBody.replaceChildren();
 
   if (!result) {
+    const isPendingMatch = row && row.lastStatus === "dry_run_match_found";
     const notice = document.createElement("div");
-    notice.className = "callout callout-info";
+    notice.className = isPendingMatch ? "callout callout-amber" : "callout callout-info";
     const t = document.createElement("div");
     t.className = "callout-title";
-    t.textContent = "Run a search first to inspect candidate records & request disclosure";
+    t.textContent = isPendingMatch
+      ? "Re-scan required to inspect this older match"
+      : "No saved candidate records yet for this broker";
     const p = document.createElement("p");
     p.className = "callout-body";
-    p.textContent =
-      "Detailed candidate records and exact outbound request fields are kept in local memory only during this session and are never persisted to audit logs.";
+    p.textContent = isPendingMatch
+      ? "This match was recorded before Abrogare saved candidate snapshots inside your encrypted vault. Run a quick read-only re-scan to load the candidate listings right here."
+      : "Run a read-only search to inspect candidate listings, dismiss false matches, or draft a removal request.";
     notice.append(t, p);
+
+    if (row && row.searchCapability !== "blocked_manual") {
+      const actionWrap = document.createElement("div");
+      actionWrap.className = "review-empty-actions";
+      const rescanBtn = document.createElement("button");
+      rescanBtn.id = "review-rescan-btn";
+      rescanBtn.type = "button";
+      rescanBtn.className = "btn btn-primary btn-sm";
+      rescanBtn.textContent = "Re-Scan Broker Now";
+      rescanBtn.addEventListener("click", async () => {
+        rescanBtn.disabled = true;
+        rescanBtn.textContent = "Scanning…";
+        await startRun({ brokerIds: [row.brokerId], dueOnly: false });
+      });
+      actionWrap.appendChild(rescanBtn);
+      notice.appendChild(actionWrap);
+    }
+
     reviewModalBody.appendChild(notice);
     const emailSection = renderEmailSection(row, person);
     if (emailSection) reviewModalBody.appendChild(emailSection);
@@ -2841,88 +2862,9 @@ function renderReviewModal() {
   }
 
   const disclosure = result.requestDisclosure || null;
+  const isPersistedSnapshot = Boolean(result.evidence && result.evidence.persistedSnapshot);
 
-  // ---- SECTION 1: WHAT INFO WAS SENT (REQUEST TRANSPARENCY) ----
-  const reqSec = document.createElement("section");
-  reqSec.className = "review-section";
-
-  const reqHead = document.createElement("div");
-  reqHead.className = "review-section-head";
-  const reqTitle = document.createElement("h3");
-  reqTitle.className = "review-section-title";
-  reqTitle.textContent = "1. What Info Was Sent in This Request";
-  const reqBadges = document.createElement("div");
-  reqBadges.className = "chip-wrap";
-  if (disclosure) {
-    const phaseBadge = document.createElement("span");
-    phaseBadge.className = `badge ${disclosure.phase === "optOut" ? "badge-danger" : "badge-sky"}`;
-    phaseBadge.textContent = disclosure.phase === "optOut" ? "LIVE OPT-OUT" : "SEARCH (READ-ONLY)";
-    const transBadge = document.createElement("span");
-    transBadge.className = "badge badge-muted";
-    transBadge.textContent = formatTransportLabel(disclosure.transport);
-    reqBadges.append(phaseBadge, transBadge);
-  }
-  reqHead.append(reqTitle, reqBadges);
-  reqSec.appendChild(reqHead);
-
-  if (disclosure && disclosure.targetUrl) {
-    const urlBar = document.createElement("div");
-    urlBar.className = "disclosure-url-bar";
-    const urlCode = document.createElement("code");
-    urlCode.className = "disclosure-url-code";
-    urlCode.textContent = disclosure.targetUrl;
-    urlCode.title = disclosure.targetUrl;
-    const copyUrlBtn = document.createElement("button");
-    copyUrlBtn.type = "button";
-    copyUrlBtn.className = "btn btn-secondary btn-sm";
-    copyUrlBtn.textContent = "Copy URL";
-    copyUrlBtn.addEventListener("click", () => copyTextWithToast(disclosure.targetUrl, "Request URL copied."));
-    urlBar.append(urlCode, copyUrlBtn);
-    reqSec.appendChild(urlBar);
-  }
-
-  if (disclosure) {
-    const grid = document.createElement("div");
-    grid.className = "disclosure-grid";
-
-    const sentCard = document.createElement("div");
-    sentCard.className = "disclosure-card";
-    const sentTitle = document.createElement("div");
-    sentTitle.className = "disclosure-card-title";
-    sentTitle.textContent = "Transmitted to Broker";
-    sentCard.append(
-      sentTitle,
-      buildKeyValueList(disclosure.valuesSent, "0 PII fields sent — nothing transmitted"),
-    );
-
-    const withheldCard = document.createElement("div");
-    withheldCard.className = "disclosure-card";
-    const withheldTitle = document.createElement("div");
-    withheldTitle.className = "disclosure-card-title";
-    withheldTitle.textContent = "Kept On-Device (Never Sent)";
-    const withheldWrap = document.createElement("div");
-    withheldWrap.className = "chip-wrap";
-    const withheldList = disclosure.fieldsWithheld || [];
-    if (withheldList.length === 0) {
-      const noneEl = document.createElement("span");
-      noneEl.className = "broker-sub-detail";
-      noneEl.textContent = "No additional populated vault fields were withheld.";
-      withheldWrap.appendChild(noneEl);
-    } else {
-      for (const field of withheldList) {
-        const chip = document.createElement("span");
-        chip.className = "badge badge-emerald";
-        chip.textContent = `✓ ${field}`;
-        withheldWrap.appendChild(chip);
-      }
-    }
-    withheldCard.append(withheldTitle, withheldWrap);
-    grid.append(sentCard, withheldCard);
-    reqSec.appendChild(grid);
-  }
-  reviewModalBody.appendChild(reqSec);
-
-  // ---- SECTION 2: CANDIDATE RECORDS & MATCH SCORING ----
+  // ---- SECTION 1 (PRIMARY): CANDIDATE RECORDS & MATCH SCORING ----
   const candSec = document.createElement("section");
   candSec.className = "review-section";
 
@@ -2939,26 +2881,38 @@ function renderReviewModal() {
   const candTitle = document.createElement("h3");
   candTitle.className = "review-section-title";
   candTitle.textContent = dismissedScored.length > 0
-    ? `2. Candidate Records Returned (${activeScored.length} active · ${dismissedScored.length} dismissed)`
-    : `2. Candidate Records Returned (${scored.length})`;
+    ? `1. Potential Matches to Review (${activeScored.length} active · ${dismissedScored.length} dismissed)`
+    : `1. Potential Matches to Review (${scored.length})`;
+  const candBadges = document.createElement("div");
+  candBadges.className = "chip-wrap";
   const gateBadge = document.createElement("span");
   gateBadge.className = "badge badge-sky";
-  gateBadge.textContent = "Takedown privacy gate: ≥ 60% local match";
-  candHead.append(candTitle, gateBadge);
+  gateBadge.textContent = "Takedown gate: ≥ 60% local match";
+  candBadges.appendChild(gateBadge);
+  if (isPersistedSnapshot && result.timestamp) {
+    const snapBadge = document.createElement("span");
+    snapBadge.className = "badge badge-muted";
+    snapBadge.textContent = `Saved in vault · ${new Date(result.timestamp).toLocaleDateString()}`;
+    candBadges.appendChild(snapBadge);
+  }
+  candHead.append(candTitle, candBadges);
   candSec.appendChild(candHead);
 
   async function syncRunsAfterDismissalChange() {
     if (!person) return;
-    const jobs = await api(`/api/people/${person.id}/runs`);
+    const [jobs, dashRows] = await Promise.all([
+      api(`/api/people/${person.id}/runs`),
+      api(`/api/people/${person.id}/dashboard`),
+    ]);
     latestResultsByBroker.clear();
     for (const job of [...jobs].reverse()) {
       for (const r of job.results || []) {
         latestResultsByBroker.set(r.broker, r);
       }
     }
-    if (currentDashboardRows.length > 0) {
-      renderBrokers(currentDashboardRows);
-    }
+    currentDashboardRows = Array.isArray(dashRows) ? dashRows : currentDashboardRows;
+    renderBrokers(currentDashboardRows);
+    void refreshOverview();
     renderReviewModal();
   }
 
@@ -3391,7 +3345,7 @@ function renderReviewModal() {
   }
   reviewModalBody.appendChild(candSec);
 
-  // ---- SECTION 3: HOW TO SUBMIT TAKEDOWN & WHAT IT WOULD SEND ----
+  // ---- SECTION 2: HOW TO SUBMIT TAKEDOWN & WHAT IT WOULD SEND ----
   const preview = disclosure && disclosure.optOutPreview ? disclosure.optOutPreview : null;
   const optSec = document.createElement("section");
   optSec.className = "review-section";
@@ -3400,7 +3354,7 @@ function renderReviewModal() {
   optHead.className = "review-section-head";
   const optTitle = document.createElement("h3");
   optTitle.className = "review-section-title";
-  optTitle.textContent = "3. How Takedown Works for This Broker";
+  optTitle.textContent = "2. How Takedown Works for This Broker";
   const capMeta = formatOptOutCapability(
     (preview && preview.capability) || (row && row.optOutCapability) || "manual_captcha",
   );
@@ -3436,6 +3390,76 @@ function renderReviewModal() {
   reviewModalBody.appendChild(optSec);
   const emailSection = renderEmailSection(row, person);
   if (emailSection) reviewModalBody.appendChild(emailSection);
+
+  // ---- COLLAPSIBLE REQUEST TRANSPARENCY DRAWER (SECONDARY) ----
+  if (disclosure) {
+    const reqDetails = document.createElement("details");
+    reqDetails.id = "review-disclosure-details";
+    reqDetails.className = "review-disclosure-details";
+    const sentCount = disclosure.valuesSent ? Object.keys(disclosure.valuesSent).length : 0;
+    const withheldCount = Array.isArray(disclosure.fieldsWithheld) ? disclosure.fieldsWithheld.length : 0;
+    const reqSummary = document.createElement("summary");
+    reqSummary.className = "review-disclosure-summary";
+    reqSummary.textContent = `Request transparency — ${sentCount} field${sentCount === 1 ? "" : "s"} sent · ${withheldCount} withheld (${formatTransportLabel(disclosure.transport)})`;
+    reqDetails.appendChild(reqSummary);
+
+    const reqInner = document.createElement("div");
+    reqInner.className = "review-disclosure-body";
+    if (disclosure.targetUrl) {
+      const urlBar = document.createElement("div");
+      urlBar.className = "disclosure-url-bar";
+      const urlCode = document.createElement("code");
+      urlCode.className = "disclosure-url-code";
+      urlCode.textContent = disclosure.targetUrl;
+      urlCode.title = disclosure.targetUrl;
+      const copyUrlBtn = document.createElement("button");
+      copyUrlBtn.type = "button";
+      copyUrlBtn.className = "btn btn-secondary btn-sm";
+      copyUrlBtn.textContent = "Copy URL";
+      copyUrlBtn.addEventListener("click", () => copyTextWithToast(disclosure.targetUrl, "Request URL copied."));
+      urlBar.append(urlCode, copyUrlBtn);
+      reqInner.appendChild(urlBar);
+    }
+
+    const grid = document.createElement("div");
+    grid.className = "disclosure-grid";
+    const sentCard = document.createElement("div");
+    sentCard.className = "disclosure-card";
+    const sentTitle = document.createElement("div");
+    sentTitle.className = "disclosure-card-title";
+    sentTitle.textContent = "Transmitted to Broker";
+    sentCard.append(
+      sentTitle,
+      buildKeyValueList(disclosure.valuesSent, "0 PII fields sent — nothing transmitted"),
+    );
+
+    const withheldCard = document.createElement("div");
+    withheldCard.className = "disclosure-card";
+    const withheldTitle = document.createElement("div");
+    withheldTitle.className = "disclosure-card-title";
+    withheldTitle.textContent = "Kept On-Device (Never Sent)";
+    const withheldWrap = document.createElement("div");
+    withheldWrap.className = "chip-wrap";
+    const withheldList = disclosure.fieldsWithheld || [];
+    if (withheldList.length === 0) {
+      const noneEl = document.createElement("span");
+      noneEl.className = "broker-sub-detail";
+      noneEl.textContent = "No additional populated vault fields were withheld.";
+      withheldWrap.appendChild(noneEl);
+    } else {
+      for (const field of withheldList) {
+        const chip = document.createElement("span");
+        chip.className = "badge badge-emerald";
+        chip.textContent = `✓ ${field}`;
+        withheldWrap.appendChild(chip);
+      }
+    }
+    withheldCard.append(withheldTitle, withheldWrap);
+    grid.append(sentCard, withheldCard);
+    reqInner.appendChild(grid);
+    reqDetails.appendChild(reqInner);
+    reviewModalBody.appendChild(reqDetails);
+  }
 }
 
 function openReviewModal(brokerId) {
@@ -3481,7 +3505,6 @@ function updateRunModeUI() {
   const allowed = isRunAllowed();
   runAllButton.disabled = !allowed;
   runDueButton.disabled = !allowed;
-  runAll11Button.disabled = !allowed;
 
   const liveCount = currentDashboardRows.filter((r) => isRowLiveSearchCapable(r)).length || 3;
   runAllButton.className = isExec ? "btn btn-danger" : "btn btn-primary";
@@ -3492,7 +3515,6 @@ function updateRunModeUI() {
     ),
   );
   runDueButton.textContent = isExec ? "Execute Due Only" : "Search Due Only";
-  runAll11Button.textContent = isExec ? "Execute All 11" : "Check All 11";
   runModeHint.textContent = isExec
     ? "Live mode: submits real opt-out requests only when local score ≥ 60%. Prefer Review → per-record takedown."
     : "Safe default active — searches only, zero submissions. Click Review on any broker to inspect records & request data.";
@@ -3742,13 +3764,26 @@ function renderBrokers(rows) {
     actionsCol.className = "broker-actions";
 
     const savedEmailRequest = row.emailRequest;
-    if (result || savedEmailRequest) {
-      const candCount = Array.isArray(result && result.scoredCandidates) ? result.scoredCandidates.length : 0;
+    const hasPendingMatch =
+      row.lastStatus === "dry_run_match_found" || (row.pendingMatchCount || 0) > 0;
+    if (result || savedEmailRequest || hasPendingMatch) {
+      const activeFromResult = Array.isArray(result && result.scoredCandidates)
+        ? result.scoredCandidates.filter((m) => !m.dismissed).length
+        : 0;
+      const candCount = activeFromResult || row.pendingMatchCount || 0;
       const reviewBtn = document.createElement("button");
       reviewBtn.type = "button";
       reviewBtn.dataset.reviewBroker = row.brokerId;
-      reviewBtn.className = candCount > 0 ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm";
-      reviewBtn.textContent = result ? (candCount > 0 ? `Review (${candCount})` : "Inspect") : "Email Follow-Up";
+      reviewBtn.className =
+        hasPendingMatch || candCount > 0 ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm";
+      reviewBtn.textContent =
+        candCount > 0
+          ? `Review (${candCount})`
+          : hasPendingMatch
+            ? "Review Match"
+            : result
+              ? "Inspect"
+              : "Email Follow-Up";
       reviewBtn.addEventListener("click", () => openReviewModal(row.brokerId));
       actionsCol.appendChild(reviewBtn);
     }
@@ -4221,9 +4256,6 @@ runDueButton.addEventListener("click", () => {
     .filter((r) => isRowLiveSearchCapable(r))
     .map((r) => r.brokerId);
   startRun({ brokerIds: liveIds.length > 0 ? liveIds : undefined, dueOnly: true });
-});
-runAll11Button.addEventListener("click", () => {
-  startRun({ brokerIds: undefined, dueOnly: false });
 });
 
 // ==================== WEB UI SETTINGS MODAL ====================
