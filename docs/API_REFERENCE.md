@@ -75,15 +75,20 @@ All `ABROGARE_*` variables also honor legacy `OPTOUTOS_*` aliases where document
 
 ## 4. Model Context Protocol (MCP) Interface (`packages/core/src/mcp/`)
 
-Abrogare exposes a zero-PII MCP server over Streamable HTTP (`/mcp`, Bearer token via `ABROGARE_MCP_TOKEN`) and stdio. Every tool response passes through the structural **`assertNoPiiInMcpOutput()`** exfiltration gate before leaving the process:
+Abrogare exposes a zero-PII MCP server over Streamable HTTP (`/mcp`, Bearer token via `ABROGARE_MCP_TOKEN`) and stdio (`abrogare-mcp`). Every tool response passes through the structural **`assertNoPiiInMcpOutput()`** exfiltration gate before leaving the process:
 
-- `abrogare_status` — vault lock state, scheduler summary, broker/catalog counts
-- `abrogare_list_brokers` — filterable Tier A & Tier B broker metadata and capabilities
-- `abrogare_list_jurisdictions` — statutory privacy-law deadlines and escalation contacts
-- `abrogare_progress_digest` — strictly zero-PII household removal progress metrics
-- `abrogare_privacy_shield` — Direct Defense module checklist status
+- `abrogare_list_brokers` — filterable Tier A broker adapters and safe aggregate Tier B / custom catalog counts
+- `abrogare_get_system_status` — vault lock state, solver readiness, and boolean SMTP/IMAP readiness
+- `abrogare_get_email_setup_status` — non-PII SMTP/IMAP posture plus optional live MX/SPF/DKIM/DMARC DNS check (`checkDns: true`)
+- `abrogare_test_email_transport` — live read-only SMTP/IMAPS handshake verification with PII/credential error scrubbing
+- `abrogare_get_dashboard_summary` — per-opaque-person coverage, due checks, scheduler state, and statutory compliance deadlines
+- `abrogare_get_progress_digest` — strictly zero-PII household removal progress metrics
+- `abrogare_get_audit_log` — opaque-person `.runs.jsonl` audit log entries
+- `abrogare_run_due_checks` — search-only (`dryRun: true`) due checks returning counts and score bands only
+- `abrogare_sync_email_replies` — read-only IMAPS reply sync returning non-PII state transitions
+- `abrogare_configure_email_transport` *(opt-in only via `ABROGARE_MCP_ALLOW_SETUP=1`)* — writes validated SMTP/IMAP settings with strictly reference-only password binding (`env` or `bws` UUID)
 
-See [`docs/MCP.md`](./MCP.md) for client configuration examples.
+See [`docs/MCP.md`](./MCP.md) and [`docs/EMAIL_SETUP.md`](./EMAIL_SETUP.md) for setup and client configuration examples.
 
 ---
 

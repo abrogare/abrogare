@@ -372,4 +372,18 @@ describe("repository leak scanner", () => {
     }
     expect(missing, `Workflows missing top-level permissions: {}: ${missing.join(", ")}`).toEqual([]);
   });
+
+  it("ships and links docs/EMAIL_SETUP.md across README, MCP docs, API reference, and Web UI (Spec 020 AC-7)", () => {
+    const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+    const emailSetupDoc = readFileSync(resolve(repositoryRoot, "docs/EMAIL_SETUP.md"), "utf8");
+    expect(emailSetupDoc).toContain("Purelymail");
+    expect(emailSetupDoc).toContain("ABROGARE_MCP_ALLOW_SETUP=1");
+    expect(emailSetupDoc).toContain("bwsSecretId");
+    expect(scanTextForLeaks("docs/EMAIL_SETUP.md", emailSetupDoc)).toEqual([]);
+
+    for (const rel of ["README.md", "docs/MCP.md", "docs/API_REFERENCE.md", "apps/web/public/index.html"]) {
+      const content = readFileSync(resolve(repositoryRoot, rel), "utf8");
+      expect(content, `${rel} should link docs/EMAIL_SETUP.md`).toContain("EMAIL_SETUP.md");
+    }
+  });
 });

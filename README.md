@@ -128,6 +128,7 @@ apps/web        — Hono 5 local/LAN HTTPS Web UI (vault unlock, Privacy Command
 | Roadmap & priorities | [docs/ROADMAP.md](docs/ROADMAP.md) |
 | Competitive feature benchmark | [docs/COMPETITIVE_BENCHMARK.md](docs/COMPETITIVE_BENCHMARK.md) |
 | Tier 1 PII-free MCP server | [docs/MCP.md](docs/MCP.md) |
+| Automated email transport setup (human & MCP) | [docs/EMAIL_SETUP.md](docs/EMAIL_SETUP.md) |
 
 ---
 

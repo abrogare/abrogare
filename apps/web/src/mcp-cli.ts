@@ -23,6 +23,7 @@ Options:
 Unlock via environment (never pass secrets via CLI flags; legacy OPTOUTOS_* aliases also supported):
   BWS_ACCESS_TOKEN + ABROGARE_BWS_SECRET_ID   Unlock via Bitwarden Secrets Manager
   ABROGARE_PASSPHRASE + --store <path>        Unlock local AES-256-GCM store
+  ABROGARE_MCP_ALLOW_SETUP=1                  Opt-in: expose reference-only email setup tool
   (unset)                                     Starts locked (list_brokers & get_system_status remain available)
 `;
 

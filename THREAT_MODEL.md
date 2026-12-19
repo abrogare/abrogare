@@ -155,18 +155,26 @@ and confused-deputy surface: an external LLM provider or prompt-injected tool
 output must never receive household PII or gain permission to submit opt-outs or
 send emails on the user's behalf.
 
-- **Tier 1 strictly PII-free surface:** Abrogare exposes only six read-only /
-  dry-run / reply-triage MCP tools (`abrogare_list_brokers`,
-  `abrogare_get_system_status`, `abrogare_get_dashboard_summary`,
-  `abrogare_get_audit_log`, `abrogare_run_due_checks`, and
-  `abrogare_sync_email_replies`). Household members are mapped strictly to opaque
-  keys (`person_1`, `person_2`, ...), email metadata (`replyAlias`, `messageId`,
-  `brokerTicketId`) is stripped, `abrogare_run_due_checks` hardcodes
-  `dryRun: true`, and `assertNoPiiInMcpOutput()` fails closed if any household
-  PII token, vault credential, or non-broker email address appears in a
-  serialized response.
+- **Tier 1 strictly PII-free surface:** Abrogare exposes nine read-only /
+  dry-run / diagnostic MCP tools by default (`abrogare_list_brokers`,
+  `abrogare_get_system_status`, `abrogare_get_email_setup_status`,
+  `abrogare_test_email_transport`, `abrogare_get_dashboard_summary`,
+  `abrogare_get_progress_digest`, `abrogare_get_audit_log`,
+  `abrogare_run_due_checks`, and `abrogare_sync_email_replies`). Household
+  members are mapped strictly to opaque keys (`person_1`, `person_2`, ...),
+  email metadata (`replyAlias`, `messageId`, `brokerTicketId`) is stripped,
+  `abrogare_run_due_checks` hardcodes `dryRun: true`, SMTP/IMAP error strings
+  are scrubbed of emails, credentials, and household PII, and
+  `assertNoPiiInMcpOutput()` fails closed if any household PII token, vault
+  credential, or non-broker email address appears in a serialized response.
+- **Opt-in reference-only email setup (`ABROGARE_MCP_ALLOW_SETUP=1`, Spec 020):**
+  `abrogare_configure_email_transport` is NOT registered by default. When
+  explicitly enabled via `ABROGARE_MCP_ALLOW_SETUP=1`, it rejects raw plaintext
+  password arguments fail-closed and binds App Passwords strictly by reference
+  (`env` via `ABROGARE_SMTP_PASSWORD`, or `bws` via a strict-UUID Bitwarden
+  Secrets Manager secret ID fetched locally into the encrypted vault).
 - **No Tier 2 actions over MCP:** Match review, opt-out submission, removal email
-  dispatch, and household/credential mutations remain Web UI only.
+  dispatch, and household PII mutations remain Web UI only.
 - **Transport hardening:** Local `stdio` (`abrogare-mcp`) opens zero network
   ports and rejects secret CLI flags. Optional HTTPS Streamable HTTP (`POST /mcp`)
   is **off by default** (`404`), requires a `>= 32`-character

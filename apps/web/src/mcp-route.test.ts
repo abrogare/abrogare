@@ -7,8 +7,9 @@ import { fileURLToPath } from "node:url";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import {
-  LocalEncryptedFileStore,
+  ABROGARE_MCP_SETUP_TOOLS,
   ABROGARE_MCP_TIER1_TOOLS,
+  LocalEncryptedFileStore,
   type Household,
 } from "@abrogare/core";
 import { buildServer, start } from "./server.js";
@@ -250,6 +251,92 @@ describe("Abrogare MCP Streamable HTTP route & stdio binary (Spec 004 AC-5, AC-6
       const stderrText = stderrChunks.join("");
       assertNoPii(stderrText);
       expect(stderrText).not.toContain(passphrase);
+    } finally {
+      await client.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports opt-in ABROGARE_MCP_ALLOW_SETUP=1 reference-only email setup over live compiled stdio MCP (Spec 020 AC-2, AC-3)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "abrogare-mcp-stdio-setup-"));
+    const passphrase = randomBytes(16).toString("hex");
+    const smtpSecret = `env-secret-${randomBytes(8).toString("hex")}`;
+    const storePath = join(dir, "household.enc.json");
+    const store = new LocalEncryptedFileStore(storePath, passphrase);
+    await store.save(sampleHousehold());
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [COMPILED_MCP_CLI, "--store", storePath],
+      env: {
+        ...process.env,
+        ABROGARE_PASSPHRASE: passphrase,
+        ABROGARE_MCP_ALLOW_SETUP: "1",
+        ABROGARE_SMTP_PASSWORD: smtpSecret,
+      },
+      stderr: "pipe",
+    });
+
+    const client = new Client({ name: "live-stdio-mcp-setup", version: "0.0.1" });
+    try {
+      await client.connect(transport);
+      const listed = await client.listTools();
+      expect(listed.tools.map((t) => t.name).sort()).toEqual(
+        [...ABROGARE_MCP_TIER1_TOOLS, ...ABROGARE_MCP_SETUP_TOOLS].sort(),
+      );
+
+      const cfg = await client.callTool({
+        name: "abrogare_configure_email_transport",
+        arguments: {
+          providerPreset: "purelymail",
+          username: "optout@stdio.example.net",
+          fromAddress: "optout@stdio.example.net",
+          passwordSource: "env",
+        },
+      });
+      expect(cfg.isError).not.toBe(true);
+      const cfgText = (cfg.content as Array<{ text: string }>)[0].text;
+      assertNoPii(cfgText);
+      expect(cfgText).not.toContain("optout@stdio.example.net");
+      expect(cfgText).not.toContain(smtpSecret);
+      expect(JSON.parse(cfgText)).toMatchObject({
+        configured: true,
+        providerPreset: "purelymail",
+        smtpHost: "smtp.purelymail.com",
+        imapHost: "imap.purelymail.com",
+        passwordSource: "env",
+        smtpConfigured: true,
+        imapConfigured: true,
+      });
+
+      // Verify persistence round-trip in the encrypted store (password NOT duplicated into vault)
+      const persisted = await store.load();
+      expect(persisted.settings?.emailTransport).toMatchObject({
+        providerPreset: "purelymail",
+        smtpHost: "smtp.purelymail.com",
+        imapHost: "imap.purelymail.com",
+        username: "optout@stdio.example.net",
+        fromAddress: "optout@stdio.example.net",
+        aliasStrategy: "symbolic_subaddress",
+      });
+      expect(persisted.settings?.emailTransport?.password).toBeUndefined();
+
+      // Read-only status reflects persisted config with zero PII
+      const status = await client.callTool({
+        name: "abrogare_get_email_setup_status",
+        arguments: {},
+      });
+      const statusText = (status.content as Array<{ text: string }>)[0].text;
+      assertNoPii(statusText);
+      expect(statusText).not.toContain("optout@stdio.example.net");
+      expect(statusText).not.toContain(smtpSecret);
+      expect(JSON.parse(statusText)).toMatchObject({
+        setupWriteEnabled: true,
+        providerPreset: "purelymail",
+        passwordSource: "env",
+        smtpConfigured: true,
+        imapConfigured: true,
+      });
     } finally {
       await client.close();
       await rm(dir, { recursive: true, force: true });
