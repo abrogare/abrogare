@@ -85,8 +85,20 @@ const defaultResolver: DnsLookupAdapter = {
   resolveCname,
 };
 
+function stripTrailingDots(raw: string): string {
+  let end = raw.length;
+  while (end > 0 && raw.charCodeAt(end - 1) === 46) {
+    end -= 1;
+  }
+  return end === raw.length ? raw : raw.slice(0, end);
+}
+
 export function normalizeAndValidateEmailDomain(raw: string): string {
-  const cleaned = raw.trim().toLowerCase().replace(/\.+$/, "");
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 255) {
+    throw new Error("Invalid email domain: expected a public DNS domain name.");
+  }
+  const cleaned = stripTrailingDots(trimmed);
   if (
     !cleaned ||
     cleaned.length > 253 ||
@@ -145,7 +157,7 @@ async function safeLookup<T>(
 }
 
 function normalizeHost(host: string): string {
-  return host.trim().toLowerCase().replace(/\.+$/, "");
+  return stripTrailingDots(host.trim().toLowerCase());
 }
 
 function hostMatchesSuffix(host: string, suffix: string): boolean {
