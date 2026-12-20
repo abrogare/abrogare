@@ -280,6 +280,8 @@ export interface WebServerOptions {
    * `buildServer()` unit tests so ephemeral test dirs close handles immediately.
    */
   enableBackgroundWorker?: boolean;
+  /** Optional poll interval override (ms, min 250ms) for the persistent DurableJobRunner. */
+  backgroundWorkerPollIntervalMs?: number;
   /** Optional test override for confirmation-link verification click navigation. */
   confirmLinkClickFn?: (
     url: string,
@@ -1037,7 +1039,12 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         },
         now: () => new Date(now()),
       }),
-      { now: () => new Date(now()) },
+      {
+        now: () => new Date(now()),
+        ...(options.backgroundWorkerPollIntervalMs
+          ? { pollIntervalMs: options.backgroundWorkerPollIntervalMs }
+          : {}),
+      },
     );
     runner.start();
 

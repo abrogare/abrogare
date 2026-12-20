@@ -267,5 +267,198 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
     expect(listData.jobs.some((j) => j.jobType === "email_opt_out" && j.status === "awaiting_approval")).toBe(
       true,
     );
+
+    // 404 for unknown person and 400 for > 100 brokerIds
+    const missingPlan = await app.request("/api/people/99999999-9999-4999-8999-999999999999/pipeline/plan", {
+      headers: { cookie },
+    });
+    expect(missingPlan.status).toBe(404);
+
+    const missingRun = await app.request("/api/people/99999999-9999-4999-8999-999999999999/pipeline/run", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie, origin: "http://127.0.0.1:4173" },
+      body: JSON.stringify({}),
+    });
+    expect(missingRun.status).toBe(404);
+
+    const tooManyBrokers = await app.request(`/api/people/${PERSON_ID}/pipeline/run`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie, origin: "http://127.0.0.1:4173" },
+      body: JSON.stringify({ brokerIds: Array.from({ length: 101 }, (_, i) => `broker_${i}`) }),
+    });
+    expect(tooManyBrokers.status).toBe(400);
+
+    // Approve-all promotes pending awaiting_approval jobs to queued
+    const approveAllRes = await app.request("/api/engine/jobs/approve-all", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie, origin: "http://127.0.0.1:4173" },
+      body: JSON.stringify({ personId: PERSON_ID }),
+    });
+    expect(approveAllRes.status).toBe(200);
+    const approveAllData = (await approveAllRes.json()) as { approved: number };
+    expect(approveAllData.approved).toBeGreaterThanOrEqual(1);
   });
+
+  it("AC-3, AC-4, AC-6: executes email_opt_out, email_follow_up, imap_sync, and confirm_link via persistent background worker", async () => {
+    const sentEmails: Array<{ to: string; subject: string }> = [];
+    const clickedConfirmUrls: string[] = [];
+
+    // Pre-seed a high-confidence observed listing on spokeo so pipeline/run routes directly to email_opt_out
+    const store = new LocalEncryptedFileStore(storePath, PASSPHRASE);
+    const seeded = await store.load();
+    seeded.people[0]!.brokerRunHistory = {
+      spokeo: {
+        lastRunAt: "2026-12-19T10:00:00.000Z",
+        lastStatus: "found",
+        pendingMatches: {
+          capturedAt: "2026-12-19T10:00:00.000Z",
+          candidates: [
+            {
+              candidateId: "https://www.spokeo.com/Morgan-Pipeline/Wisconsin/Madison/p123",
+              profileUrl: "https://www.spokeo.com/Morgan-Pipeline/Wisconsin/Madison/p123",
+              observedName: "Morgan Pipeline",
+              observedCity: "Madison",
+              observedState: "WI",
+              observedAge: 38,
+              observedRelatives: [],
+              priorAddresses: [],
+              score: 0.94,
+              matchedFields: ["name", "city", "state"],
+              signals: [],
+            },
+          ],
+        },
+      },
+    };
+    seeded.settings = {
+      builtinSolverEnabled: false,
+      emailTransport: {
+        providerPreset: "purelymail",
+        smtpHost: "smtp.purelymail.com",
+        smtpPort: 465,
+        smtpSecurity: "tls",
+        imapHost: "imap.purelymail.com",
+        imapPort: 993,
+        username: "optout@example.com",
+        fromAddress: "optout@example.com",
+        password: "test-pw",
+        aliasStrategy: "symbolic_subaddress",
+        maxEmailsPerDay: 15,
+      },
+    };
+    await store.save(seeded);
+
+    const app = buildServer({
+      enableBackgroundWorker: true,
+      backgroundWorkerPollIntervalMs: 250,
+      sendSmtpEmailFn: async (_cfg, message) => {
+        sentEmails.push({ to: message.to, subject: message.subject });
+        return {
+          messageId: `<worker-msg-${sentEmails.length}@example.com>`,
+          acceptedAt: "2026-12-19T12:00:00.000Z",
+          serverResponse: "250 OK",
+        };
+      },
+      fetchImapRepliesFn: async (_cfg, query) => [
+        {
+          seq: 42,
+          messageId: "<spokeo-confirm-1@spokeo.example.com>",
+          from: query.brokerDomain ? `privacy@${query.brokerDomain}` : "privacy@example.com",
+          to: "optout+spokeo@example.com",
+          subject: "Please confirm your removal request",
+          date: "Sat, 19 Dec 2026 12:30:00 +0000",
+          text: "Click to confirm your opt-out: https://www.spokeo.com/optout/confirm?tok=verify99",
+        },
+      ],
+      confirmLinkClickFn: async (url) => {
+        clickedConfirmUrls.push(url);
+        return {
+          confirmed: true,
+          finalUrl: url,
+          finalDomainTrusted: true,
+          reason: "Confirmed in test harness",
+        };
+      },
+      onRegisterCleanup: (fn) => cleanups.push(fn),
+    });
+
+    const cookie = await unlockSession(app);
+
+    // Trigger autonomous pipeline run for spokeo (routes active match -> email_opt_out)
+    const runRes = await app.request(`/api/people/${PERSON_ID}/pipeline/run`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie, origin: "http://127.0.0.1:4173" },
+      body: JSON.stringify({ mode: "autonomous", brokerIds: ["spokeo"] }),
+    });
+    expect(runRes.status).toBe(202);
+    const runBody = (await runRes.json()) as {
+      queuedRemovalsCount: number;
+      queuedRemovals: Array<{ brokerId: string; channel: string }>;
+    };
+    expect(runBody.queuedRemovalsCount).toBe(1);
+    expect(runBody.queuedRemovals[0]?.channel).toBe("email_opt_out");
+
+    // Wait for background worker to execute email_opt_out
+    const waitUntil = async (predicate: () => Promise<boolean>, timeoutMs = 6000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await predicate()) return;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error("Timed out waiting for background worker job completion");
+    };
+
+    await waitUntil(async () => sentEmails.length >= 1);
+
+    // Enqueue email_follow_up (final_notice) + imap_sync + explicit confirm_link via generic API
+    const followUpRes = await app.request("/api/engine/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie, origin: "http://127.0.0.1:4173" },
+      body: JSON.stringify({
+        personId: PERSON_ID,
+        brokerId: "spokeo",
+        jobType: "email_follow_up",
+        approvalPolicy: "auto",
+        payload: { kind: "final_notice" },
+      }),
+    });
+    expect(followUpRes.status).toBe(201);
+
+    const imapRes = await app.request("/api/engine/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie, origin: "http://127.0.0.1:4173" },
+      body: JSON.stringify({
+        personId: PERSON_ID,
+        brokerId: "spokeo",
+        jobType: "imap_sync",
+      }),
+    });
+    expect(imapRes.status).toBe(201);
+
+    const confirmRes = await app.request("/api/engine/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie, origin: "http://127.0.0.1:4173" },
+      body: JSON.stringify({
+        personId: PERSON_ID,
+        brokerId: "spokeo",
+        jobType: "confirm_link",
+        approvalPolicy: "auto",
+        payload: { confirmationUrl: "https://www.spokeo.com/optout/confirm?tok=verify99" },
+      }),
+    });
+    expect(confirmRes.status).toBe(201);
+
+    await waitUntil(async () => sentEmails.length >= 2 && clickedConfirmUrls.length >= 1);
+
+    expect(sentEmails[0]?.to).toBe("privacy@spokeo.com");
+    expect(sentEmails[1]?.to).toBe("privacy@spokeo.com");
+    expect(clickedConfirmUrls[0]).toBe("https://www.spokeo.com/optout/confirm?tok=verify99");
+
+    // Lock cleanly stops persistent runner without leaking timers
+    const lockRes = await app.request("/api/lock", {
+      method: "POST",
+      headers: { cookie, origin: "http://127.0.0.1:4173" },
+    });
+    expect(lockRes.status).toBe(200);
+  }, 15_000);
 });
