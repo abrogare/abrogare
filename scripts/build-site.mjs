@@ -295,31 +295,40 @@ function renderIndexPage(totals) {
 
 function renderDirectoryPage(totals) {
   const bodyHtml = `
-    <section class="page-hero">
+    <section class="page-hero page-hero-compact">
       <div class="container">
-        <div class="eyebrow">Public Open Data · Generated Live From @abrogare/core</div>
-        <h1>Public ${totals.total}-Broker Directory</h1>
-        <p class="lead">
-          Search and filter all <strong>${totals.tierA} Tier A</strong> people-search adapters (<strong>${totals.tierALiveSearchable} of ${totals.tierAActivePublicSearch}</strong> active public people-search sites live-searchable out of the box; ${totals.tierAComplianceEmail} verified compliance emails) and <strong>${totals.tierB} Tier B</strong> B2B statutory registry brokers fused from California CPPA, Texas SOS, and Oregon DFR.
-        </p>
-        <div class="callout" style="margin-top: 1.1rem;">
-          <strong>Why aren't all ${totals.total} brokers live-searchable?</strong>
-          The <strong>${totals.tierB} Tier B</strong> state-registry entries are B2B enterprise brokers (credit, marketing, ad-tech, location, and risk aggregators) that have no public people-search website — statutory deletion email or California DROP is the only removal path.
-          Within the <strong>${totals.tierA} Tier A</strong> people-search adapters: <strong>${totals.tierALiveSearchable}</strong> are live-searchable today, <strong>${totals.tierAFamilyOrPaywalled}</strong> are paywalled, VIN/phone/property-only, or sister portals already covered by parent-company cascade suppression, <strong>${totals.tierAWafOrCaptcha}</strong> enforce hard WAF/hCaptcha IP blocks, and <strong>${totals.tierAOffline}</strong> are offline or shut down.
+        <div class="dir-hero-row">
+          <div>
+            <div class="eyebrow">Public Open Data · Generated Live From @abrogare/core</div>
+            <h1>${totals.total}-Broker Coverage Directory</h1>
+            <p class="lead">
+              Check whether Abrogare covers a data broker across <strong>${totals.tierA} Tier A</strong> people-search adapters (<strong>${totals.tierALiveSearchable}</strong> live-searchable) and <strong>${totals.tierB} Tier B</strong> B2B state-registry brokers (CA, TX, OR).
+            </p>
+          </div>
+          <div class="dir-hero-actions">
+            <a class="btn btn-secondary btn-sm" href="./data/brokers.json">JSON Feed</a>
+            <a class="btn btn-secondary btn-sm" href="${REPO_URL}/issues/new?template=broker.yml" target="_blank" rel="noopener noreferrer">Request Broker ↗</a>
+          </div>
         </div>
-        <div class="cta-row">
-          <a class="btn btn-secondary btn-sm" href="./data/brokers.json">Download Raw JSON Feed</a>
-          <a class="btn btn-secondary btn-sm" href="${REPO_URL}/issues/new?template=broker.yml" target="_blank" rel="noopener noreferrer">Report Broken Broker / Request Addition ↗</a>
-        </div>
+        <details class="dir-explain-details">
+          <summary>Why aren't all ${totals.total} brokers live-searchable?</summary>
+          <p>
+            The <strong>${totals.tierB} Tier B</strong> state-registry entries are B2B enterprise brokers (credit, marketing, ad-tech, location, and risk aggregators) with no public people-search website — statutory deletion email or California DROP is the only removal path.
+            Within the <strong>${totals.tierA} Tier A</strong> people-search adapters: <strong>${totals.tierALiveSearchable}</strong> are live-searchable today, <strong>${totals.tierAFamilyOrPaywalled}</strong> are paywalled, VIN/phone/property-only, or sister portals already covered by parent-company cascade suppression, <strong>${totals.tierAWafOrCaptcha}</strong> enforce hard WAF/hCaptcha IP blocks, and <strong>${totals.tierAOffline}</strong> are offline or shut down.
+          </p>
+        </details>
       </div>
     </section>
 
-    <section class="section">
+    <section class="section section-compact">
       <div class="container">
-        <div class="toolbar" role="search" aria-label="Filter data brokers">
-          <div class="field">
-            <label for="dir-search">Search name, domain, or family</label>
-            <input id="dir-search" type="search" placeholder="e.g., Spokeo, PeopleConnect, lexisnexis...">
+        <div class="toolbar" role="search" aria-label="Check if Abrogare covers a data broker">
+          <div class="field field-search">
+            <label for="dir-search">Check if Abrogare covers a data broker</label>
+            <div class="search-input-wrap">
+              <input id="dir-search" type="search" placeholder="e.g., Spokeo, PeopleConnect, whitepages.com...">
+              <button id="dir-clear-btn" class="btn btn-secondary btn-sm" type="button" hidden>Clear</button>
+            </div>
           </div>
           <div class="field">
             <label for="dir-tier">Catalog Tier</label>
@@ -352,7 +361,7 @@ function renderDirectoryPage(totals) {
 
         <div class="status-bar">
           <span id="dir-count">Loading ${totals.total} brokers...</span>
-          <span>100% client-side search — zero requests leave your browser.</span>
+          <span>100% client-side lookup — zero searches leave your browser.</span>
         </div>
 
         <div id="dir-list" class="broker-list" aria-live="polite"></div>
@@ -366,7 +375,7 @@ function renderDirectoryPage(totals) {
 
   return renderLayout({
     title: `Public ${totals.total}-Broker Directory — Abrogare`,
-    description: `Browse all ${totals.total} built-in Tier A people-search adapters and Tier B multi-state statutory data brokers in Abrogare.`,
+    description: `Check whether Abrogare covers any of ${totals.total} built-in Tier A people-search adapters and Tier B multi-state statutory data brokers.`,
     activeNav: "directory",
     canonicalPath: "/directory.html",
     bodyHtml,
@@ -376,28 +385,21 @@ function renderDirectoryPage(totals) {
 
 function renderShieldPage(totals) {
   const bodyHtml = `
-    <section class="page-hero">
+    <section class="page-hero page-hero-compact">
       <div class="container">
-        <div class="eyebrow">Direct Non-Broker Defenses · 100% Browser-Local Ledger</div>
+        <div class="eyebrow">Direct Non-Broker Defenses · Official HTTPS-Only Portals</div>
         <h1>${totals.privacyShield} Direct Defenses</h1>
         <p class="lead">
-          People-search brokers are only half of personal exposure. Use this official, HTTPS-only playbook to freeze all 5 credit bureaus, de-index results from Google &amp; Bing, opt out of biometric facial search, stop prescreened credit &amp; junk mail, and protect minors or survivors.
+          People-search brokers are only half of personal exposure. Use these official, verified HTTPS portals to freeze all 5 credit bureaus, de-index results from Google &amp; Bing, opt out of biometric facial search, stop prescreened offers &amp; junk mail, and protect minors or survivors.
         </p>
+        <div class="callout shield-vault-note">
+          <strong>Want encrypted completion tracking?</strong> This public page is a read-only reference directory with zero browser tracking. To track completed defenses inside your AES-256-GCM household vault (and generate Protected Consumer minor freeze letters), open <strong>Direct Defenses</strong> inside your self-hosted <a href="./docs.html">Abrogare app</a>.
+        </div>
       </div>
     </section>
 
-    <section class="section">
+    <section class="section section-compact">
       <div class="container">
-        <div class="progress-wrap">
-          <div class="progress-head">
-            <strong id="shield-progress-text">Loading defenses ledger...</strong>
-            <button id="shield-reset" class="btn btn-secondary btn-sm" type="button">Reset Local Ledger</button>
-          </div>
-          <div class="progress-track" role="progressbar" aria-label="Direct Defenses completion">
-            <div id="shield-progress-fill" class="progress-fill"></div>
-          </div>
-        </div>
-
         <div id="shield-pills" class="pill-bar" role="group" aria-label="Filter by category"></div>
         <div id="shield-grid" class="shield-grid" aria-live="polite"></div>
       </div>
@@ -406,7 +408,7 @@ function renderShieldPage(totals) {
 
   return renderLayout({
     title: `${totals.privacyShield} Direct Defenses — Abrogare`,
-    description: `Free, official HTTPS-only privacy defense ledger covering credit freezes, search de-indexing, biometric opt-outs, junk mail, specialty bureaus, and minor protections.`,
+    description: `Free, official HTTPS-only privacy defense reference covering credit freezes, search de-indexing, biometric opt-outs, junk mail, specialty bureaus, and minor protections.`,
     activeNav: "shield",
     canonicalPath: "/shield.html",
     bodyHtml,
@@ -674,6 +676,14 @@ export async function buildSite(options = {}) {
 
   const tierABrokers = adapters.map((adapter) => {
     const optOutUrl = sanitizePublicHttpsUrl(adapter.optOutUrl || adapter.searchUrl);
+    const liveSearchable = LIVE_SEARCH_CAPABILITIES.has(adapter.searchCapability);
+    const cascadeFamily = adapter.sharedPortalFamily?.portalName || null;
+    const removalPaths = [];
+    if (liveSearchable) removalPaths.push("Automated search");
+    if (adapter.optOutCapability === "automated") removalPaths.push("automated opt-out");
+    else if (optOutUrl) removalPaths.push("guided opt-out portal");
+    if (adapter.complianceEmail) removalPaths.push("statutory deletion email");
+    if (cascadeFamily) removalPaths.push(`cascade via ${cascadeFamily}`);
     return {
       id: adapter.brokerId,
       tier: "A",
@@ -681,11 +691,15 @@ export async function buildSite(options = {}) {
       category: "people_search",
       domain: extractDomain(optOutUrl || sanitizePublicHttpsUrl(adapter.searchUrl)),
       optOutUrl,
-      liveSearchable: LIVE_SEARCH_CAPABILITIES.has(adapter.searchCapability),
+      liveSearchable,
       searchCapability: adapter.searchCapability || "blocked_manual",
       optOutCapability: adapter.optOutCapability || "manual_only",
       hasComplianceEmail: Boolean(adapter.complianceEmail),
-      cascadeFamily: adapter.sharedPortalFamily?.portalName || null,
+      cascadeFamily,
+      removalSummary:
+        removalPaths.length > 0
+          ? removalPaths.join(" · ")
+          : "Manual verification / offline check",
       registryStates: [],
       collectsChildData: false,
       reportedBreach: false,
@@ -699,6 +713,11 @@ export async function buildSite(options = {}) {
     const states = Array.isArray(entry.registries)
       ? [...new Set(entry.registries.map((s) => String(s || "").toUpperCase()).filter(Boolean))].sort()
       : [];
+    const hasEmail = Boolean(entry.complianceEmail);
+    const b2bPaths = [];
+    if (hasEmail) b2bPaths.push("Statutory deletion email");
+    if (states.includes("CA")) b2bPaths.push("CA DROP eligible");
+    if (optOutUrl) b2bPaths.push("privacy portal");
     return {
       id: entry.id,
       tier: "B",
@@ -708,9 +727,13 @@ export async function buildSite(options = {}) {
       optOutUrl,
       liveSearchable: false,
       searchCapability: "registry_only",
-      optOutCapability: entry.complianceEmail ? "email_optout" : "manual_only",
-      hasComplianceEmail: Boolean(entry.complianceEmail),
+      optOutCapability: hasEmail ? "email_optout" : "manual_only",
+      hasComplianceEmail: hasEmail,
       cascadeFamily: null,
+      removalSummary:
+        b2bPaths.length > 0
+          ? `B2B registry — ${b2bPaths.join(" · ")}`
+          : "B2B state registry entry",
       registryStates: states,
       collectsChildData: Boolean(entry.txDisclosures?.dataOfKnownChild),
       reportedBreach: Number(entry.txDisclosures?.securityBreaches || 0) > 0,

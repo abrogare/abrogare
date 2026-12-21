@@ -340,11 +340,24 @@ describe("Spec 018: abrogare.org public zero-backend static website", () => {
         );
         expect(themeAfterToggle).toBe("light");
 
-        // 2. Public 796-broker directory + search/tier filtering
+        // 2. Public 796-broker directory + above-the-fold layout + search/clear/tier filtering
         await page.goto(`${baseUrl}/directory.html`, { waitUntil: "networkidle" });
-        await page.waitForSelector("#dir-count");
+        await page.waitForSelector("#dir-list .broker-row");
         const initialCountText = await page.locator("#dir-count").textContent();
         expect(initialCountText).toContain(String(stats.totalBrokerCount));
+
+        // Search box and first broker result must sit above the fold on 1280x860 desktop
+        const dirGeometry = await page.evaluate(() => {
+          const searchRect = document.getElementById("dir-search")?.getBoundingClientRect();
+          const firstRowRect = document.querySelector("#dir-list .broker-row")?.getBoundingClientRect();
+          return {
+            searchTop: searchRect?.top ?? 99999,
+            firstRowTop: firstRowRect?.top ?? 99999,
+          };
+        });
+        expect(dirGeometry.searchTop).toBeLessThan(480);
+        expect(dirGeometry.firstRowTop).toBeLessThan(700);
+        expect(await page.locator("#dir-clear-btn").isVisible()).toBe(false);
 
         await page.fill("#dir-search", "Spokeo");
         await page.waitForFunction(() => {
@@ -353,8 +366,15 @@ describe("Spec 018: abrogare.org public zero-backend static website", () => {
         });
         const filteredText = await page.locator("#dir-list").textContent();
         expect(filteredText).toContain("Spokeo");
+        expect(await page.locator("#dir-list .broker-method").first().textContent()).toBeTruthy();
+        expect(await page.locator("#dir-clear-btn").isVisible()).toBe(true);
 
-        await page.fill("#dir-search", "");
+        await page.click("#dir-clear-btn");
+        await page.waitForFunction(
+          (expected) =>
+            (document.querySelector("#dir-count")?.textContent ?? "").includes(String(expected)),
+          stats.totalBrokerCount,
+        );
         await page.selectOption("#dir-tier", "A");
         await page.waitForFunction(
           (expected) =>
@@ -362,19 +382,25 @@ describe("Spec 018: abrogare.org public zero-backend static website", () => {
           stats.tierACount,
         );
 
-        // 3. Privacy Shield 22-module guide + localStorage persistence
+        // 3. Direct Defenses 22-module reference playbook (no fake localStorage checkboxes)
         await page.goto(`${baseUrl}/shield.html`, { waitUntil: "networkidle" });
-        await page.waitForSelector(".shield-card input[type='checkbox']");
+        await page.waitForSelector(".shield-card");
         const cardCount = await page.locator(".shield-card").count();
         expect(cardCount).toBe(PRIVACY_SHIELD_MODULES.length);
+        expect(await page.locator(".shield-card input[type='checkbox']").count()).toBe(0);
+        expect(await page.locator("#shield-reset").count()).toBe(0);
 
-        const firstCheck = page.locator(".shield-card input[type='checkbox']").first();
-        await firstCheck.check();
-        await page.reload({ waitUntil: "networkidle" });
-        await page.waitForSelector(".shield-card input[type='checkbox']");
-        expect(await page.locator(".shield-card input[type='checkbox']").first().isChecked()).toBe(
-          true,
+        // Category pill filtering narrows cards cleanly
+        const secondPill = page.locator("#shield-pills button").nth(1);
+        await secondPill.click();
+        const filteredCardCount = await page.locator(".shield-card").count();
+        expect(filteredCardCount).toBeGreaterThan(0);
+        expect(filteredCardCount).toBeLessThan(PRIVACY_SHIELD_MODULES.length);
+
+        const shieldStorageKeys = await page.evaluate(() =>
+          Object.keys(window.localStorage).filter((k) => k.includes("shield")),
         );
+        expect(shieldStorageKeys).toEqual([]);
 
         expect(externalRequests, `unexpected external requests: ${externalRequests.join(", ")}`).toEqual([]);
         expect(consoleErrors, `console errors: ${consoleErrors.join("; ")}`).toEqual([]);

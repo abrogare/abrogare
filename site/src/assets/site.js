@@ -6,7 +6,6 @@
  */
 
 const THEME_STORAGE_KEY = "abrogare.org.theme";
-const SHIELD_STORAGE_KEY = "abrogare.org.shield.v1";
 const INITIAL_DIRECTORY_LIMIT = 100;
 
 const CATEGORY_LABELS = {
@@ -105,6 +104,7 @@ async function initBrokerDirectory() {
 
   const countEl = document.getElementById("dir-count");
   const searchEl = document.getElementById("dir-search");
+  const clearBtn = document.getElementById("dir-clear-btn");
   const tierEl = document.getElementById("dir-tier");
   const stateEl = document.getElementById("dir-state");
   const filterEl = document.getElementById("dir-feature");
@@ -127,10 +127,16 @@ async function initBrokerDirectory() {
   }
 
   function render() {
-    const q = (searchEl?.value || "").trim().toLowerCase();
+    const rawQuery = (searchEl?.value || "").trim();
+    const q = rawQuery.toLowerCase();
     const tier = tierEl?.value || "all";
     const regState = stateEl?.value || "all";
     const feat = filterEl?.value || "all";
+
+    const hasActiveFilter = Boolean(q || tier !== "all" || regState !== "all" || feat !== "all");
+    if (clearBtn) {
+      clearBtn.hidden = !hasActiveFilter;
+    }
 
     const filtered = brokers.filter((b) => {
       if (tier !== "all" && b.tier !== tier) return false;
@@ -149,6 +155,7 @@ async function initBrokerDirectory() {
           b.domain || "",
           b.cascadeFamily || "",
           b.category || "",
+          b.removalSummary || "",
         ]
           .join(" ")
           .toLowerCase();
@@ -158,7 +165,9 @@ async function initBrokerDirectory() {
     });
 
     if (countEl) {
-      countEl.textContent = `Showing ${filtered.length} of ${brokers.length} built-in brokers`;
+      countEl.textContent = rawQuery
+        ? `Showing ${filtered.length} of ${brokers.length} built-in brokers matching "${rawQuery}"`
+        : `Showing ${filtered.length} of ${brokers.length} built-in brokers`;
     }
 
     const limit = showAll ? filtered.length : Math.min(filtered.length, INITIAL_DIRECTORY_LIMIT);
@@ -175,10 +184,14 @@ async function initBrokerDirectory() {
 
         const left = el("div");
         left.appendChild(el("div", "broker-title", b.name));
-        const subParts = [b.id];
+        const subParts = [];
         if (b.domain) subParts.push(b.domain);
+        else subParts.push(b.id);
         if (b.cascadeFamily) subParts.push(`Family: ${b.cascadeFamily}`);
         left.appendChild(el("div", "broker-sub", subParts.join(" · ")));
+        if (b.removalSummary) {
+          left.appendChild(el("div", "broker-method", b.removalSummary));
+        }
         row.appendChild(left);
 
         const badges = el("div", "badge-row");
@@ -247,6 +260,18 @@ async function initBrokerDirectory() {
     });
   }
 
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => {
+      if (searchEl) searchEl.value = "";
+      if (tierEl) tierEl.value = "all";
+      if (stateEl) stateEl.value = "all";
+      if (filterEl) filterEl.value = "all";
+      showAll = false;
+      render();
+      if (searchEl) searchEl.focus();
+    });
+  }
+
   if (loadMoreBtn) {
     loadMoreBtn.addEventListener("click", () => {
       showAll = true;
@@ -262,33 +287,9 @@ async function initPrivacyShield() {
   if (!gridEl) return;
 
   const pillsEl = document.getElementById("shield-pills");
-  const progressTextEl = document.getElementById("shield-progress-text");
-  const progressFillEl = document.getElementById("shield-progress-fill");
-  const resetBtn = document.getElementById("shield-reset");
 
   let modules = [];
   let activeCategory = "all";
-
-  function loadCompletedSet() {
-    try {
-      const raw = window.localStorage.getItem(SHIELD_STORAGE_KEY);
-      if (!raw) return new Set();
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
-    } catch {
-      return new Set();
-    }
-  }
-
-  function saveCompletedSet(set) {
-    try {
-      window.localStorage.setItem(SHIELD_STORAGE_KEY, JSON.stringify([...set]));
-    } catch {
-      // ignore storage unavailability
-    }
-  }
-
-  let completed = loadCompletedSet();
 
   try {
     const resp = await fetch("./data/privacy-shield.json", { credentials: "same-origin" });
@@ -297,7 +298,7 @@ async function initPrivacyShield() {
     modules = Array.isArray(payload.modules) ? payload.modules : [];
   } catch (err) {
     gridEl.replaceChildren(
-      el("div", "callout callout-amber", `Could not load Privacy Shield catalog (${String(err)}).`),
+      el("div", "callout callout-amber", `Could not load Direct Defenses catalog (${String(err)}).`),
     );
     return;
   }
@@ -305,17 +306,17 @@ async function initPrivacyShield() {
   function renderPills() {
     if (!pillsEl) return;
     const seen = ["all"];
+    const counts = { all: modules.length };
     for (const m of modules) {
       if (!seen.includes(m.category)) seen.push(m.category);
+      counts[m.category] = (counts[m.category] || 0) + 1;
     }
     const frag = document.createDocumentFragment();
     for (const cat of seen) {
-      const btn = el(
-        "button",
-        cat === activeCategory ? "pill-btn active" : "pill-btn",
-        CATEGORY_LABELS[cat] || cat,
-      );
+      const label = `${CATEGORY_LABELS[cat] || cat} (${counts[cat] || 0})`;
+      const btn = el("button", cat === activeCategory ? "pill-btn active" : "pill-btn", label);
       btn.type = "button";
+      btn.dataset.shieldCategory = cat;
       btn.addEventListener("click", () => {
         activeCategory = cat;
         renderPills();
@@ -326,21 +327,6 @@ async function initPrivacyShield() {
     pillsEl.replaceChildren(frag);
   }
 
-  function syncProgress() {
-    const total = modules.length;
-    let doneCount = 0;
-    for (const m of modules) {
-      if (completed.has(m.id)) doneCount += 1;
-    }
-    const pct = total > 0 ? Math.round((doneCount / total) * 100) : 0;
-    if (progressTextEl) {
-      progressTextEl.textContent = `${doneCount} of ${total} completed (${pct}%) — saved only in your browser`;
-    }
-    if (progressFillEl) {
-      progressFillEl.style.width = `${pct}%`;
-    }
-  }
-
   function renderCards() {
     const visible =
       activeCategory === "all"
@@ -349,33 +335,14 @@ async function initPrivacyShield() {
 
     const frag = document.createDocumentFragment();
     for (const m of visible) {
-      const isDone = completed.has(m.id);
-      const card = el("article", isDone ? "shield-card done" : "shield-card");
+      const card = el("article", "shield-card");
 
       const top = el("div", "shield-top");
-      const check = document.createElement("input");
-      check.type = "checkbox";
-      check.checked = isDone;
-      check.id = `shield-${m.id}`;
-      check.setAttribute("aria-label", `Mark ${m.title} completed`);
-      check.addEventListener("change", () => {
-        if (check.checked) {
-          completed.add(m.id);
-        } else {
-          completed.delete(m.id);
-        }
-        saveCompletedSet(completed);
-        card.className = check.checked ? "shield-card done" : "shield-card";
-        syncProgress();
-      });
-
       const titleWrap = el("div");
-      const label = el("label", "shield-title", m.title);
-      label.setAttribute("for", check.id);
-      titleWrap.appendChild(label);
+      titleWrap.appendChild(el("h2", "shield-title", m.title));
 
       const metaBadges = el("div", "badge-row");
-      metaBadges.style.marginTop = "0.3rem";
+      metaBadges.style.marginTop = "0.35rem";
       metaBadges.appendChild(el("span", "badge badge-sky", CATEGORY_LABELS[m.category] || m.category));
       metaBadges.appendChild(
         el(
@@ -390,7 +357,6 @@ async function initPrivacyShield() {
       }
       titleWrap.appendChild(metaBadges);
 
-      top.appendChild(check);
       top.appendChild(titleWrap);
       card.appendChild(top);
 
@@ -411,7 +377,7 @@ async function initPrivacyShield() {
       }
       const safeUrl = safeHttpsUrl(m.officialUrl);
       if (safeUrl) {
-        const link = el("a", "btn btn-secondary btn-sm", "Open Official Portal ↗");
+        const link = el("a", "btn btn-primary btn-sm", "Open Official Portal ↗");
         link.href = safeUrl;
         link.target = "_blank";
         link.rel = "noopener noreferrer";
@@ -422,15 +388,6 @@ async function initPrivacyShield() {
     }
 
     gridEl.replaceChildren(frag);
-    syncProgress();
-  }
-
-  if (resetBtn) {
-    resetBtn.addEventListener("click", () => {
-      completed = new Set();
-      saveCompletedSet(completed);
-      renderCards();
-    });
   }
 
   renderPills();
