@@ -2781,3 +2781,134 @@ input:focus, textarea:focus, select:focus {
   .address-row { grid-template-columns: 1fr 1fr; }
   .sidebar-nav { grid-template-columns: repeat(2, 1fr); }
 }
+
+/* ==================== SPEC 021: UI DECLUTTER & CANDIDATE-FIRST REVIEW ==================== */
+.nav-section-label-secondary {
+  margin-top: 0.75rem;
+  opacity: 0.75;
+}
+.nav-item-secondary {
+  opacity: 0.86;
+}
+.nav-item-secondary.active,
+.nav-item-secondary:hover {
+  opacity: 1;
+}
+
+.sidebar-engine-details {
+  margin-top: 0.35rem;
+}
+.sidebar-engine-summary {
+  cursor: pointer;
+  font-size: 0.78rem;
+  color: var(--muted);
+  padding: 0.3rem 0.45rem;
+  border-radius: 6px;
+  user-select: none;
+}
+.sidebar-engine-summary:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.04);
+}
+.sidebar-engine-details[open] .status-list {
+  margin-top: 0.45rem;
+}
+
+.overview-kpi-compact .kpi-card {
+  padding: 0.75rem 0.9rem;
+}
+.overview-kpi-compact .kpi-value {
+  font-size: 1.45rem;
+}
+
+.run-panel-compact {
+  padding: 1rem 1.15rem;
+}
+.run-compact-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+.mode-bar {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+.mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.45rem 0.8rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2, rgba(255, 255, 255, 0.03));
+  font-size: 0.84rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.mode-pill input[type="radio"] {
+  margin: 0;
+}
+.mode-pill.mode-card-safe.selected {
+  border-color: var(--emerald, #2db88a);
+  background: rgba(45, 184, 138, 0.12);
+}
+.mode-pill.mode-card-danger.selected {
+  border-color: var(--danger, #ef5350);
+  background: rgba(239, 83, 80, 0.12);
+}
+
+.coverage-details {
+  margin-bottom: 0.75rem;
+  padding: 0.55rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.coverage-summary {
+  cursor: pointer;
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--muted);
+  user-select: none;
+}
+.coverage-summary:hover {
+  color: var(--text);
+}
+.coverage-body {
+  margin: 0.55rem 0 0;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.review-empty-actions {
+  margin-top: 0.75rem;
+}
+.review-disclosure-details {
+  margin-top: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.65rem 0.85rem;
+  background: rgba(255, 255, 255, 0.02);
+}
+.review-disclosure-summary {
+  cursor: pointer;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+.review-disclosure-summary:hover {
+  color: var(--text);
+}
+.review-disclosure-body {
+  margin-top: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}

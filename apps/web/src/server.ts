@@ -65,6 +65,8 @@ import {
   dismissCandidate,
   restoreDismissedCandidate,
   listDismissedCandidates,
+  rescorePendingMatchSnapshot,
+  type MatchScoreResult,
   getHouseholdSettings,
   updateHouseholdSettings,
   resolveEffectiveSettings,
@@ -3421,6 +3423,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         excluded: isBrokerExcluded(household, brokerId),
         lastRunAt: history?.lastRunAt ?? null,
         lastStatus: history?.lastStatus ?? null,
+        pendingMatchCount: (history?.pendingMatches?.candidates ?? []).filter((cand) => !cand.dismissed).length,
+        pendingMatchesCapturedAt: history?.pendingMatches?.capturedAt ?? null,
         emailRequest: history?.emailRequest ?? null,
         statutoryDeadlines: history?.emailRequest
           ? computeStatutoryDeadlines({
@@ -3546,25 +3550,12 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           if (typeof body.candidateId !== "string" || body.candidateId.trim().length === 0) {
             return c.json({ error: "candidateId is required for an initial email draft." }, 400);
           }
-          const latestJob = Array.from(runJobs.values())
-            .filter((job) => job.personId === person.id)
-            .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
-            .find((job) =>
-              job.results.some(
-                (result) =>
-                  result.broker === brokerId &&
-                  result.scoredCandidates?.some(
-                    (candidate) => candidate.candidate.candidateId === body.candidateId,
-                  ),
-              ),
-            );
-          const match = latestJob?.results
-            .filter((result) => result.broker === brokerId)
-            .flatMap((result) => result.scoredCandidates ?? [])
-            .find((candidate) => candidate.candidate.candidateId === body.candidateId);
+          const match = resolveScoredCandidatesForBroker(person, household, brokerId).find(
+            (candidate) => candidate.candidate.candidateId === body.candidateId,
+          );
           if (!match) {
             return c.json(
-              { error: "No in-memory scored candidate found for this broker. Run a search first." },
+              { error: "No scored candidate found for this broker. Run a search first." },
               400,
             );
           }
@@ -3609,12 +3600,9 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         let boundTarget = existing.observedTarget;
         if (target.tier === "tier_a" && !boundTarget) {
           // Legacy fallback for pre-Spec-011 requests lacking persisted observedTarget.
-          const latestConfirmed = Array.from(runJobs.values())
-            .filter((job) => job.personId === person.id)
-            .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
-            .flatMap((job) => job.results.filter((result) => result.broker === brokerId))
-            .flatMap((result) => result.scoredCandidates ?? [])
-            .find((candidate) => candidate.score >= MATCH_CONFIDENCE_THRESHOLD);
+          const latestConfirmed = resolveScoredCandidatesForBroker(person, household, brokerId).find(
+            (candidate) => !candidate.dismissed && candidate.score >= MATCH_CONFIDENCE_THRESHOLD,
+          );
           if (latestConfirmed) {
             boundTarget = {
               candidateId: latestConfirmed.candidate.candidateId,
@@ -3769,17 +3757,13 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         if (action === "mark_sent") {
           const matchedCandidate =
             target.tier === "tier_a"
-              ? Array.from(runJobs.values())
-                  .filter((job) => job.personId === person.id)
-                  .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
-                  .flatMap((job) => job.results.filter((result) => result.broker === brokerId))
-                  .flatMap((result) => result.scoredCandidates ?? [])
-                  .find((candidate) =>
-                    typeof body.candidateId === "string" && body.candidateId.trim().length > 0
-                      ? candidate.candidate.candidateId === body.candidateId.trim() &&
-                        candidate.score >= MATCH_CONFIDENCE_THRESHOLD
-                      : candidate.score >= MATCH_CONFIDENCE_THRESHOLD,
-                  )
+              ? resolveScoredCandidatesForBroker(person, household, brokerId).find((candidate) =>
+                  typeof body.candidateId === "string" && body.candidateId.trim().length > 0
+                    ? candidate.candidate.candidateId === body.candidateId.trim() &&
+                      !candidate.dismissed &&
+                      candidate.score >= MATCH_CONFIDENCE_THRESHOLD
+                    : !candidate.dismissed && candidate.score >= MATCH_CONFIDENCE_THRESHOLD,
+                )
               : undefined;
           const observedTarget = matchedCandidate
             ? {
@@ -4001,15 +3985,12 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             if (typeof body.candidateId !== "string" || body.candidateId.trim().length === 0) {
               return c.json({ error: "candidateId is required for an initial removal email." }, 400);
             }
-            const match = Array.from(runJobs.values())
-              .filter((job) => job.personId === person.id)
-              .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
-              .flatMap((job) => job.results.filter((result) => result.broker === brokerId))
-              .flatMap((result) => result.scoredCandidates ?? [])
-              .find((candidate) => candidate.candidate.candidateId === body.candidateId);
+            const match = resolveScoredCandidatesForBroker(person, household, brokerId).find(
+              (candidate) => candidate.candidate.candidateId === body.candidateId,
+            );
             if (!match) {
               return c.json(
-                { error: "No in-memory scored candidate found for this broker. Run a search first." },
+                { error: "No scored candidate found for this broker. Run a search first." },
                 400,
               );
             }
@@ -4059,12 +4040,13 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             throw new NonPublicBrokerAcknowledgementError();
           }
           if (target.tier === "tier_a" && !boundObservedTarget) {
-            const latestConfirmed = Array.from(runJobs.values())
-              .filter((job) => job.personId === person.id)
-              .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
-              .flatMap((job) => job.results.filter((result) => result.broker === brokerId))
-              .flatMap((result) => result.scoredCandidates ?? [])
-              .find((candidate) => candidate.score >= MATCH_CONFIDENCE_THRESHOLD);
+            const latestConfirmed = resolveScoredCandidatesForBroker(
+              person,
+              household,
+              brokerId,
+            ).find(
+              (candidate) => !candidate.dismissed && candidate.score >= MATCH_CONFIDENCE_THRESHOLD,
+            );
             if (latestConfirmed) {
               boundObservedTarget = {
                 candidateId: latestConfirmed.candidate.candidateId,
@@ -4299,6 +4281,32 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       }
     });
   });
+
+  function resolveScoredCandidatesForBroker(
+    person: PersonRecord,
+    household: Household,
+    brokerId: string,
+  ): MatchScoreResult[] {
+    const inMemory = Array.from(runJobs.values())
+      .filter((job) => job.personId === person.id)
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+      .flatMap((job) => job.results.filter((result) => result.broker === brokerId))
+      .find((result) => Array.isArray(result.scoredCandidates) && result.scoredCandidates.length > 0);
+    if (inMemory?.scoredCandidates && inMemory.scoredCandidates.length > 0) {
+      return inMemory.scoredCandidates;
+    }
+    const persisted = person.brokerRunHistory[brokerId]?.pendingMatches;
+    if (!persisted || persisted.candidates.length === 0) {
+      return [];
+    }
+    const rescored = rescorePendingMatchSnapshot(
+      persisted,
+      personToPiiProfile(person, household),
+      brokerId,
+      person.dismissedCandidates ?? [],
+    );
+    return rescored.scoredCandidates;
+  }
 
   function rescoreInMemoryRunsForPerson(person: PersonRecord, household: Household): void {
     const profile = personToPiiProfile(person, household);
@@ -4539,6 +4547,74 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     const jobs = Array.from(runJobs.values())
       .filter((job) => job.personId === personId)
       .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+
+    const household = await ctx.store.load();
+    const person = household.people.find((p) => p.id === personId);
+    if (person) {
+      const coveredBrokers = new Set<string>();
+      for (const job of jobs) {
+        for (const res of job.results) {
+          if (Array.isArray(res.scoredCandidates) && res.scoredCandidates.length > 0) {
+            coveredBrokers.add(res.broker);
+          }
+        }
+      }
+      const profile = personToPiiProfile(person, household);
+      const hydratedResults: BrokerRunResult[] = [];
+      let newestCapturedAt = "";
+      for (const [brokerId, entry] of Object.entries(person.brokerRunHistory ?? {})) {
+        if (coveredBrokers.has(brokerId)) continue;
+        if (!entry?.pendingMatches || entry.pendingMatches.candidates.length === 0) continue;
+        const rescored = rescorePendingMatchSnapshot(
+          entry.pendingMatches,
+          profile,
+          brokerId,
+          person.dismissedCandidates ?? [],
+        );
+        const active = rescored.scoredCandidates.filter((s) => !s.dismissed);
+        const bestActive = active[0];
+        const capturedAt = entry.pendingMatches.capturedAt || entry.lastRunAt;
+        if (capturedAt > newestCapturedAt) newestCapturedAt = capturedAt;
+        hydratedResults.push({
+          broker: brokerId,
+          status:
+            entry.lastStatus === "dry_run_match_found" || entry.lastStatus === "no_match_found"
+              ? rescored.hasEligibleActiveMatch
+                ? "dry_run_match_found"
+                : "no_match_found"
+              : (entry.lastStatus as BrokerRunResult["status"]),
+          timestamp: capturedAt,
+          evidence: {
+            persistedSnapshot: true,
+            candidateCount: rescored.scoredCandidates.length,
+            activeCandidateCount: active.length,
+            bestScore: Math.round((bestActive?.score ?? 0) * 100) / 100,
+          },
+          matchDetails: bestActive ?? rescored.scoredCandidates[0],
+          scoredCandidates: rescored.scoredCandidates,
+        });
+      }
+      if (hydratedResults.length > 0) {
+        jobs.push({
+          jobId: `persisted-${personId}`,
+          personId,
+          mode: "search-only",
+          dryRun: true,
+          dueOnly: false,
+          brokerIds: hydratedResults.map((r) => r.broker),
+          status: "completed",
+          startedAt: newestCapturedAt || new Date().toISOString(),
+          completedAt: newestCapturedAt || new Date().toISOString(),
+          totalBrokers: hydratedResults.length,
+          completedBrokers: hydratedResults.length,
+          currentBroker: null,
+          skippedBrokers: [],
+          results: hydratedResults,
+          error: null,
+        });
+      }
+    }
+
     return c.json(jobs);
   });
 

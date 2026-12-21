@@ -12,6 +12,7 @@ export * from "./brokers/types.js";
 export * from "./brokers/anti-enrichment.js";
 export * from "./brokers/us-states.js";
 export * from "./brokers/matching.js";
+export * from "./brokers/pending-matches.js";
 export * from "./brokers/detection.js";
 export * from "./brokers/declarative-schema.js";
 export * from "./brokers/declarative-adapter.js";

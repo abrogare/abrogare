@@ -11,6 +11,7 @@ import type { BrokerVerificationRecord } from "../people/types.js";
 import { evaluateRemovalVerification } from "../verification/removal-verifier.js";
 import { MAX_PROOF_ARTIFACT_BYTES, type ProofArtifactKind } from "../verification/evidence-proof.js";
 import { ensureHouseholdProofKey, type EncryptedProofStore } from "../verification/proof-store.js";
+import { resolveNextPendingMatches } from "./pending-matches.js";
 
 export type BrokerRunResult = RemovalResult & { matchDetails?: MatchScoreResult };
 
@@ -118,6 +119,7 @@ export async function runBrokersForPerson(
       lastRunAt: string;
       lastStatus: BrokerRunResult["status"];
       verification?: BrokerVerificationRecord;
+      result: BrokerRunResult;
     }
   >();
   let ranCount = 0;
@@ -234,6 +236,7 @@ export async function runBrokersForPerson(
       lastRunAt: result.timestamp,
       lastStatus: result.status,
       ...(finalVerification ? { verification: finalVerification } : {}),
+      result,
     });
     results.push(result);
 
@@ -259,8 +262,8 @@ export async function runBrokersForPerson(
     const persist = async () => {
       if (signal?.aborted) return;
       // Reload the latest household right before saving and merge ONLY this run's
-      // brokerRunHistory timestamps/statuses so concurrent person/settings/email/
-      // dismissal edits made during a long browser run are never clobbered.
+      // brokerRunHistory timestamps/statuses/pendingMatches so concurrent edits
+      // made during a long browser run are never clobbered.
       const fresh = await store.load();
       if (!fresh.proofKey && household.proofKey) {
         fresh.proofKey = household.proofKey;
@@ -268,12 +271,23 @@ export async function runBrokersForPerson(
       const freshPerson = fresh.people.find((p) => p.id === personId);
       if (!freshPerson) return;
       for (const [brokerId, update] of historyUpdates.entries()) {
-        freshPerson.brokerRunHistory[brokerId] = {
-          ...freshPerson.brokerRunHistory[brokerId],
+        const prevEntry = freshPerson.brokerRunHistory[brokerId];
+        const nextPendingMatches = resolveNextPendingMatches(
+          prevEntry?.pendingMatches,
+          update.result,
+        );
+        const nextEntry = {
+          ...prevEntry,
           lastRunAt: update.lastRunAt,
           lastStatus: update.lastStatus,
           ...(update.verification ? { verification: update.verification } : {}),
         };
+        if (nextPendingMatches) {
+          nextEntry.pendingMatches = nextPendingMatches;
+        } else {
+          delete nextEntry.pendingMatches;
+        }
+        freshPerson.brokerRunHistory[brokerId] = nextEntry;
       }
       await store.save(fresh);
     };

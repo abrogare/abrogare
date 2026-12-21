@@ -6,6 +6,8 @@ import { resolveEffectiveSettings } from "../people/settings.js";
 import type { BrokerAdapter } from "../brokers/types.js";
 import { runRemoval } from "../brokers/engine.js";
 import { BrokerThrottler, orderAdaptersForSpacing } from "../brokers/throttler.js";
+import { resolveNextPendingMatches } from "../brokers/pending-matches.js";
+import type { BrokerRunResult } from "../brokers/run-for-person.js";
 import { isDue } from "./scheduler.js";
 import { JsonlRunLogger } from "../logging/run-logger.js";
 import type { BrokerVerificationRecord } from "../people/types.js";
@@ -188,6 +190,7 @@ export async function runScheduledChecks(
       | "failed",
     verification?: BrokerVerificationRecord,
     proofKey?: string,
+    fullResult?: BrokerRunResult,
   ) => {
     if (signal?.aborted) return;
     const write = async () => {
@@ -199,12 +202,22 @@ export async function runScheduledChecks(
       }
       const freshPerson = fresh.people.find((p) => p.id === personId);
       if (!freshPerson) return;
-      freshPerson.brokerRunHistory[brokerId] = {
-        ...freshPerson.brokerRunHistory[brokerId],
+      const prevEntry = freshPerson.brokerRunHistory[brokerId];
+      const nextEntry = {
+        ...prevEntry,
         lastRunAt,
         lastStatus,
         ...(verification ? { verification } : {}),
       };
+      if (fullResult) {
+        const nextPendingMatches = resolveNextPendingMatches(prevEntry?.pendingMatches, fullResult);
+        if (nextPendingMatches) {
+          nextEntry.pendingMatches = nextPendingMatches;
+        } else {
+          delete nextEntry.pendingMatches;
+        }
+      }
+      freshPerson.brokerRunHistory[brokerId] = nextEntry;
       await store.save(fresh);
     };
     if (serializeSave) {
@@ -326,6 +339,7 @@ export async function runScheduledChecks(
           result.status,
           finalVerification,
           generatedProofKey,
+          result,
         );
 
         if (logger && !signal?.aborted) {

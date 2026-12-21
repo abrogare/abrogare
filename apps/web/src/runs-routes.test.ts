@@ -453,4 +453,139 @@ describe("run control routes (issue #15)", () => {
     expect(run3Job.results[0].status).toBe("no_match_found");
     expect(searchSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("AC-4: hydrates persisted pendingMatches after server restart and allows drafting emails & dismissing candidates with empty RAM", async () => {
+    const matchAdapter: BrokerAdapter = {
+      brokerId: "usphonebook",
+      brokerName: "USPhoneBook",
+      method: "form",
+      searchUrl: "https://www.usphonebook.com/",
+      optOutUrl: "https://www.usphonebook.com/opt-out",
+      complianceEmail: "privacy@example.com",
+      legalEntityName: "USPhoneBook Test LLC",
+      requiredFields: ["firstName", "lastName", "addresses"],
+      searchFields: ["firstName", "lastName"],
+      search: vi.fn(async () => [
+        {
+          candidateId: "restart-cand-1",
+          profileUrl: "https://www.usphonebook.com/john-smith/restart-cand-1",
+          observedName: "John Smith",
+          observedCity: "Seattle",
+          observedState: "WA",
+        },
+      ]),
+      optOut: vi.fn(),
+    };
+
+    // Server instance #1 runs dry-run search and persists pendingMatches to encrypted file
+    const app1 = buildServer({
+      withBrowserPage: async (fn) => fn({} as Page),
+      getAdapter: (id) => (id === "usphonebook" ? matchAdapter : undefined),
+      throttler: new BrokerThrottler({ minDelayMs: 0, jitterMs: 0 }),
+    });
+    const personId = await unlockAndAddPerson(app1);
+    const runRes = await app1.request(`/api/people/${personId}/runs`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ brokerIds: ["usphonebook"], mode: "search-only" }),
+    });
+    expect(runRes.status).toBe(202);
+    const job1 = await waitForJob(app1, (await runRes.json()).jobId);
+    expect(job1.results[0].status).toBe("dry_run_match_found");
+
+    // Server instance #2 simulates a full container restart (brand-new empty runJobs Map)
+    const app2 = buildServer({
+      withBrowserPage: async (fn) => fn({} as Page),
+      getAdapter: (id) => (id === "usphonebook" ? matchAdapter : undefined),
+      throttler: new BrokerThrottler({ minDelayMs: 0, jitterMs: 0 }),
+    });
+    const unlock2 = await app2.request("/api/unlock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ passphrase: "test-pass" }),
+    });
+    expect(unlock2.status).toBe(200);
+
+    // 1) Dashboard exposes pendingMatchCount > 0 with empty RAM
+    const dashRows = await (await app2.request(`/api/people/${personId}/dashboard`)).json();
+    const uspRow = dashRows.find((r: { brokerId: string }) => r.brokerId === "usphonebook");
+    expect(uspRow.lastStatus).toBe("dry_run_match_found");
+    expect(uspRow.pendingMatchCount).toBe(1);
+
+    // 2) GET /runs hydrates persisted candidates seamlessly
+    const runsAfterRestart = await (await app2.request(`/api/people/${personId}/runs`)).json();
+    expect(runsAfterRestart).toHaveLength(1);
+    expect(runsAfterRestart[0].results[0].broker).toBe("usphonebook");
+    expect(runsAfterRestart[0].results[0].scoredCandidates[0].candidate.candidateId).toBe(
+      "restart-cand-1",
+    );
+
+    // 3) Drafting an email works directly from the re-scored persisted snapshot
+    const draftRes = await app2.request(
+      `/api/people/${personId}/brokers/usphonebook/email-draft`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "initial", candidateId: "restart-cand-1" }),
+      },
+    );
+    expect(draftRes.status).toBe(200);
+    const draftBody = await draftRes.json();
+    expect(draftBody.draft.body).toContain("John Smith");
+
+    // 4) Dismissing as "Not me" updates status to no_match_found and blocks drafting (fail-closed)
+    const dismissRes = await app2.request(`/api/people/${personId}/dismissed-candidates`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        brokerId: "usphonebook",
+        candidateId: "restart-cand-1",
+        profileUrl: "https://www.usphonebook.com/john-smith/restart-cand-1",
+        observedName: "John Smith",
+      }),
+    });
+    expect(dismissRes.status).toBe(200);
+
+    const dashAfterDismiss = await (await app2.request(`/api/people/${personId}/dashboard`)).json();
+    const uspAfter = dashAfterDismiss.find((r: { brokerId: string }) => r.brokerId === "usphonebook");
+    expect(uspAfter.lastStatus).toBe("no_match_found");
+    expect(uspAfter.pendingMatchCount).toBe(0);
+
+    const blockedDraft = await app2.request(
+      `/api/people/${personId}/brokers/usphonebook/email-draft`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "initial", candidateId: "restart-cand-1" }),
+      },
+    );
+    expect(blockedDraft.status).toBe(400);
+
+    // 5) Restore candidate, then mark removal email sent -> transitions status to submitted and clears pendingMatches
+    const restoreRes = await app2.request(`/api/people/${personId}/dismissed-candidates`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ brokerId: "usphonebook", candidateId: "restart-cand-1" }),
+    });
+    expect(restoreRes.status).toBe(200);
+
+    const markSentRes = await app2.request(
+      `/api/people/${personId}/brokers/usphonebook/email-status`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "mark_sent",
+          candidateId: "restart-cand-1",
+          referenceId: "req-1122aabb",
+        }),
+      },
+    );
+    expect(markSentRes.status).toBe(200);
+
+    const dashAfterSent = await (await app2.request(`/api/people/${personId}/dashboard`)).json();
+    const uspSent = dashAfterSent.find((r: { brokerId: string }) => r.brokerId === "usphonebook");
+    expect(uspSent.lastStatus).toBe("submitted");
+    expect(uspSent.pendingMatchCount).toBe(0);
+  });
 });
