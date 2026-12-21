@@ -753,10 +753,10 @@ mod tests {
     fn strips_windows_verbatim_path_prefixes_for_node_compat() {
         assert_eq!(
             strip_windows_verbatim_prefix(Path::new(
-                r"\\?\C:\Users\alice\AppData\Local\Abrogare\resources\app\apps\web\dist\desktop-host.js"
+                r"\\?\C:\ProgramData\Abrogare\app\apps\web\dist\desktop-host.js"
             )),
             PathBuf::from(
-                r"C:\Users\alice\AppData\Local\Abrogare\resources\app\apps\web\dist\desktop-host.js"
+                r"C:\ProgramData\Abrogare\app\apps\web\dist\desktop-host.js"
             )
         );
         assert_eq!(
@@ -764,8 +764,8 @@ mod tests {
             PathBuf::from(r"\\fileserver\share\Abrogare")
         );
         assert_eq!(
-            strip_windows_verbatim_prefix(Path::new(r"C:\Users\alice\Abrogare")),
-            PathBuf::from(r"C:\Users\alice\Abrogare")
+            strip_windows_verbatim_prefix(Path::new(r"C:\ProgramData\Abrogare")),
+            PathBuf::from(r"C:\ProgramData\Abrogare")
         );
         assert_eq!(
             strip_windows_verbatim_prefix(Path::new("/usr/local/lib/abrogare/desktop-host.js")),
