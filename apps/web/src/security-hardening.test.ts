@@ -303,4 +303,120 @@ describe("Web security hardening (DISA ASD STIG V6R5 + CIS controls)", () => {
     // Valid cookie works
     expect((await app.request("/api/system/status?probe=1", { headers: { Cookie: cookie } })).status).toBe(200);
   });
+
+  it("enforces DISA ASD STIG V6R5 + DB SRG auth, lock, CSRF, Cache-Control, and input bounds on /api/engine/* and /timeline routes", async () => {
+    const app = buildServer({ allowedOrigin: "https://203.0.113.10:4173" });
+
+    // Locked vault returns 423 on engine queue and job mutations
+    const lockedQueue = await app.request("/api/engine/queue");
+    expect(lockedQueue.status).toBe(423);
+
+    // Unlock vault with allowed Origin
+    const unlockRes = await app.request("/api/unlock", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://203.0.113.10:4173",
+      },
+      body: JSON.stringify({ passphrase: "strong-passphrase-db-srg", confirmPassphrase: "strong-passphrase-db-srg" }),
+    });
+    expect(unlockRes.status).toBe(200);
+    const cookie = extractSessionCookie(unlockRes);
+
+    // Create person
+    const personRes = await app.request("/api/people", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://203.0.113.10:4173",
+        Cookie: cookie,
+      },
+      body: JSON.stringify({ firstName: "Morgan", lastName: "Stig" }),
+    });
+    const person = (await personRes.json()) as { id: string };
+
+    // V-222576 / V-222582: unauthenticated requests rejected with 401
+    expect((await app.request("/api/engine/queue")).status).toBe(401);
+    expect((await app.request(`/api/people/${person.id}/brokers/usphonebook/timeline`)).status).toBe(401);
+
+    // V-222603: cross-site / evil Origin rejected with 403 on job enqueue
+    const evilPost = await app.request("/api/engine/jobs", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://evil.example",
+        Cookie: cookie,
+      },
+      body: JSON.stringify({ personId: person.id, brokerId: "usphonebook", jobType: "search_broker" }),
+    });
+    expect(evilPost.status).toBe(403);
+
+    const crossSitePost = await app.request("/api/engine/jobs", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://203.0.113.10:4173",
+        "Sec-Fetch-Site": "cross-site",
+        Cookie: cookie,
+      },
+      body: JSON.stringify({ personId: person.id, brokerId: "usphonebook", jobType: "search_broker" }),
+    });
+    expect(crossSitePost.status).toBe(403);
+
+    // V-222606: Cache-Control: no-store enforced on timeline and queue responses
+    const queueRes = await app.request("/api/engine/queue?limit=99999", {
+      headers: { Cookie: cookie },
+    });
+    expect(queueRes.status).toBe(200);
+    expect(queueRes.headers.get("cache-control")).toContain("no-store");
+
+    const tlRes = await app.request(`/api/people/${person.id}/brokers/usphonebook/timeline`, {
+      headers: { Cookie: cookie },
+    });
+    expect(tlRes.status).toBe(200);
+    expect(tlRes.headers.get("cache-control")).toContain("no-store");
+
+    // V-222610: malformed IDs / bad runAfter rejected with 400; oversized payloads (>16 KiB) rejected with 413
+    const badIdRes = await app.request("/api/engine/jobs", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://203.0.113.10:4173",
+        Cookie: cookie,
+      },
+      body: JSON.stringify({
+        personId: person.id,
+        brokerId: "usphonebook; DROP TABLE jobs;--",
+        jobType: "search_broker",
+      }),
+    });
+    expect(badIdRes.status).toBe(400);
+
+    const bigPayloadRes = await app.request("/api/engine/jobs", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://203.0.113.10:4173",
+        Cookie: cookie,
+      },
+      body: JSON.stringify({
+        personId: person.id,
+        brokerId: "usphonebook",
+        jobType: "search_broker",
+        payload: { blob: "A".repeat(20_000) },
+      }),
+    });
+    expect(bigPayloadRes.status).toBe(413);
+
+    // V-222388: lock immediately invalidates access to engine queue & timeline
+    await app.request("/api/lock", {
+      method: "POST",
+      headers: { Origin: "https://203.0.113.10:4173", Cookie: cookie },
+    });
+    expect((await app.request("/api/engine/queue", { headers: { Cookie: cookie } })).status).toBe(423);
+    expect(
+      (await app.request(`/api/people/${person.id}/brokers/usphonebook/timeline`, { headers: { Cookie: cookie } }))
+        .status,
+    ).toBe(423);
+  });
 });

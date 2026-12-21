@@ -334,5 +334,6 @@ export function mergeHouseholds(local: Household, remote: Household): Household 
     privacyShieldProgress: Object.keys(shieldMap).length > 0 ? shieldMap : undefined,
     lastBackupAt,
     proofKey: local.proofKey ?? remote.proofKey,
+    engineDbKey: local.engineDbKey ?? remote.engineDbKey,
   });
 }

@@ -484,6 +484,8 @@ export const HouseholdSchema = z
     lastBackupAt: z.string().datetime().optional(),
     /** Vault-only 32-byte AES-256 key (base64) for encrypting on-disk screenshot proof artifacts. Never exposed via API. */
     proofKey: z.string().min(32).max(128).optional(),
+    /** Vault-only 32-byte AES-256 key (base64) for encrypting operational SQLite engine payloads. Never exposed via API. */
+    engineDbKey: z.string().min(32).max(128).optional(),
   })
   .superRefine((household, ctx) => {
     const seenIds = new Set<string>();

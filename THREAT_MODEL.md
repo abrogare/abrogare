@@ -16,7 +16,7 @@ explicitly does not try to solve. Written before code, per project design princi
 
 | Adversary | Concern | Mitigation |
 |---|---|---|
-| Curious/malicious local user (shared machine, roommate) | Reads PII/config files at rest on disk | Local-mode PII sourced from a password manager at runtime by default, not persisted to plaintext files; evidence store excludes raw PII, only broker/date/status |
+| Curious/malicious local user (shared machine, roommate) | Reads PII/config files at rest on disk | Household vault (`household.enc.json`) encrypted with scrypt + AES-256-GCM; operational SQLite engine (`*.engine.db`) encrypts all PII payloads per row with AES-256-GCM + row-bound AAD (`table\|rowId\|personId\|brokerId`), enforces `0600` perms, `PRAGMA secure_delete = ON`, `trusted_schema = OFF`, `allowExtension: false`, and zeroes keys on lock/close; JSONL evidence store excludes raw PII |
 | Cloud provider (AWS) in self-hosted cloud mode | Subpoena, insider access, misconfigured bucket | Per-deployment KMS CMK, envelope encryption of PII fields before persistence, no cross-tenant shared infra, S3 buckets private+encrypted by default in Terraform |
 | Compromised/malicious data broker | Broker sells or leaks the PII you're required to submit to opt out | Out of scope for this tool to prevent (inherent to the opt-out process itself — see Privacy Guides' note that removal requires providing PII); mitigate by only submitting the minimum fields a given broker's form requires, never more |
 | Network attacker (MITM) | Intercepts PII in transit to broker forms/emails | All broker interactions over HTTPS/TLS only; adapters reject non-TLS endpoints |

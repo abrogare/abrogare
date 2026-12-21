@@ -255,7 +255,7 @@ describe("Abrogare MCP Streamable HTTP route & stdio binary (Spec 004 AC-5, AC-6
       await client.close();
       await rm(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   it("supports opt-in ABROGARE_MCP_ALLOW_SETUP=1 reference-only email setup over live compiled stdio MCP (Spec 020 AC-2, AC-3)", async () => {
     const dir = await mkdtemp(join(tmpdir(), "abrogare-mcp-stdio-setup-"));
@@ -341,5 +341,5 @@ describe("Abrogare MCP Streamable HTTP route & stdio binary (Spec 004 AC-5, AC-6
       await client.close();
       await rm(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });

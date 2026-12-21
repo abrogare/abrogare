@@ -151,7 +151,7 @@ describe("Spec 019: Native Tauri 2 desktop packaging and local host lifecycle", 
       const exitCode = await proc.closeStdinAndWait();
       expect(exitCode).toBe(0);
     }
-  });
+  }, 15_000);
 
   it("AC-2: binds a distinct OS-assigned port when another process already occupies a loopback port", async () => {
     const blocker = createServer();

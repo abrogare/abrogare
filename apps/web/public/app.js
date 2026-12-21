@@ -3460,6 +3460,93 @@ function renderReviewModal() {
     reqDetails.appendChild(reqInner);
     reviewModalBody.appendChild(reqDetails);
   }
+
+  // ---- SECTION 4 (SPEC 022): ENCRYPTED SQLITE TIMELINE & EMAIL LEDGER ----
+  if (person && activeReviewBrokerId) {
+    const timelineWrap = document.createElement("details");
+    timelineWrap.className = "review-disclosure-drawer";
+    timelineWrap.dataset.brokerTimeline = activeReviewBrokerId;
+    const tlSummary = document.createElement("summary");
+    tlSummary.className = "review-disclosure-summary";
+    tlSummary.textContent = "History, SLA Clock & Email Thread (SQLite Vault)";
+    const tlBody = document.createElement("div");
+    tlBody.className = "review-disclosure-body";
+    tlBody.textContent = "Loading history…";
+    timelineWrap.append(tlSummary, tlBody);
+    reviewModalBody.appendChild(timelineWrap);
+
+    const brokerIdForFetch = activeReviewBrokerId;
+    const personIdForFetch = person.id;
+    void api(`/api/people/${personIdForFetch}/brokers/${encodeURIComponent(brokerIdForFetch)}/timeline`)
+      .then((tl) => {
+        if (!tl || activeReviewBrokerId !== brokerIdForFetch) return;
+        tlBody.replaceChildren();
+        const lc = tl.lifecycle;
+        const events = Array.isArray(tl.events) ? tl.events : [];
+        const emails = Array.isArray(tl.emails) ? tl.emails : [];
+        const listings = Array.isArray(tl.listings) ? tl.listings : [];
+        tlSummary.textContent = `History, SLA Clock & Email Thread (${listings.length} listings seen · ${events.length} events · ${emails.length} emails)`;
+
+        if (lc) {
+          const metaRow = document.createElement("div");
+          metaRow.className = "chip-wrap";
+          const chips = [
+            `Stage: ${lc.stage.replace(/_/g, " ")}`,
+            `Days in stage: ${lc.daysInStage}`,
+            typeof lc.slaDaysRemaining === "number"
+              ? lc.slaDaysRemaining < 0
+                ? `SLA overdue by ${Math.abs(lc.slaDaysRemaining)}d`
+                : `SLA remaining: ${lc.slaDaysRemaining}d`
+              : null,
+            lc.reappearedCount > 0 ? `Reappeared ×${lc.reappearedCount}` : null,
+          ].filter(Boolean);
+          for (const text of chips) {
+            const chip = document.createElement("span");
+            chip.className = "badge badge-muted";
+            chip.textContent = text;
+            metaRow.appendChild(chip);
+          }
+          tlBody.appendChild(metaRow);
+        }
+
+        if (emails.length > 0) {
+          const h = document.createElement("h4");
+          h.className = "review-section-title";
+          h.style.marginTop = "10px";
+          h.textContent = `Email Thread (${emails.length})`;
+          tlBody.appendChild(h);
+          for (const msg of emails.slice(0, 20)) {
+            const rowEl = document.createElement("div");
+            rowEl.className = "field-hint";
+            const ts = msg.createdAt ? new Date(msg.createdAt).toLocaleString() : "";
+            const cls = msg.classification ? ` · ${msg.classification}` : "";
+            const subj = msg.subject ? ` — ${msg.subject}` : "";
+            rowEl.textContent = `[${msg.direction.toUpperCase()} · ${msg.kind}${cls}] ${ts}${subj}`;
+            tlBody.appendChild(rowEl);
+          }
+        }
+
+        if (events.length > 0) {
+          const h = document.createElement("h4");
+          h.className = "review-section-title";
+          h.style.marginTop = "10px";
+          h.textContent = `Timeline (${events.length})`;
+          tlBody.appendChild(h);
+          for (const ev of events.slice(0, 25)) {
+            const rowEl = document.createElement("div");
+            rowEl.className = "field-hint";
+            const ts = ev.createdAt ? new Date(ev.createdAt).toLocaleString() : "";
+            rowEl.textContent = `${ts} · ${ev.eventType.replace(/_/g, " ")} (${ev.summaryCode})`;
+            tlBody.appendChild(rowEl);
+          }
+        } else if (!lc) {
+          tlBody.textContent = "No persisted timeline events yet for this broker.";
+        }
+      })
+      .catch(() => {
+        tlBody.textContent = "Timeline unavailable while vault is locked.";
+      });
+  }
 }
 
 function openReviewModal(brokerId) {
@@ -3753,6 +3840,35 @@ function renderBrokers(rows) {
       emailPill.textContent = emailRequestPillText(emailRequest);
       emailPill.title = `Email request ${emailRequest.ref}`;
       statusBadges.appendChild(emailPill);
+    }
+    if (row.lifecycleStage && row.lifecycleStage !== "unscanned") {
+      const stageParts = [];
+      if (typeof row.daysInStage === "number") {
+        stageParts.push(row.daysInStage === 0 ? "today" : `${row.daysInStage}d in stage`);
+      }
+      if (typeof row.slaDaysRemaining === "number") {
+        stageParts.push(
+          row.slaDaysRemaining < 0
+            ? `SLA overdue ${Math.abs(row.slaDaysRemaining)}d`
+            : `SLA ${row.slaDaysRemaining}d left`,
+        );
+      }
+      if ((row.totalListingsSeen || 0) > 0) {
+        stageParts.push(`${row.totalListingsSeen} seen`);
+      }
+      if ((row.reappearedCount || 0) > 0) {
+        stageParts.push(`Reappeared ×${row.reappearedCount}`);
+      }
+      if (stageParts.length > 0) {
+        const lifePill = document.createElement("span");
+        lifePill.className =
+          row.reappearedCount > 0 || (typeof row.slaDaysRemaining === "number" && row.slaDaysRemaining < 0)
+            ? "badge badge-danger"
+            : "badge badge-muted";
+        lifePill.dataset.lifecycleBadge = row.brokerId;
+        lifePill.textContent = stageParts.join(" · ");
+        statusBadges.appendChild(lifePill);
+      }
     }
     statusCol.append(statusBadges, timeEl);
 
@@ -4201,7 +4317,8 @@ function beginPollingJob(initialJob) {
       updateProgressUI(job);
       if (currentDashboardRows.length > 0) {
         renderBrokers(currentDashboardRows);
-      }
+        void refreshEngineQueue(false);
+        }
       if (activeReviewBrokerId && !reviewModalBackdrop.hidden) {
         renderReviewModal();
       }
@@ -5387,6 +5504,166 @@ if (overviewGoLogsBtn) {
     setActiveView("logs");
     syncPersonSelectors();
     await refreshLogs();
+  });
+}
+
+// ==================== SPEC 022: DURABLE JOB QUEUE MODAL ====================
+const openQueueModalBtn = document.getElementById("open-queue-modal-btn");
+const queueCountBadge = document.getElementById("queue-count-badge");
+const engineQueueModalBackdrop = document.getElementById("engine-queue-modal-backdrop");
+const engineQueueModalClose = document.getElementById("engine-queue-modal-close");
+const engineQueueModalDone = document.getElementById("engine-queue-modal-done");
+const engineQueueRefreshBtn = document.getElementById("engine-queue-refresh-btn");
+const engineQueueApproveAllBtn = document.getElementById("engine-queue-approve-all-btn");
+const engineQueueStats = document.getElementById("engine-queue-stats");
+const engineQueueList = document.getElementById("engine-queue-list");
+
+async function refreshEngineQueue(renderModal = false) {
+  try {
+    const data = await api("/api/engine/queue");
+    const stats = (data && data.stats) || {
+      queued: 0,
+      running: 0,
+      awaitingApproval: 0,
+      failed: 0,
+      completed24h: 0,
+    };
+    const jobs = Array.isArray(data && data.jobs) ? data.jobs : [];
+    const activeCount = (stats.queued || 0) + (stats.running || 0) + (stats.awaitingApproval || 0);
+    if (queueCountBadge) {
+      queueCountBadge.textContent = String(activeCount);
+      queueCountBadge.hidden = activeCount === 0 && (stats.failed || 0) === 0;
+      queueCountBadge.className =
+        stats.failed > 0 ? "badge badge-danger" : activeCount > 0 ? "badge badge-sky" : "badge badge-muted";
+    }
+    if (!renderModal || !engineQueueStats || !engineQueueList) return;
+
+    engineQueueStats.replaceChildren();
+    const statItems = [
+      ["Queued", stats.queued || 0, "badge-sky"],
+      ["Running", stats.running || 0, "badge-emerald"],
+      ["Awaiting Approval", stats.awaitingApproval || 0, "badge-amber"],
+      ["Failed", stats.failed || 0, stats.failed > 0 ? "badge-danger" : "badge-muted"],
+      ["Done (24h)", stats.completed24h || 0, "badge-muted"],
+    ];
+    for (const [label, value, cls] of statItems) {
+      const chip = document.createElement("span");
+      chip.className = `badge ${cls}`;
+      chip.textContent = `${label}: ${value}`;
+      engineQueueStats.appendChild(chip);
+    }
+
+    if (engineQueueApproveAllBtn) {
+      engineQueueApproveAllBtn.hidden = !(stats.awaitingApproval > 0);
+    }
+
+    engineQueueList.replaceChildren();
+    if (jobs.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "callout callout-info";
+      empty.textContent =
+        "No jobs in the durable SQLite queue yet. Scheduled checks, automated opt-outs, and SLA follow-ups appear here.";
+      engineQueueList.appendChild(empty);
+      return;
+    }
+
+    for (const job of jobs) {
+      const row = document.createElement("div");
+      row.className = "broker-row";
+      row.style.gridTemplateColumns = "1.4fr 1fr auto";
+      const info = document.createElement("div");
+      const title = document.createElement("div");
+      title.className = "broker-name";
+      title.textContent = `${job.brokerId} · ${job.jobType.replace(/_/g, " ")}`;
+      const meta = document.createElement("div");
+      meta.className = "field-hint";
+      const runAt = job.runAfter ? new Date(job.runAfter).toLocaleString() : "";
+      const errTxt = job.lastErrorCode ? ` · ${job.lastErrorCode}` : "";
+      meta.textContent = `Attempts ${job.attempts}/${job.maxAttempts} · Next ${runAt}${errTxt}`;
+      info.append(title, meta);
+
+      const statusWrap = document.createElement("div");
+      const statusBadge = document.createElement("span");
+      statusBadge.className =
+        job.status === "failed"
+          ? "badge badge-danger"
+          : job.status === "completed"
+            ? "badge badge-emerald"
+            : job.status === "awaiting_approval"
+              ? "badge badge-amber"
+              : "badge badge-sky";
+      statusBadge.textContent = job.status.replace(/_/g, " ");
+      statusWrap.appendChild(statusBadge);
+
+      const actions = document.createElement("div");
+      actions.className = "chip-wrap";
+      if (job.status === "awaiting_approval") {
+        const approveBtn = document.createElement("button");
+        approveBtn.type = "button";
+        approveBtn.className = "btn btn-primary btn-sm";
+        approveBtn.textContent = "Approve";
+        approveBtn.addEventListener("click", async () => {
+          await api(`/api/engine/jobs/${encodeURIComponent(job.id)}/approve`, { method: "POST" });
+          await refreshEngineQueue(true);
+        });
+        actions.appendChild(approveBtn);
+      }
+      if (job.status === "failed" || job.status === "cancelled") {
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "btn btn-secondary btn-sm";
+        retryBtn.textContent = "Retry";
+        retryBtn.addEventListener("click", async () => {
+          await api(`/api/engine/jobs/${encodeURIComponent(job.id)}/retry`, { method: "POST" });
+          await refreshEngineQueue(true);
+        });
+        actions.appendChild(retryBtn);
+      }
+      if (job.status === "queued" || job.status === "awaiting_approval" || job.status === "failed") {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn btn-ghost btn-sm";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", async () => {
+          await api(`/api/engine/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
+          await refreshEngineQueue(true);
+        });
+        actions.appendChild(cancelBtn);
+      }
+
+      row.append(info, statusWrap, actions);
+      engineQueueList.appendChild(row);
+    }
+  } catch {
+    if (queueCountBadge) queueCountBadge.hidden = true;
+  }
+}
+
+function closeEngineQueueModal() {
+  if (engineQueueModalBackdrop) engineQueueModalBackdrop.hidden = true;
+}
+
+if (openQueueModalBtn) {
+  openQueueModalBtn.addEventListener("click", async () => {
+    if (engineQueueModalBackdrop) engineQueueModalBackdrop.hidden = false;
+    await refreshEngineQueue(true);
+  });
+}
+if (engineQueueModalClose) engineQueueModalClose.addEventListener("click", closeEngineQueueModal);
+if (engineQueueModalDone) engineQueueModalDone.addEventListener("click", closeEngineQueueModal);
+if (engineQueueRefreshBtn) {
+  engineQueueRefreshBtn.addEventListener("click", () => void refreshEngineQueue(true));
+}
+if (engineQueueApproveAllBtn) {
+  engineQueueApproveAllBtn.addEventListener("click", async () => {
+    await api("/api/engine/jobs/approve-all", { method: "POST", body: JSON.stringify({}) });
+    showToast("Approved all pending jobs.", "info");
+    await refreshEngineQueue(true);
+  });
+}
+if (engineQueueModalBackdrop) {
+  engineQueueModalBackdrop.addEventListener("click", (e) => {
+    if (e.target === engineQueueModalBackdrop) closeEngineQueueModal();
   });
 }
 
