@@ -5515,6 +5515,8 @@ const engineQueueModalClose = document.getElementById("engine-queue-modal-close"
 const engineQueueModalDone = document.getElementById("engine-queue-modal-done");
 const engineQueueRefreshBtn = document.getElementById("engine-queue-refresh-btn");
 const engineQueueApproveAllBtn = document.getElementById("engine-queue-approve-all-btn");
+const engineQueueAutoprotectBtn = document.getElementById("engine-queue-autoprotect-btn");
+const engineQueueSlaSweepBtn = document.getElementById("engine-queue-sla-sweep-btn");
 const engineQueueStats = document.getElementById("engine-queue-stats");
 const engineQueueList = document.getElementById("engine-queue-list");
 
@@ -5658,6 +5660,32 @@ if (engineQueueApproveAllBtn) {
   engineQueueApproveAllBtn.addEventListener("click", async () => {
     await api("/api/engine/jobs/approve-all", { method: "POST", body: JSON.stringify({}) });
     showToast("Approved all pending jobs.", "info");
+    await refreshEngineQueue(true);
+  });
+}
+if (engineQueueAutoprotectBtn) {
+  engineQueueAutoprotectBtn.addEventListener("click", async () => {
+    if (!currentPersonId) {
+      showToast("Select a person first before running Auto-Protect.", "error");
+      return;
+    }
+    const res = await api(`/api/people/${encodeURIComponent(currentPersonId)}/pipeline/run`, {
+      method: "POST",
+      body: JSON.stringify({ mode: "review_before_send" }),
+    });
+    const total = (res.queuedSearchesCount || 0) + (res.queuedRemovalsCount || 0) + (res.slaJobsEnqueuedCount || 0);
+    showToast(`Auto-Protect queued ${total} durable job(s) (review-before-send safety gate enabled).`, "info");
+    await refreshEngineQueue(true);
+  });
+}
+if (engineQueueSlaSweepBtn) {
+  engineQueueSlaSweepBtn.addEventListener("click", async () => {
+    const res = await api("/api/engine/sla/sweep", {
+      method: "POST",
+      body: JSON.stringify({ approvalPolicy: "require_approval" }),
+    });
+    const count = Array.isArray(res.enqueued) ? res.enqueued.length : 0;
+    showToast(`SLA sweep evaluated — ${count} follow-up/verification job(s) queued.`, "info");
     await refreshEngineQueue(true);
   });
 }

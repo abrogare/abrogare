@@ -21,6 +21,7 @@ import {
   resolveSafeBrokerListingUrl,
 } from "./detection.js";
 import { toUsStateCode, toUsStateName } from "./us-states.js";
+import { collectPaginatedCandidates } from "./pagination.js";
 import {
   DeclarativeBrokerSpecSchema,
   type CardParserConfigSchema,
@@ -782,35 +783,50 @@ export class DeclarativeBrokerAdapter implements BrokerAdapter {
 
     if (this.spec.searchTransport === "playwright") {
       try {
-        const res = await page.goto(targetUrl, {
-          waitUntil: "domcontentloaded",
-          timeout: 25_000,
+        const paginated = await collectPaginatedCandidates({
+          initialUrl: targetUrl,
+          maxPages: 5,
+          delayBeforeNextPage: async () => {
+            await page.waitForTimeout(800 + Math.floor(Math.random() * 700));
+          },
+          fetchPage: async (url) => {
+            const res = await page.goto(url, {
+              waitUntil: "domcontentloaded",
+              timeout: 25_000,
+            });
+            const status = res?.status() ?? 0;
+            const html = await page.content();
+            if (isExplicitRateLimitResponse(status, html)) {
+              throw new SearchBlockedError(
+                "WAF_RATE_LIMITED",
+                `${this.brokerName} returned HTTP ${status} / rate-limit on search.`,
+                { transport: "playwright", targetUrl: url },
+              );
+            }
+            const asn = detectCloudflareAsnBlock(html);
+            if (asn.blocked) {
+              throw new SearchBlockedError(
+                "CLOUDFLARE_IP_BLOCK",
+                `${this.brokerName} blocked this network ASN (${asn.asn ?? "unknown"}) with Cloudflare Error 1005.`,
+                { transport: "playwright", targetUrl: url },
+              );
+            }
+            if (
+              status === 403 ||
+              (await hasAntiBotMarkerOnPage(page)) ||
+              isBlockingInterstitialHtml(html)
+            ) {
+              throw new SearchBlockedError(
+                "ANTIBOT_BLOCKED",
+                `${this.brokerName} returned HTTP ${status} / anti-bot interstitial on Playwright search.`,
+                { transport: "playwright", targetUrl: url },
+              );
+            }
+            return { html, finalUrl: (typeof page.url === "function" ? page.url() : "") || url };
+          },
+          parsePage: (html) => parseDeclarativeSearchHtml(html, this.spec),
         });
-        const status = res?.status() ?? 0;
-        const html = await page.content();
-        if (isExplicitRateLimitResponse(status, html)) {
-          throw new SearchBlockedError(
-            "WAF_RATE_LIMITED",
-            `${this.brokerName} returned HTTP ${status} / rate-limit on search.`,
-            { transport: "playwright", targetUrl },
-          );
-        }
-        const asn = detectCloudflareAsnBlock(html);
-        if (asn.blocked) {
-          throw new SearchBlockedError(
-            "CLOUDFLARE_IP_BLOCK",
-            `${this.brokerName} blocked this network ASN (${asn.asn ?? "unknown"}) with Cloudflare Error 1005.`,
-            { transport: "playwright", targetUrl },
-          );
-        }
-        if (status === 403 || (await hasAntiBotMarkerOnPage(page)) || isBlockingInterstitialHtml(html)) {
-          throw new SearchBlockedError(
-            "ANTIBOT_BLOCKED",
-            `${this.brokerName} returned HTTP ${status} / anti-bot interstitial on Playwright search.`,
-            { transport: "playwright", targetUrl },
-          );
-        }
-        return parseDeclarativeSearchHtml(html, this.spec);
+        return paginated.candidates;
       } catch (err) {
         if (err instanceof SearchBlockedError) throw err;
         throw new SearchBlockedError(
@@ -832,36 +848,43 @@ export class DeclarativeBrokerAdapter implements BrokerAdapter {
     }
 
     try {
-      const solution =
-        this.spec.solverTimeoutMs !== undefined
-          ? await solver.solve(targetUrl, this.spec.solverTimeoutMs)
-          : await solver.solve(targetUrl);
-      const html = solution.response ?? "";
-      if (isExplicitRateLimitResponse(solution.status, html)) {
-        throw new SearchBlockedError(
-          "WAF_RATE_LIMITED",
-          `${this.brokerName} returned HTTP ${solution.status} / rate-limit on search.`,
-          { transport: solver.transport, targetUrl },
-        );
-      }
-      const asn = detectCloudflareAsnBlock(html);
-      if (asn.blocked) {
-        throw new SearchBlockedError(
-          "CLOUDFLARE_IP_BLOCK",
-          `${this.brokerName} blocked this network ASN (${asn.asn ?? "unknown"}) with Cloudflare Error 1005.`,
-          { transport: solver.transport, targetUrl },
-        );
-      }
-      const parsed = parseDeclarativeSearchHtml(html, this.spec);
-      if (parsed.length > 0) return parsed;
-      if (solution.status === 403 || isBlockingInterstitialHtml(html)) {
-        throw new SearchBlockedError(
-          "ANTIBOT_BLOCKED",
-          `${this.brokerName} remained behind an anti-bot challenge after solver attempt.`,
-          { transport: solver.transport, targetUrl },
-        );
-      }
-      return parsed;
+      const paginated = await collectPaginatedCandidates({
+        initialUrl: targetUrl,
+        maxPages: 5,
+        fetchPage: async (url) => {
+          const solution =
+            this.spec.solverTimeoutMs !== undefined
+              ? await solver.solve(url, this.spec.solverTimeoutMs)
+              : await solver.solve(url);
+          const html = solution.response ?? "";
+          if (isExplicitRateLimitResponse(solution.status, html)) {
+            throw new SearchBlockedError(
+              "WAF_RATE_LIMITED",
+              `${this.brokerName} returned HTTP ${solution.status} / rate-limit on search.`,
+              { transport: solver.transport, targetUrl: url },
+            );
+          }
+          const asn = detectCloudflareAsnBlock(html);
+          if (asn.blocked) {
+            throw new SearchBlockedError(
+              "CLOUDFLARE_IP_BLOCK",
+              `${this.brokerName} blocked this network ASN (${asn.asn ?? "unknown"}) with Cloudflare Error 1005.`,
+              { transport: solver.transport, targetUrl: url },
+            );
+          }
+          const parsed = parseDeclarativeSearchHtml(html, this.spec);
+          if (parsed.length === 0 && (solution.status === 403 || isBlockingInterstitialHtml(html))) {
+            throw new SearchBlockedError(
+              "ANTIBOT_BLOCKED",
+              `${this.brokerName} remained behind an anti-bot challenge after solver attempt.`,
+              { transport: solver.transport, targetUrl: url },
+            );
+          }
+          return { html, finalUrl: url };
+        },
+        parsePage: (html) => parseDeclarativeSearchHtml(html, this.spec),
+      });
+      return paginated.candidates;
     } catch (err) {
       if (err instanceof SearchBlockedError) throw err;
       throw new SearchBlockedError(

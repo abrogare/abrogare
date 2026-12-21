@@ -8,6 +8,7 @@ import {
 } from "./types.js";
 import type { SearchCandidate } from "./matching.js";
 import { hasAntiBotMarkerOnPage } from "./detection.js";
+import { collectPaginatedCandidates } from "./pagination.js";
 import { toUsStateCode } from "./us-states.js";
 import * as cheerio from "cheerio";
 
@@ -260,28 +261,40 @@ export class UsPhonebookAdapter implements BrokerAdapter {
           })
         : undefined;
 
-    const tryUrl = async (url: string): Promise<SearchCandidate[]> => {
-      const res = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 25000 });
-      await page.waitForTimeout(1000);
-      const status = res?.status() ?? 0;
-      const html = await page.content();
-      const parsed = parseUsPhonebookResults(html);
-      if (parsed.length > 0) return parsed;
-      if (status === 429 || /too many requests/i.test(html)) {
-        throw new SearchBlockedError(
-          "WAF_RATE_LIMITED",
-          `US Phone Book returned HTTP ${status || 429} / Too many requests on search.`,
-          { transport: "playwright", targetUrl: url },
-        );
-      }
-      if (status === 403 || (await hasAntiBotMarkerOnPage(page))) {
-        throw new SearchBlockedError(
-          "ANTIBOT_BLOCKED",
-          `US Phone Book returned HTTP ${status || "challenge"} / anti-bot challenge on search.`,
-          { transport: "playwright", targetUrl: url },
-        );
-      }
-      return parsed;
+    const tryUrl = async (initialUrl: string): Promise<SearchCandidate[]> => {
+      const paginated = await collectPaginatedCandidates({
+        initialUrl,
+        maxPages: 5,
+        delayBeforeNextPage: async () => {
+          await page.waitForTimeout(900 + Math.floor(Math.random() * 800));
+        },
+        fetchPage: async (url) => {
+          const res = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 25000 });
+          await page.waitForTimeout(1000);
+          const status = res?.status() ?? 0;
+          const html = await page.content();
+          const parsed = parseUsPhonebookResults(html);
+          if (parsed.length === 0) {
+            if (status === 429 || /too many requests/i.test(html)) {
+              throw new SearchBlockedError(
+                "WAF_RATE_LIMITED",
+                `US Phone Book returned HTTP ${status || 429} / Too many requests on search.`,
+                { transport: "playwright", targetUrl: url },
+              );
+            }
+            if (status === 403 || (await hasAntiBotMarkerOnPage(page))) {
+              throw new SearchBlockedError(
+                "ANTIBOT_BLOCKED",
+                `US Phone Book returned HTTP ${status || "challenge"} / anti-bot challenge on search.`,
+                { transport: "playwright", targetUrl: url },
+              );
+            }
+          }
+          return { html, finalUrl: (typeof page.url === "function" ? page.url() : "") || url };
+        },
+        parsePage: (html) => parseUsPhonebookResults(html),
+      });
+      return paginated.candidates;
     };
 
     try {
