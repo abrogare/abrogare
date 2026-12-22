@@ -243,6 +243,30 @@ pub struct ChildSupervisor {
     inner: Arc<Mutex<Option<ManagedChild>>>,
 }
 
+/// Strips Windows extended-length verbatim path prefixes (`\\?\` and `\\?\UNC\`)
+/// returned by `std::fs::canonicalize()` and Tauri 2's `resource_dir()`.
+/// Node.js v22 on Windows fails in `fs.realpathSync()` with `EISDIR: lstat 'C:'`
+/// when its entry script path begins with `\\?\`.
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc_rest}"));
+    }
+    if let Some(drive_rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = drive_rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return PathBuf::from(drive_rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 impl ChildSupervisor {
     pub fn spawn_and_wait_ready(
         &self,
@@ -250,10 +274,13 @@ impl ChildSupervisor {
         entry_script: &Path,
         data_dir: &Path,
     ) -> Result<u16, String> {
-        let mut cmd = Command::new(node_bin);
-        cmd.arg(entry_script)
+        let node_bin = strip_windows_verbatim_prefix(node_bin);
+        let entry_script = strip_windows_verbatim_prefix(entry_script);
+        let data_dir = strip_windows_verbatim_prefix(data_dir);
+        let mut cmd = Command::new(&node_bin);
+        cmd.arg(&entry_script)
             .arg("--wait-for-go")
-            .env("ABROGARE_DATA_DIR", data_dir)
+            .env("ABROGARE_DATA_DIR", &data_dir)
             .env("ABROGARE_TLS", "off")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -440,14 +467,15 @@ fn ensure_private_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
         })?;
     }
 
-    Ok(dir)
+    Ok(strip_windows_verbatim_prefix(&dir))
 }
 
 fn resolve_runtime_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
-    let resource_dir = app
-        .path()
-        .resource_dir()
-        .map_err(|e| format!("Failed to resolve Tauri resource directory: {e}"))?;
+    let resource_dir = strip_windows_verbatim_prefix(
+        &app.path()
+            .resource_dir()
+            .map_err(|e| format!("Failed to resolve Tauri resource directory: {e}"))?,
+    );
 
     #[cfg(windows)]
     let bundled_node = resource_dir.join("resources").join("node").join("node.exe");
@@ -719,5 +747,76 @@ mod tests {
         });
         assert!(check_health_http(bad_port, Duration::from_secs(2)).is_err());
         bad_handle.join().unwrap();
+    }
+
+    #[test]
+    fn strips_windows_verbatim_path_prefixes_for_node_compat() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(
+                r"\\?\C:\ProgramData\Abrogare\app\apps\web\dist\desktop-host.js"
+            )),
+            PathBuf::from(
+                r"C:\ProgramData\Abrogare\app\apps\web\dist\desktop-host.js"
+            )
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\fileserver\share\Abrogare")),
+            PathBuf::from(r"\\fileserver\share\Abrogare")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"C:\ProgramData\Abrogare")),
+            PathBuf::from(r"C:\ProgramData\Abrogare")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("/usr/local/lib/abrogare/desktop-host.js")),
+            PathBuf::from("/usr/local/lib/abrogare/desktop-host.js")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\Volume{1234}\foo")),
+            PathBuf::from(r"\\?\Volume{1234}\foo")
+        );
+    }
+
+    #[test]
+    fn spawn_and_wait_ready_handles_canonicalized_desktop_host_path() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let staged_entry = manifest_dir
+            .join("resources")
+            .join("app")
+            .join("apps")
+            .join("web")
+            .join("dist")
+            .join("desktop-host.js");
+        if !staged_entry.is_file() {
+            return;
+        }
+        #[cfg(windows)]
+        let staged_node = manifest_dir.join("resources").join("node").join("node.exe");
+        #[cfg(not(windows))]
+        let staged_node = manifest_dir.join("resources").join("node").join("node");
+        assert!(
+            staged_node.is_file(),
+            "staged node runtime missing at {}",
+            staged_node.display()
+        );
+
+        // On Windows, `std::fs::canonicalize()` produces a `\\?\` verbatim path matching
+        // Tauri 2's `app.path().resource_dir()`, verifying Node 22 boots cleanly without EISDIR.
+        let canonical_node = std::fs::canonicalize(&staged_node).expect("canonicalize node");
+        let canonical_entry = std::fs::canonicalize(&staged_entry).expect("canonicalize entry");
+        let tmp_data = std::env::temp_dir().join(format!(
+            "abrogare-desktop-spawn-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_data);
+        let canonical_data = std::fs::canonicalize(&tmp_data).expect("canonicalize data dir");
+
+        let supervisor = ChildSupervisor::default();
+        let port = supervisor
+            .spawn_and_wait_ready(&canonical_node, &canonical_entry, &canonical_data)
+            .expect("staged desktop-host must start cleanly even from canonicalized verbatim paths");
+        assert!(check_health_http(port, Duration::from_secs(2)).is_ok());
+        supervisor.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_data);
     }
 }
