@@ -1,17 +1,22 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::UpdaterExt;
 
 pub const DESKTOP_READY_PREFIX: &str = "ABROGARE_DESKTOP_READY ";
+pub const DESKTOP_CMD_PREFIX: &str = "ABROGARE_DESKTOP_CMD ";
+pub const DESKTOP_RES_PREFIX: &str = "ABROGARE_DESKTOP_RES ";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/abrogare/abrogare/releases/latest";
 const STARTUP_READINESS_TIMEOUT: Duration = Duration::from_secs(20);
 const HEALTH_POLL_DEADLINE: Duration = Duration::from_secs(15);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
@@ -21,6 +26,62 @@ const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(3);
 struct ReadyPayload {
     host: String,
     port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DesktopControlCmd {
+    pub id: String,
+    pub cmd: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DesktopControlRes {
+    id: String,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Strictly validates framed control commands emitted by `desktop-host.js`.
+/// Allowlists ONLY `check_update` and `install_update` — all other commands are
+/// rejected fail-closed.
+pub fn parse_desktop_control_cmd(line: &str) -> Result<DesktopControlCmd, String> {
+    let trimmed = line.trim();
+    let json_part = trimmed
+        .strip_prefix(DESKTOP_CMD_PREFIX)
+        .ok_or_else(|| "Missing desktop control command prefix".to_string())?;
+    let payload: DesktopControlCmd =
+        serde_json::from_str(json_part).map_err(|e| format!("Invalid control JSON: {e}"))?;
+    if payload.id.trim().is_empty() || payload.id.len() > 128 {
+        return Err("Invalid control command id".to_string());
+    }
+    match payload.cmd.as_str() {
+        "check_update" | "install_update" => Ok(payload),
+        other => Err(format!("Unsupported desktop control command: {other}")),
+    }
+}
+
+pub fn format_desktop_control_response(
+    id: &str,
+    ok: bool,
+    data: Option<serde_json::Value>,
+    error: Option<String>,
+) -> String {
+    let res = DesktopControlRes {
+        id: id.to_string(),
+        ok,
+        data,
+        error,
+    };
+    let json = serde_json::to_string(&res).unwrap_or_else(|_| {
+        format!(
+            r#"{{"id":"{}","ok":false,"error":"Failed to serialize response"}}"#,
+            id
+        )
+    });
+    format!("{DESKTOP_RES_PREFIX}{json}\n")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +295,7 @@ impl Drop for WindowsJobGuard {
 
 struct ManagedChild {
     child: Child,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     #[cfg(windows)]
     _job: WindowsJobGuard,
 }
@@ -273,6 +335,16 @@ impl ChildSupervisor {
         node_bin: &Path,
         entry_script: &Path,
         data_dir: &Path,
+    ) -> Result<u16, String> {
+        self.spawn_and_wait_ready_with_app(node_bin, entry_script, data_dir, None)
+    }
+
+    pub fn spawn_and_wait_ready_with_app(
+        &self,
+        node_bin: &Path,
+        entry_script: &Path,
+        data_dir: &Path,
+        app_handle: Option<AppHandle>,
     ) -> Result<u16, String> {
         let node_bin = strip_windows_verbatim_prefix(node_bin);
         let entry_script = strip_windows_verbatim_prefix(entry_script);
@@ -314,19 +386,18 @@ impl ChildSupervisor {
         }
 
         // Release the child only after OS process-tree containment is active.
-        if let Some(mut stdin) = child.stdin.take() {
+        let child_stdin = if let Some(mut stdin) = child.stdin.take() {
             if let Err(err) = stdin.write_all(b"GO\n").and_then(|_| stdin.flush()) {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("Failed to write GO handshake to server: {err}"));
             }
-            // Keep stdin alive on the child so EOF signals parent termination.
-            child.stdin = Some(stdin);
+            Arc::new(Mutex::new(Some(stdin)))
         } else {
             let _ = child.kill();
             let _ = child.wait();
             return Err("Failed to capture server stdin pipe".to_string());
-        }
+        };
 
         let stdout = match child.stdout.take() {
             Some(s) => s,
@@ -338,29 +409,47 @@ impl ChildSupervisor {
         };
 
         let (tx, rx) = std::sync::mpsc::channel::<Result<u16, String>>();
+        let control_supervisor = self.clone();
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
+            let mut ready_sent = false;
             for line_res in reader.lines() {
                 match line_res {
                     Ok(line) => {
-                        if line.trim_start().starts_with(DESKTOP_READY_PREFIX) {
+                        if !ready_sent && line.trim_start().starts_with(DESKTOP_READY_PREFIX) {
                             let _ = tx.send(parse_readiness_line(&line));
-                            return;
+                            ready_sent = true;
+                            continue;
+                        }
+                        if ready_sent && line.trim_start().starts_with(DESKTOP_CMD_PREFIX) {
+                            if let (Ok(cmd), Some(app)) =
+                                (parse_desktop_control_cmd(&line), app_handle.clone())
+                            {
+                                let sup = control_supervisor.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    handle_desktop_control_command(app, sup, cmd).await;
+                                });
+                            }
                         }
                     }
                     Err(err) => {
-                        let _ = tx.send(Err(format!("Failed reading server stdout: {err}")));
+                        if !ready_sent {
+                            let _ = tx.send(Err(format!("Failed reading server stdout: {err}")));
+                        }
                         return;
                     }
                 }
             }
-            let _ = tx.send(Err("Server exited before emitting readiness signal".to_string()));
+            if !ready_sent {
+                let _ = tx.send(Err("Server exited before emitting readiness signal".to_string()));
+            }
         });
 
         {
             let mut slot = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             *slot = Some(ManagedChild {
                 child,
+                stdin: child_stdin,
                 #[cfg(windows)]
                 _job: job,
             });
@@ -389,6 +478,22 @@ impl ChildSupervisor {
         Ok(port)
     }
 
+    /// Writes a framed control-channel response line to the managed Node child's stdin.
+    /// Never holds the outer supervisor mutex across I/O so `shutdown()` cannot deadlock.
+    pub fn write_control_line(&self, line: &str) {
+        let stdin_arc = {
+            let slot = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            slot.as_ref().map(|m| Arc::clone(&m.stdin))
+        };
+        if let Some(stdin_arc) = stdin_arc {
+            let mut guard = stdin_arc.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(stdin) = guard.as_mut() {
+                let _ = stdin.write_all(line.as_bytes());
+                let _ = stdin.flush();
+            }
+        }
+    }
+
     /// Idempotently stops the managed Node child and its entire process tree
     /// within a bounded time budget.
     pub fn shutdown(&self) {
@@ -401,7 +506,10 @@ impl ChildSupervisor {
         };
 
         // Close stdin first to signal graceful shutdown to desktop-host.js.
-        drop(managed.child.stdin.take());
+        {
+            let mut stdin_guard = managed.stdin.lock().unwrap_or_else(|p| p.into_inner());
+            drop(stdin_guard.take());
+        }
 
         #[cfg(unix)]
         {
@@ -519,10 +627,271 @@ fn resolve_runtime_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> 
     ))
 }
 
+async fn handle_desktop_control_command(
+    app: AppHandle,
+    supervisor: ChildSupervisor,
+    req: DesktopControlCmd,
+) {
+    let current_version = app.package_info().version.to_string();
+    match req.cmd.as_str() {
+        "check_update" => {
+            let updater = match app.updater() {
+                Ok(u) => u,
+                Err(err) => {
+                    let line = format_desktop_control_response(
+                        &req.id,
+                        false,
+                        None,
+                        Some(format!("Updater unavailable: {err}")),
+                    );
+                    supervisor.write_control_line(&line);
+                    return;
+                }
+            };
+            match updater.check().await {
+                Ok(Some(update)) => {
+                    let release_url = format!(
+                        "https://github.com/abrogare/abrogare/releases/tag/v{}",
+                        update.version
+                    );
+                    let data = serde_json::json!({
+                        "currentVersion": current_version,
+                        "latestVersion": update.version,
+                        "updateAvailable": true,
+                        "canSelfUpdate": true,
+                        "notes": update.body,
+                        "publishedAt": update.date.map(|d| d.to_string()),
+                        "releaseUrl": release_url,
+                    });
+                    let line = format_desktop_control_response(&req.id, true, Some(data), None);
+                    supervisor.write_control_line(&line);
+                }
+                Ok(None) => {
+                    let data = serde_json::json!({
+                        "currentVersion": current_version,
+                        "latestVersion": current_version,
+                        "updateAvailable": false,
+                        "canSelfUpdate": false,
+                        "notes": serde_json::Value::Null,
+                        "publishedAt": serde_json::Value::Null,
+                        "releaseUrl": RELEASES_PAGE_URL,
+                    });
+                    let line = format_desktop_control_response(&req.id, true, Some(data), None);
+                    supervisor.write_control_line(&line);
+                }
+                Err(err) => {
+                    let line = format_desktop_control_response(
+                        &req.id,
+                        false,
+                        None,
+                        Some(format!("Updater check failed: {err}")),
+                    );
+                    supervisor.write_control_line(&line);
+                }
+            }
+        }
+        "install_update" => {
+            let updater = match app.updater() {
+                Ok(u) => u,
+                Err(err) => {
+                    let line = format_desktop_control_response(
+                        &req.id,
+                        false,
+                        None,
+                        Some(format!("Updater unavailable: {err}")),
+                    );
+                    supervisor.write_control_line(&line);
+                    return;
+                }
+            };
+            match updater.check().await {
+                Ok(None) => {
+                    let data = serde_json::json!({
+                        "status": "up_to_date",
+                        "version": current_version,
+                        "message": format!("Abrogare v{current_version} is already up to date."),
+                    });
+                    let line = format_desktop_control_response(&req.id, true, Some(data), None);
+                    supervisor.write_control_line(&line);
+                }
+                Ok(Some(update)) => {
+                    let next_version = update.version.clone();
+                    match update.download(|_, _| {}, || {}).await {
+                        Ok(bytes) => {
+                            let data = serde_json::json!({
+                                "status": "installing",
+                                "version": next_version,
+                                "message": "Signature verified — installing update and restarting Abrogare...",
+                            });
+                            let line =
+                                format_desktop_control_response(&req.id, true, Some(data), None);
+                            supervisor.write_control_line(&line);
+                            // Allow the HTTP response to flush to the WebView before shutting down
+                            // the Node sidecar so Windows NSIS never hits a locked node.exe.
+                            std::thread::sleep(Duration::from_millis(150));
+                            supervisor.shutdown();
+                            if let Err(err) = update.install(bytes) {
+                                app.dialog()
+                                    .message(format!("Update installation failed: {err}"))
+                                    .title("Abrogare Update Failed")
+                                    .kind(MessageDialogKind::Error)
+                                    .show(|_| {});
+                                return;
+                            }
+                            app.restart();
+                        }
+                        Err(err) => {
+                            let line = format_desktop_control_response(
+                                &req.id,
+                                false,
+                                None,
+                                Some(format!("Update download or signature verification failed: {err}")),
+                            );
+                            supervisor.write_control_line(&line);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let line = format_desktop_control_response(
+                        &req.id,
+                        false,
+                        None,
+                        Some(format!("Could not verify update manifest: {err}")),
+                    );
+                    supervisor.write_control_line(&line);
+                }
+            }
+        }
+        other => {
+            let line = format_desktop_control_response(
+                &req.id,
+                false,
+                None,
+                Some(format!("Unsupported command: {other}")),
+            );
+            supervisor.write_control_line(&line);
+        }
+    }
+}
+
+async fn run_tray_update_check(app: AppHandle, supervisor: ChildSupervisor) {
+    let current_version = app.package_info().version.to_string();
+    let updater = match app.updater() {
+        Ok(u) => u,
+        Err(err) => {
+            app.dialog()
+                .message(format!(
+                    "Unable to initialize the Abrogare updater: {err}\n\nYou can check GitHub Releases manually."
+                ))
+                .title("Abrogare Updates")
+                .kind(MessageDialogKind::Warning)
+                .show(|_| {});
+            return;
+        }
+    };
+
+    match updater.check().await {
+        Ok(Some(update)) => {
+            let next_version = update.version.clone();
+            let notes_preview = update
+                .body
+                .as_deref()
+                .map(|b| {
+                    let trimmed = b.trim();
+                    if trimmed.chars().count() > 500 {
+                        let clipped: String = trimmed.chars().take(500).collect();
+                        format!("\n\n{clipped}...")
+                    } else if trimmed.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n\n{trimmed}")
+                    }
+                })
+                .unwrap_or_default();
+            let prompt = format!(
+                "Abrogare v{next_version} is available (installed: v{current_version}).\n\nDownload, verify its Ed25519 signature, and restart Abrogare now?{notes_preview}"
+            );
+            let app_for_install = app.clone();
+            let sup_for_install = supervisor.clone();
+            app.dialog()
+                .message(prompt)
+                .title("Abrogare Update Available")
+                .kind(MessageDialogKind::Info)
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "Install & Restart".to_string(),
+                    "Later".to_string(),
+                ))
+                .show(move |accepted| {
+                    if !accepted {
+                        return;
+                    }
+                    tauri::async_runtime::spawn(async move {
+                        match update.download(|_, _| {}, || {}).await {
+                            Ok(bytes) => {
+                                sup_for_install.shutdown();
+                                if let Err(err) = update.install(bytes) {
+                                    app_for_install
+                                        .dialog()
+                                        .message(format!("Update installation failed: {err}"))
+                                        .title("Abrogare Update Failed")
+                                        .kind(MessageDialogKind::Error)
+                                        .show(|_| {});
+                                    return;
+                                }
+                                app_for_install.restart();
+                            }
+                            Err(err) => {
+                                app_for_install
+                                    .dialog()
+                                    .message(format!(
+                                        "Update download or signature verification failed: {err}"
+                                    ))
+                                    .title("Abrogare Update Failed")
+                                    .kind(MessageDialogKind::Error)
+                                    .show(|_| {});
+                            }
+                        }
+                    });
+                });
+        }
+        Ok(None) => {
+            app.dialog()
+                .message(format!(
+                    "Abrogare v{current_version} is up to date."
+                ))
+                .title("Abrogare Updates")
+                .kind(MessageDialogKind::Info)
+                .show(|_| {});
+        }
+        Err(err) => {
+            let app_for_browser = app.clone();
+            app.dialog()
+                .message(format!(
+                    "Could not fetch the signed update manifest ({err}).\n\nOpen the official Abrogare GitHub Releases page in your browser instead?"
+                ))
+                .title("Abrogare Updates")
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "Open GitHub Releases".to_string(),
+                    "Close".to_string(),
+                ))
+                .show(move |open_browser| {
+                    if open_browser {
+                        let _ = app_for_browser
+                            .opener()
+                            .open_url(RELEASES_PAGE_URL, None::<&str>);
+                    }
+                });
+        }
+    }
+}
+
 fn setup_tray(app: &AppHandle, supervisor: ChildSupervisor) -> Result<(), tauri::Error> {
     let show_item = MenuItem::with_id(app, "show", "Show Abrogare", true, None::<&str>)?;
+    let update_item =
+        MenuItem::with_id(app, "check_updates", "Check for Updates…", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit Abrogare", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+    let menu = Menu::with_items(app, &[&show_item, &update_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
@@ -534,6 +903,13 @@ fn setup_tray(app: &AppHandle, supervisor: ChildSupervisor) -> Result<(), tauri:
                     let _ = window.unminimize();
                     let _ = window.set_focus();
                 }
+            }
+            "check_updates" => {
+                let handle = app_handle.clone();
+                let sup = supervisor.clone();
+                tauri::async_runtime::spawn(async move {
+                    run_tray_update_check(handle, sup).await;
+                });
             }
             "quit" => {
                 supervisor.shutdown();
@@ -570,7 +946,9 @@ pub fn run() {
     let supervisor_for_events = supervisor.clone();
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let handle = app.handle().clone();
             let data_dir = ensure_private_data_dir(&handle)
@@ -579,7 +957,12 @@ pub fn run() {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
 
             let port = supervisor_for_setup
-                .spawn_and_wait_ready(&node_bin, &entry_script, &data_dir)
+                .spawn_and_wait_ready_with_app(
+                    &node_bin,
+                    &entry_script,
+                    &data_dir,
+                    Some(handle.clone()),
+                )
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
             setup_tray(&handle, supervisor_for_setup.clone())?;
@@ -775,6 +1158,41 @@ mod tests {
             strip_windows_verbatim_prefix(Path::new(r"\\?\Volume{1234}\foo")),
             PathBuf::from(r"\\?\Volume{1234}\foo")
         );
+    }
+
+    #[test]
+    fn parses_allowlisted_desktop_control_commands_and_rejects_others() {
+        let check = parse_desktop_control_cmd(
+            r#"ABROGARE_DESKTOP_CMD {"id":"req-1","cmd":"check_update"}"#,
+        )
+        .expect("check_update must parse");
+        assert_eq!(check.id, "req-1");
+        assert_eq!(check.cmd, "check_update");
+
+        let install = parse_desktop_control_cmd(
+            r#"ABROGARE_DESKTOP_CMD {"id":"req-2","cmd":"install_update"}"#,
+        )
+        .expect("install_update must parse");
+        assert_eq!(install.cmd, "install_update");
+
+        assert!(parse_desktop_control_cmd(
+            r#"ABROGARE_DESKTOP_CMD {"id":"req-3","cmd":"exec_shell"}"#
+        )
+        .is_err());
+        assert!(parse_desktop_control_cmd(
+            r#"ABROGARE_DESKTOP_CMD {"id":"","cmd":"check_update"}"#
+        )
+        .is_err());
+        assert!(parse_desktop_control_cmd(r#"{"id":"req-4","cmd":"check_update"}"#).is_err());
+
+        let formatted = format_desktop_control_response(
+            "req-1",
+            true,
+            Some(serde_json::json!({ "updateAvailable": false })),
+            None,
+        );
+        assert!(formatted.starts_with(DESKTOP_RES_PREFIX));
+        assert!(formatted.ends_with('\n'));
     }
 
     #[test]

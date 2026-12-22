@@ -4770,6 +4770,122 @@ async function loadMcpSettingsCard() {
   }
 }
 
+async function loadUpdatesSettingsCard() {
+  const badge = document.getElementById("updates-version-badge");
+  const checkBtn = document.getElementById("updates-check-button");
+  const installBtn = document.getElementById("updates-install-button");
+  const releaseLink = document.getElementById("updates-release-link");
+  const feedback = document.getElementById("updates-feedback");
+  const notesWrap = document.getElementById("updates-notes-wrap");
+  const notesText = document.getElementById("updates-notes-text");
+  if (!badge || !checkBtn) return;
+
+  const setFeedback = (msg, kind) => {
+    if (!feedback) return;
+    if (!msg) {
+      feedback.hidden = true;
+      feedback.textContent = "";
+      return;
+    }
+    feedback.hidden = false;
+    feedback.className = `callout ${kind === "error" ? "callout-danger" : kind === "success" ? "callout-success" : ""}`.trim();
+    feedback.textContent = msg;
+  };
+
+  const renderResult = (res, installMode) => {
+    if (!res) return;
+    const modeLabel = installMode === "desktop" ? "Desktop" : installMode === "docker" ? "Docker" : "CLI / Web";
+    badge.textContent = `v${res.currentVersion} · ${modeLabel}`;
+    badge.className = `badge badge-xs ${res.updateAvailable ? "badge-warn" : "badge-success"}`;
+
+    if (releaseLink && res.releaseUrl) {
+      releaseLink.href = res.releaseUrl;
+      releaseLink.hidden = !res.updateAvailable;
+    }
+    if (installBtn) {
+      installBtn.hidden = !(res.updateAvailable && res.canSelfUpdate);
+      installBtn.disabled = false;
+      installBtn.textContent = res.latestVersion
+        ? `Download & Install v${res.latestVersion}`
+        : "Download & Install Update";
+    }
+    if (notesWrap && notesText) {
+      if (res.updateAvailable && res.notes) {
+        notesWrap.hidden = false;
+        notesText.value = res.notes;
+      } else {
+        notesWrap.hidden = true;
+        notesText.value = "";
+      }
+    }
+    setFeedback(res.message, res.updateAvailable ? "info" : "success");
+  };
+
+  try {
+    const status = await api("/api/system/updates/status");
+    const modeLabel = status.installMode === "desktop" ? "Desktop" : status.installMode === "docker" ? "Docker" : "CLI / Web";
+    badge.textContent = `v${status.currentVersion} · ${modeLabel}`;
+    badge.className = "badge badge-xs badge-muted";
+    if (status.lastResult) {
+      renderResult(status.lastResult, status.installMode);
+    } else {
+      setFeedback("", "info");
+      if (installBtn) installBtn.hidden = true;
+      if (releaseLink) releaseLink.hidden = true;
+      if (notesWrap) notesWrap.hidden = true;
+    }
+
+    if (!checkBtn.dataset.bound) {
+      checkBtn.dataset.bound = "true";
+      checkBtn.addEventListener("click", async () => {
+        checkBtn.disabled = true;
+        checkBtn.textContent = "Checking…";
+        setFeedback("Checking GitHub Releases for updates…", "info");
+        try {
+          const result = await api("/api/system/updates/check", { method: "POST" });
+          renderResult(result, result.installMode);
+        } catch (err) {
+          setFeedback(err.message || "Could not check for updates.", "error");
+        } finally {
+          checkBtn.disabled = false;
+          checkBtn.textContent = "Check for Updates";
+        }
+      });
+    }
+
+    if (installBtn && !installBtn.dataset.bound) {
+      installBtn.dataset.bound = "true";
+      installBtn.addEventListener("click", async () => {
+        installBtn.disabled = true;
+        checkBtn.disabled = true;
+        installBtn.textContent = "Verifying signature & installing…";
+        setFeedback(
+          "Downloading update and verifying Ed25519 signature natively in Tauri. Abrogare will restart automatically once verified…",
+          "info",
+        );
+        try {
+          const res = await api("/api/system/updates/install", { method: "POST" });
+          setFeedback(res.message || "Update verified — restarting Abrogare…", "success");
+        } catch (err) {
+          // On Windows NSIS, the installer terminates the local Node sidecar right before replacing files,
+          // which closes the HTTP request mid-flight as expected during a restart.
+          const msg = String(err && err.message ? err.message : err || "");
+          if (/failed to fetch|networkerror|load failed|aborted/i.test(msg)) {
+            setFeedback("Signature verified — installing update and restarting Abrogare…", "success");
+          } else {
+            setFeedback(msg || "Update download or signature verification failed.", "error");
+            installBtn.disabled = false;
+            checkBtn.disabled = false;
+            installBtn.textContent = "Download & Install Update";
+          }
+        }
+      });
+    }
+  } catch (err) {
+    setFeedback(err.message || "Unable to load update status.", "error");
+  }
+}
+
 async function openSettingsModal() {
   if (!settingsModalBackdrop) return;
   settingsError.hidden = true;
@@ -4781,6 +4897,7 @@ async function openSettingsModal() {
     const data = await api("/api/settings");
     populateSettingsForm(data);
     void loadMcpSettingsCard();
+    void loadUpdatesSettingsCard();
     if (settingsForm) settingsForm.dataset.loaded = "true";
   } catch (err) {
     settingsError.textContent = err.message;

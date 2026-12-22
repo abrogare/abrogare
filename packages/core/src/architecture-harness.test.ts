@@ -735,6 +735,8 @@ const ALLOWED_NETWORK_EGRESS_FILES = new Set([
   "packages/core/src/sync/sync-transports.ts",
   "apps/web/src/server.ts",
   "apps/web/src/healthcheck.ts",
+  // Strictly user-initiated on-demand GitHub Releases check only (Spec 027; zero startup/background phone-home)
+  "apps/web/src/update-checker.ts",
 ]);
 
 const FORBIDDEN_EGRESS_DOMAINS = [

@@ -29,5 +29,13 @@
     "resources": [
       "resources/**/*"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFEMDNBRjE4OEY2NDNGOTEKUldTUlAyU1BHSzhEclR2N3JMSGkzZi94VmZtc3RaZ3VPaGVlamNVWXhYQm5BMmJMVWgrMjBaeDIK",
+      "endpoints": [
+        "https://github.com/abrogare/abrogare/releases/latest/download/latest.json"
+      ]
+    }
   }
 }
