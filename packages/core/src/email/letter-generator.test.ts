@@ -3,6 +3,7 @@ import type { MatchScoreResult } from "../brokers/matching.js";
 import { loadBundledTierBCatalog } from "../brokers/catalog.js";
 import type { PiiProfile } from "../pii.js";
 import {
+  CaliforniaResidencyRequiredError,
   MAX_MAILTO_URL_LENGTH,
   MatchThresholdError,
   NonPublicBrokerAcknowledgementError,
@@ -32,6 +33,17 @@ const person: PiiProfile = {
   relatives: ["Sensitive Relative"],
 };
 
+const californiaPerson: PiiProfile = {
+  ...person,
+  addresses: [{
+    street: "123 Confidential Street",
+    city: "Sacramento",
+    state: "CA",
+    zip: "95814",
+    country: "US",
+  }],
+};
+
 function makeMatch(score = 0.6): MatchScoreResult {
   return {
     candidate: {
@@ -50,7 +62,7 @@ function removalInput(overrides: Partial<DraftRemovalEmailInput> = {}): DraftRem
     brokerId: "example-broker",
     brokerName: "Example Broker",
     complianceEmail: "privacy@example.com",
-    person,
+    person: californiaPerson,
     match: makeMatch(),
     jurisdictionId: "us-ca",
     referenceId: "req-deadbeef",
@@ -64,7 +76,7 @@ function followUpInput(overrides: Partial<DraftFollowUpEmailInput> = {}): DraftF
     brokerId: "example-broker",
     brokerName: "Example Broker",
     complianceEmail: "privacy@example.com",
-    person,
+    person: californiaPerson,
     referenceId: "req-deadbeef",
     jurisdictionId: "us-ca",
     ...overrides,
@@ -168,7 +180,7 @@ describe("letter generator", () => {
 
   it("omits city and state when absent and reports addresses as withheld", () => {
     const noLocation: PiiProfile = { ...person, addresses: [] };
-    const draft = draftRemovalEmail(removalInput({ person: noLocation }));
+    const draft = draftRemovalEmail(removalInput({ person: noLocation, jurisdictionId: "us-general" }));
     expect(draft.fieldsIncluded).toEqual(["firstName", "lastName", "emails"]);
     expect(draft.fieldsWithheld).not.toContain("addresses");
     expect(draft.valuesIncluded).not.toHaveProperty("location");
@@ -404,23 +416,23 @@ describe("letter generator", () => {
     expect(waDraft.body).not.toMatch(/1798\.121/);
     expect(waDraft.body).not.toMatch(/1798\.99\.80/);
     expect(waDraft.sensitivePiCategoriesInvoked).toEqual([]);
-    // Even if a non-CA resident explicitly passes jurisdictionId: "us-ca", § 1798.121 must NOT fire
-    const explicitCaForWa = draftRegistryDeletionEmail({
-      brokerId: flaggedEntry!.id,
-      brokerName: flaggedEntry!.name,
-      complianceEmail: "privacy@example.com",
-      person, // Seattle, WA
-      acknowledgeNonPublicBroker: true,
-      jurisdictionId: "us-ca",
-      brokerDisclosures: flaggedEntry!.disclosures,
-    });
-    expect(explicitCaForWa.sensitivePiCategoriesInvoked).toEqual([]);
-    expect(explicitCaForWa.body).not.toMatch(/Right to Limit the Use and Disclosure of Sensitive Personal Information/i);
+    // Explicit jurisdictionId: "us-ca" for a non-CA resident MUST fail closed
+    expect(() =>
+      draftRegistryDeletionEmail({
+        brokerId: flaggedEntry!.id,
+        brokerName: flaggedEntry!.name,
+        complianceEmail: "privacy@example.com",
+        person, // Seattle, WA
+        acknowledgeNonPublicBroker: true,
+        jurisdictionId: "us-ca",
+        brokerDisclosures: flaggedEntry!.disclosures,
+      }),
+    ).toThrow(CaliforniaResidencyRequiredError);
   });
 
   it("AC-4: enforces strict zero-leak minimization for formerNames on Tier A and Tier B letters", () => {
     const personWithMaiden: PiiProfile = {
-      ...person,
+      ...californiaPerson,
       firstName: "Jane",
       lastName: "Doe",
       formerNames: ["Reyes", "Jenny Carter"],
@@ -501,5 +513,63 @@ describe("letter generator", () => {
     expect(tierBOptIn.body).toContain("Reyes");
     expect(tierBOptIn.body).toContain("Jenny Carter");
     expect(tierBOptIn.fieldsIncluded).toContain("formerNames");
+  });
+
+  it("Spec 028 (AC-1, AC-3): rejects explicit us-ca variants for non-CA members across all letter builders and normalizes us-ca for CA residents", () => {
+    const caPerson: PiiProfile = {
+      ...person,
+      addresses: [
+        {
+          street: "123 Confidential Street",
+          city: "Sacramento",
+          state: "CA",
+          zip: "95814",
+          country: "US",
+        },
+      ],
+    };
+
+    for (const variant of ["us-ca", "US-CA", " us-ca", " Us-Ca "]) {
+      expect(() =>
+        draftRemovalEmail(removalInput({ person, jurisdictionId: variant })),
+      ).toThrow(CaliforniaResidencyRequiredError);
+
+      expect(() =>
+        draftRegistryDeletionEmail({
+          brokerId: "tier-b-demo",
+          brokerName: "Registry Broker Inc",
+          complianceEmail: "privacy@example.com",
+          person,
+          acknowledgeNonPublicBroker: true,
+          jurisdictionId: variant,
+        }),
+      ).toThrow(CaliforniaResidencyRequiredError);
+
+      expect(() =>
+        draftFollowUpEmail(followUpInput({ person, jurisdictionId: variant })),
+      ).toThrow(CaliforniaResidencyRequiredError);
+    }
+
+    // AC-3: eligible California resident still receives canonical "us-ca" and Delete Act clauses
+    for (const variant of ["us-ca", "US-CA", " us-ca"]) {
+      const removal = draftRemovalEmail(removalInput({ person: caPerson, jurisdictionId: variant }));
+      expect(removal.jurisdictionId).toBe("us-ca");
+      expect(removal.body).toMatch(/1798\.99\.80/);
+
+      const registry = draftRegistryDeletionEmail({
+        brokerId: "tier-b-demo",
+        brokerName: "Registry Broker Inc",
+        complianceEmail: "privacy@example.com",
+        person: caPerson,
+        acknowledgeNonPublicBroker: true,
+        jurisdictionId: variant,
+      });
+      expect(registry.jurisdictionId).toBe("us-ca");
+      expect(registry.body).toMatch(/1798\.99\.80/);
+
+      const followUp = draftFollowUpEmail(followUpInput({ person: caPerson, jurisdictionId: variant }));
+      expect(followUp.jurisdictionId).toBe("us-ca");
+      expect(followUp.body).toMatch(/California Consumer Privacy Act/i);
+    }
   });
 });

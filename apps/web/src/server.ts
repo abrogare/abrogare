@@ -58,6 +58,7 @@ import {
   type FollowUpEmailKind,
   MatchThresholdError,
   NonPublicBrokerAcknowledgementError,
+  CaliforniaResidencyRequiredError,
   classifyBrokerReply,
   MAX_REPLY_CHARS,
   MATCH_CONFIDENCE_THRESHOLD,
@@ -4347,6 +4348,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       return c.json({ error: "This person needs an email address for broker replies." }, 400);
     }
 
+    let normalizedJurisdictionId: string | undefined;
     if (body.jurisdictionId !== undefined) {
       const explicit =
         typeof body.jurisdictionId === "string" ? getJurisdiction(body.jurisdictionId) : undefined;
@@ -4361,7 +4363,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           400,
         );
       }
-      if (body.jurisdictionId === "us-ca" && !isCaliforniaResident(person.addresses)) {
+      if (explicit.id === "us-ca" && !isCaliforniaResident(person.addresses)) {
         return c.json(
           {
             error:
@@ -4370,6 +4372,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           400,
         );
       }
+      normalizedJurisdictionId = explicit.id;
     }
 
     const allowedProfileHosts = target.allowedProfileHosts;
@@ -4424,7 +4427,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             complianceEmail: target.complianceEmail,
             person: personToPiiProfile(person, household),
             match,
-            jurisdictionId: typeof body.jurisdictionId === "string" ? body.jurisdictionId : undefined,
+            jurisdictionId: normalizedJurisdictionId,
             referenceId: existing?.ref,
             allowedProfileHosts,
             authorizationRole: person.authorizationRole,
@@ -4441,7 +4444,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             person: personToPiiProfile(person, household),
             acknowledgeNonPublicBroker: body.acknowledgeNonPublicBroker === true,
             cppaBrokerId: target.tierBEntry?.cppaBrokerId,
-            jurisdictionId: typeof body.jurisdictionId === "string" ? body.jurisdictionId : undefined,
+            jurisdictionId: normalizedJurisdictionId,
             referenceId: existing?.ref,
             authorizationRole: person.authorizationRole,
             writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -4495,7 +4498,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           observedName: boundTarget?.observedName,
           observedCity: boundTarget?.observedCity,
           observedState: boundTarget?.observedState,
-          jurisdictionId: typeof body.jurisdictionId === "string" ? body.jurisdictionId : undefined,
+          jurisdictionId: normalizedJurisdictionId,
           allowedProfileHosts,
           authorizationRole: person.authorizationRole,
           writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -4505,7 +4508,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     } catch (err) {
       if (
         err instanceof MatchThresholdError ||
-        err instanceof NonPublicBrokerAcknowledgementError
+        err instanceof NonPublicBrokerAcknowledgementError ||
+        err instanceof CaliforniaResidencyRequiredError
       ) {
         return c.json({ error: err.message }, 400);
       }
@@ -4812,6 +4816,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
       const person = household.people.find((entry) => entry.id === personId);
       if (!person) return c.json({ error: "Person not found." }, 404);
+      let normalizedJurisdictionId: string | undefined;
       if (body.jurisdictionId !== undefined) {
         const explicit =
           typeof body.jurisdictionId === "string" ? getJurisdiction(body.jurisdictionId) : undefined;
@@ -4826,15 +4831,16 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             400,
           );
         }
-      }
-      if (body.jurisdictionId === "us-ca" && !isCaliforniaResident(person.addresses)) {
-        return c.json(
-          {
-            error:
-              "California CCPA / Delete Act requests require a current California residential address on the member's profile.",
-          },
-          400,
-        );
+        if (explicit.id === "us-ca" && !isCaliforniaResident(person.addresses)) {
+          return c.json(
+            {
+              error:
+                "California CCPA / Delete Act requests require a current California residential address on the member's profile.",
+            },
+            400,
+          );
+        }
+        normalizedJurisdictionId = explicit.id;
       }
 
       const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
@@ -4895,7 +4901,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               complianceEmail: target.complianceEmail,
               person: personToPiiProfile(person, household),
               match,
-              jurisdictionId: typeof body.jurisdictionId === "string" ? body.jurisdictionId : undefined,
+              jurisdictionId: normalizedJurisdictionId,
               referenceId: existing?.ref,
               allowedProfileHosts,
               authorizationRole: person.authorizationRole,
@@ -4912,7 +4918,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               person: personToPiiProfile(person, household),
               acknowledgeNonPublicBroker: body.acknowledgeNonPublicBroker === true,
               cppaBrokerId: target.tierBEntry?.cppaBrokerId,
-              jurisdictionId: typeof body.jurisdictionId === "string" ? body.jurisdictionId : undefined,
+              jurisdictionId: normalizedJurisdictionId,
               referenceId: existing?.ref,
               authorizationRole: person.authorizationRole,
               writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -4965,7 +4971,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             observedName: boundObservedTarget?.observedName,
             observedCity: boundObservedTarget?.observedCity,
             observedState: boundObservedTarget?.observedState,
-            jurisdictionId: typeof body.jurisdictionId === "string" ? body.jurisdictionId : undefined,
+            jurisdictionId: normalizedJurisdictionId,
             allowedProfileHosts,
             authorizationRole: person.authorizationRole,
             writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -4975,7 +4981,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       } catch (err) {
         if (
           err instanceof MatchThresholdError ||
-          err instanceof NonPublicBrokerAcknowledgementError
+          err instanceof NonPublicBrokerAcknowledgementError ||
+          err instanceof CaliforniaResidencyRequiredError
         ) {
           return c.json({ error: err.message }, 400);
         }
