@@ -132,15 +132,9 @@ apps/web        — Hono 5 local/LAN HTTPS Web UI (vault unlock, Privacy Command
 
 ---
 
-## Code signing policy
+## Release Signing & Verification
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(Windows Authenticode enrollment in progress; official releases also ship Tauri Ed25519 minisign updater signatures, keyless Sigstore Cosign bundles, and SLSA Build Provenance attestations)*.
-
-- **Committers and reviewers:** [abrogare organization members](https://github.com/orgs/abrogare/people)
-- **Approvers:** [abrogare organization owners](https://github.com/orgs/abrogare/people?query=role%3Aowner)
-- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
-
-Full details and verification commands: [SECURITY.md#code-signing-policy](./SECURITY.md#code-signing-policy).
+Official releases ship with **Tauri Ed25519 minisign** in-app updater signatures, **keyless Sigstore Cosign** signatures on `SHA256SUMS.txt` and GHCR images, **SLSA Build Provenance**, and **CycloneDX SBOM** attestations. Windows installers are not yet Authenticode-signed and macOS builds are not yet notarized, so verify downloads against the Cosign-signed `SHA256SUMS.txt`. See [SECURITY.md#release-signing--verification-status](./SECURITY.md#release-signing--verification-status) for details and our zero-unsolicited-egress privacy policy.
 
 ## Contributing
 

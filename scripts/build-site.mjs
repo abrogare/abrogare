@@ -144,7 +144,6 @@ ${bodyHtml}
         <a href="${REPO_URL}/discussions" target="_blank" rel="noopener noreferrer">Discussions</a>
         <a href="${REPO_URL}/blob/main/docs/API_REFERENCE.md" target="_blank" rel="noopener noreferrer">API Reference</a>
         <a href="${REPO_URL}/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security Policy</a>
-        <a href="${REPO_URL}/blob/main/SECURITY.md#code-signing-policy" target="_blank" rel="noopener noreferrer">Code signing policy</a>
         <a href="${REPO_URL}/security/advisories/new" target="_blank" rel="noopener noreferrer">Report Vulnerability</a>
         <a href="${REPO_URL}/blob/main/THREAT_MODEL.md" target="_blank" rel="noopener noreferrer">Threat Model</a>
         <a href="https://www.bestpractices.dev/projects/18366" target="_blank" rel="noopener noreferrer">OpenSSF Best Practices</a>
