@@ -1567,6 +1567,53 @@
             </div>
             <div id="email-test-feedback" class="callout" role="status" aria-live="polite" hidden></div>
           </section>
+
+          <section id="settings-mcp-card" class="settings-card settings-section">
+            <div class="settings-card-head">
+              <div class="field-label-row">
+                <h3 class="settings-section-title">AI Agent Access (Local MCP)</h3>
+                <span id="setting-source-mcp" class="badge badge-xs badge-muted">off</span>
+              </div>
+              <p class="field-hint">
+                Connect Hermes Agent, Claude Desktop, or any MCP client across Desktop, Docker, or CLI installs. Tier 1 PII-free by design: agents see opaque keys (<code>person_1</code>) and counts only — raw names, emails, phones, DOBs, and addresses are blocked.
+              </p>
+            </div>
+
+            <div class="settings-toggle-row">
+              <div class="toggle-copy">
+                <label class="toggle-title" for="setting-mcp-enabled">Enable Local Streamable HTTP MCP Endpoint</label>
+                <span id="setting-mcp-status-hint" class="field-hint">Off by default. Desktop binds a stable loopback-only port (<code>127.0.0.1:4174/mcp</code>); Web/Docker serves <code>/mcp</code> on this origin with Bearer auth.</span>
+              </div>
+              <input id="setting-mcp-enabled" type="checkbox" role="switch" class="toggle-switch">
+            </div>
+
+            <div id="setting-mcp-port-row" class="grid-2" hidden>
+              <div class="field">
+                <label for="setting-mcp-port">Desktop Loopback MCP Port</label>
+                <input id="setting-mcp-port" type="number" min="1024" max="65535" step="1" placeholder="4174">
+              </div>
+              <div class="field">
+                <label>Bearer Token</label>
+                <div class="settings-test-row">
+                  <code id="setting-mcp-token-preview">Not generated</code>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-test-row">
+              <button id="mcp-apply-button" type="button" class="btn btn-secondary btn-sm">Apply MCP Setting</button>
+              <button id="mcp-rotate-button" type="button" class="btn btn-secondary btn-sm">Rotate Bearer Token</button>
+              <button id="mcp-reveal-button" type="button" class="btn btn-secondary btn-sm">Show Client Config</button>
+            </div>
+            <div id="mcp-feedback" class="callout" role="status" aria-live="polite" hidden></div>
+
+            <div id="mcp-snippets-wrap" class="field" hidden>
+              <label for="mcp-snippet-stdio">Recommended: Local Stdio Client JSON (works even when UI is closed)</label>
+              <textarea id="mcp-snippet-stdio" rows="6" readonly spellcheck="false"></textarea>
+              <label for="mcp-snippet-http">Streamable HTTP Client JSON (active while Abrogare is running)</label>
+              <textarea id="mcp-snippet-http" rows="7" readonly spellcheck="false"></textarea>
+            </div>
+          </section>
         </div>
 
         <div class="modal-footer modal-footer-between">

@@ -14,7 +14,15 @@
  * - Exits cleanly and idempotently on SIGINT, SIGTERM, or stdin EOF.
  */
 import { join } from "node:path";
-import { readAppEnv, resolveDefaultDataDir, resolveUnlockSource } from "@abrogare/core";
+import { serve, type ServerType } from "@hono/node-server";
+import {
+  readAppEnv,
+  resolveDefaultDataDir,
+  resolveUnlockSource,
+  type AbrogareMcpDeps,
+} from "@abrogare/core";
+import { createDedicatedMcpApp } from "./mcp-route.js";
+import type { EffectiveMcpConfig } from "./mcp-local-config.js";
 import { start } from "./server.js";
 
 export const DESKTOP_HOST_BIND_ADDR = "127.0.0.1";
@@ -28,6 +36,7 @@ export interface DesktopHostArgs {
 export interface DesktopHostHandle {
   host: string;
   port: number;
+  getMcpState: () => { listening: boolean; port: number | null; error: string | null };
   close: () => Promise<void>;
 }
 
@@ -130,6 +139,14 @@ export async function waitForGoSignal(
   });
 }
 
+function closeHttpServer(srv: ServerType): Promise<void> {
+  return new Promise<void>((resolve) => {
+    srv.close(() => resolve());
+    const maybeCloseAll = (srv as { closeAllConnections?: () => void }).closeAllConnections;
+    maybeCloseAll?.call(srv);
+  });
+}
+
 export async function startDesktopHost(options?: {
   sessionIdleMinutes?: number;
   env?: Record<string, string | undefined>;
@@ -141,6 +158,85 @@ export async function startDesktopHost(options?: {
     env.ABROGARE_WEB_STORE_PATH = storePath;
   }
 
+  let mcpResolver:
+    | {
+        resolveDeps: () => AbrogareMcpDeps;
+        resolveConfig: () => EffectiveMcpConfig;
+      }
+    | undefined;
+  let mcpServer: ServerType | null = null;
+  let mcpState: { listening: boolean; port: number | null; error: string | null } = {
+    listening: false,
+    port: null,
+    error: null,
+  };
+  let mcpTransition: Promise<void> = Promise.resolve();
+
+  const stopDedicatedMcp = async (): Promise<void> => {
+    const running = mcpServer;
+    mcpServer = null;
+    if (running) {
+      await closeHttpServer(running);
+    }
+    mcpState = { listening: false, port: null, error: null };
+  };
+
+  const applyMcpConfig = async (
+    cfg: EffectiveMcpConfig,
+  ): Promise<{ listening: boolean; port: number | null; error: string | null }> => {
+    const task = async (): Promise<void> => {
+      if (!cfg.enabled || !mcpResolver) {
+        await stopDedicatedMcp();
+        return;
+      }
+      if (mcpServer && mcpState.listening && mcpState.port === cfg.port) {
+        return;
+      }
+      await stopDedicatedMcp();
+
+      const mcpApp = createDedicatedMcpApp(mcpResolver.resolveDeps, mcpResolver.resolveConfig);
+      try {
+        const srv = serve({
+          fetch: mcpApp.fetch,
+          port: cfg.port,
+          hostname: DESKTOP_HOST_BIND_ADDR,
+        });
+        const boundPort = await new Promise<number>((resolve, reject) => {
+          const onErr = (err: Error): void => {
+            srv.off("listening", onReady);
+            reject(err);
+          };
+          const onReady = (): void => {
+            srv.off("error", onErr);
+            const addr = srv.address();
+            if (!addr || typeof addr === "string" || typeof addr.port !== "number") {
+              reject(new Error("Failed to determine dedicated loopback MCP port."));
+              return;
+            }
+            resolve(addr.port);
+          };
+          srv.once("error", onErr);
+          srv.once("listening", onReady);
+        });
+        mcpServer = srv;
+        mcpState = { listening: true, port: boundPort, error: null };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        mcpServer = null;
+        mcpState = {
+          listening: false,
+          port: cfg.port,
+          error: `Could not bind 127.0.0.1:${cfg.port} for MCP (${msg}). Pick another local port in Settings.`,
+        };
+      }
+    };
+
+    const next = mcpTransition.then(task, task);
+    mcpTransition = next;
+    await next;
+    return { ...mcpState };
+  };
+
   const idleMinutes = options?.sessionIdleMinutes ?? 15;
   let cleanupServer: (() => void) | undefined;
   const server = start(
@@ -148,7 +244,15 @@ export async function startDesktopHost(options?: {
     {
       tlsEnabled: false,
       enableHsts: false,
+      desktopMode: true,
       sessionIdleTimeoutMs: idleMinutes * 60_000,
+      mcpDesktopBridge: {
+        getState: () => ({ ...mcpState }),
+        applyConfig: applyMcpConfig,
+      },
+      onRegisterMcpResolver: (resolver) => {
+        mcpResolver = resolver;
+      },
       onRegisterCleanup: (fn) => {
         cleanupServer = fn;
       },
@@ -180,20 +284,28 @@ export async function startDesktopHost(options?: {
     server.once("listening", onListening);
   });
 
+  if (mcpResolver) {
+    const initialMcp = mcpResolver.resolveConfig();
+    if (initialMcp.enabled) {
+      await applyMcpConfig(initialMcp);
+    }
+  }
+
   let closed = false;
-  const close = (): Promise<void> => {
-    if (closed) return Promise.resolve();
+  const close = async (): Promise<void> => {
+    if (closed) return;
     closed = true;
     cleanupServer?.();
-    return new Promise<void>((resolve) => {
-      server.close(() => resolve());
-      // Force-destroy idle keep-alive sockets so shutdown finishes within bounded time.
-      const maybeCloseAll = (server as { closeAllConnections?: () => void }).closeAllConnections;
-      maybeCloseAll?.call(server);
-    });
+    await stopDedicatedMcp();
+    await closeHttpServer(server);
   };
 
-  return { host: DESKTOP_HOST_BIND_ADDR, port, close };
+  return {
+    host: DESKTOP_HOST_BIND_ADDR,
+    port,
+    getMcpState: () => ({ ...mcpState }),
+    close,
+  };
 }
 
 async function runCli(): Promise<void> {

@@ -37,6 +37,18 @@ By default, MCP is strictly read-only/dry-run and does **not** expose `abrogare_
 - **Zero-secret-in-LLM-context rule:** Raw `password`/`imapPassword` arguments are rejected fail-closed by strict schema validation. Credentials bind strictly by reference via `passwordSource: "env"` (`ABROGARE_SMTP_PASSWORD` in process env) or `passwordSource: "bws"` + strict UUID `bwsSecretId` (fetched directly from Bitwarden Secrets Manager into the encrypted vault).
 - **Turn off after setup:** Unset `ABROGARE_MCP_ALLOW_SETUP` once verified to return MCP to default Tier 1 read-only posture.
 
+## Universal Setup Across Installation Methods (Spec 026)
+
+Abrogare's Tier 1 PII-free MCP server works identically regardless of how you install Abrogare:
+
+| Installation Method | Recommended Stdio Transport (works even when UI is closed) | Opt-In Streamable HTTP Transport (while app is running) |
+| --- | --- | --- |
+| **Desktop App (Windows / macOS / Linux)** | Uses the Desktop bundle's embedded Node binary + staged `resources/app/apps/web/dist/mcp-cli.js` — zero separate Node install required. Copy exact paths from **Settings → AI Agent Access (MCP)**. | Toggle **Enable Local Streamable HTTP MCP Endpoint** in **Settings** to bind a dedicated, loopback-only stable port (`http://127.0.0.1:4174/mcp` by default; persists across restarts even though the Web UI uses an ephemeral port). |
+| **Docker / Self-Hosted Web** | `docker exec -i abrogare node apps/web/dist/mcp-cli.js` | Enable either via **Settings → AI Agent Access (MCP)** (persisted with `0600` perms in `<dataDir>/mcp-config.json`) OR via immutable startup env vars (`ABROGARE_MCP_ENABLED=1` + `ABROGARE_MCP_TOKEN`). |
+| **CLI / Source (`npm run web` / `npm run mcp`)** | `node /path/to/abrogare/apps/web/dist/mcp-cli.js` | Enable via **Settings → AI Agent Access (MCP)** or startup env vars on `https://127.0.0.1:4173/mcp`. |
+
+> **Precedence rule:** Startup environment variables (`ABROGARE_MCP_ENABLED` / `ABROGARE_MCP_TOKEN`) always override `<dataDir>/mcp-config.json` and lock UI edits (`409 Conflict`) and token reveal (`403 Forbidden`) so container/Kubernetes deployments stay immutable.
+
 ## Transport 1: Local `stdio` (`abrogare-mcp`, Recommended)
 
 `abrogare-mcp` communicates strictly over `stdin`/`stdout` with **zero open network ports**. Pass vault credentials strictly via environment variables (CLI flags such as `--passphrase` or `--token` are rejected).
