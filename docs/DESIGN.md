@@ -540,6 +540,11 @@ code and CI — not just prose — across five layers:
 - **Why:** Native Tauri 2 desktop installers (`apps/desktop`) do not bundle a 300+ MB Chromium binary, and Windows/macOS lack Linux's `Xvfb` virtual display. Launching Patchright with bare `headless: false` popped up foreground browser windows during background searches, and missing `ms-playwright` caches broke first-run searches even when Google Chrome or Microsoft Edge was already installed.
 - **What:** `packages/core/src/browser.ts` (`findSystemChromiumExecutable`) resolves `ABROGARE_BROWSER_EXECUTABLE` → `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` → OS-standard Chrome/Edge/Brave/Chromium paths (including Linux Snap `/snap/bin/chromium`), and `launchStealthBrowserPage()` falls back automatically when Playwright's cached binary is absent. `packages/core/src/builtin-solver.ts` (`buildBuiltinSolverLaunchOptions`) reuses the same discovery chain and defaults on `win32`/`darwin` to full Chromium with `--headless=new` and a clean desktop Chrome `--user-agent` (never `HeadlessChrome`; opt out for visual debugging via `ABROGARE_SOLVER_HEADED=1`), preserving `Xvfb` headed behavior on `linux`.
 
+### Scheduled CA CPPA registry sync, snapshot staleness reminders & dual-resolver DoH audit (Spec 025)
+
+- **Why:** Manual refreshes of `master-broker-catalog.json` let California CPPA additions drift, hand-kept state portals (`TX`, `OR`, and `VT` effective `2027-01-01`) lack staleness tracking, and single-resolver DNS checks risk noisy false positives when one resolver hiccups.
+- **What:** `scripts/sync-ca-registry.mjs` refreshes California CPPA `registry.csv` via polite `If-Modified-Since` while losslessly preserving committed TX/OR/VT entries and source metadata, enforcing `includeNonRoleEmails: false` and a fail-closed 50% broker-drop sanity guard, and runs a 45-day snapshot staleness audit. `scripts/catalog-integrity.mjs` cross-verifies broker domains and compliance MX records via both Cloudflare DoH (`cloudflare-dns.com`) and Google DoH (`dns.google`) with a >5% lookup-fault abort guard. `.github/workflows/registry-sync.yml` and `.github/workflows/catalog-integrity.yml` run both under least-privilege SHA-pinned actions (`permissions: {}`, PR-only sync, deduplicated alert issues).
+
 ## Storage backends
 
 Two implementations of one `PeopleStore` interface

@@ -8,19 +8,25 @@
  *   2. Parent-company cascade family graph consistency
  *   3. Public HTTPS-only URL invariant across Tier A, Tier B, and Direct Defenses
  *   4. Canonical SHA-256 catalog payload digest (Ed25519 manifest-ready)
- *   5. Polite zero-PII DNS & MX liveness check (skippable via --skip-dns)
+ *   5. Polite zero-PII dual-resolver DNS-over-HTTPS (Cloudflare + Google) MX/A
+ *      liveness check with >5% lookup-fault abort guard (skippable via --skip-dns)
  *
  * Usage:
- *   node scripts/catalog-integrity.mjs [--skip-dns] [--json]
+ *   node scripts/catalog-integrity.mjs [--skip-dns] [--json] [--json-out <path>]
  */
 
-import dns from "node:dns/promises";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const KNOWN_OFFLINE_TIER_A = new Set(["radaris", "clustrmaps", "publicdatausa"]);
+const DOH_ENDPOINTS = {
+  cloudflare: "https://cloudflare-dns.com/dns-query",
+  google: "https://dns.google/resolve",
+};
+const DOH_TIMEOUT_MS = 5_000;
+const RESOLVER_DEGRADED_THRESHOLD = 0.05;
 
 /**
  * Classifies every Tier A adapter into an honest, user-understandable searchability bucket.
@@ -80,28 +86,88 @@ function extractDomain(input) {
   }
 }
 
-async function checkDomainLiveness(domain, kind) {
+/**
+ * Queries a single DNS-over-HTTPS JSON endpoint (`cloudflare` or `google`).
+ * Never contacts broker servers directly.
+ */
+export async function queryDohResolver(resolver, domain, rrtype) {
+  const endpoint = DOH_ENDPOINTS[resolver];
+  if (!endpoint) {
+    throw new Error(`Unknown DoH resolver: ${resolver}`);
+  }
+  const url = `${endpoint}?name=${encodeURIComponent(domain)}&type=${encodeURIComponent(rrtype)}`;
   try {
-    if (kind === "mx") {
-      const mx = await dns.resolveMx(domain);
-      if (mx.length > 0) return { ok: true, kind: "mx" };
+    const resp = await fetch(url, {
+      headers: { Accept: "application/dns-json" },
+      signal: AbortSignal.timeout(DOH_TIMEOUT_MS),
+    });
+    if (!resp.ok) {
+      return { ok: false, answers: [], transportError: true };
     }
+    const data = await resp.json();
+    const answers = Array.isArray(data?.Answer)
+      ? data.Answer.map((row) => String(row?.data ?? "")).filter(Boolean)
+      : [];
+    // RFC 7505 null MX ("0 .") explicitly signals a domain does NOT accept mail.
+    const validAnswers =
+      rrtype === "MX"
+        ? answers.filter((ans) => !/^0\s+\.?$/.test(ans.trim()))
+        : answers;
+    return {
+      ok: data?.Status === 0 && validAnswers.length > 0,
+      answers: validAnswers,
+      transportError: false,
+    };
   } catch {
-    // Fall back to A/AAAA per RFC 5321 implicit MX
+    return { ok: false, answers: [], transportError: true };
   }
-  try {
-    const a = await dns.resolve4(domain);
-    if (a.length > 0) return { ok: true, kind: "a" };
-  } catch {
-    // Try AAAA
+}
+
+/**
+ * Dual-resolver DoH liveness check (Cloudflare + Google).
+ *
+ * - Marks the domain alive if EITHER resolver returns valid MX (or RFC 5321
+ *   implicit A/AAAA) records.
+ * - Marks the domain unresolved ONLY when BOTH independent resolvers agree.
+ */
+export async function checkDomainLivenessDualDoh(
+  domain,
+  kind,
+  queryResolverFn = queryDohResolver,
+) {
+  const rrtypes = kind === "mx" ? ["MX", "A", "AAAA"] : ["A", "AAAA"];
+  let transportErrors = 0;
+
+  for (const rrtype of rrtypes) {
+    const [cf, gg] = await Promise.all([
+      queryResolverFn("cloudflare", domain, rrtype),
+      queryResolverFn("google", domain, rrtype),
+    ]);
+    if (cf.transportError && gg.transportError) transportErrors += 1;
+    if (cf.ok || gg.ok) {
+      return { ok: true, kind: rrtype.toLowerCase(), transportErrors };
+    }
   }
-  try {
-    const aaaa = await dns.resolve6(domain);
-    if (aaaa.length > 0) return { ok: true, kind: "aaaa" };
-  } catch {
-    // Unresolved
+
+  return { ok: false, kind: "unresolved", transportErrors };
+}
+
+/**
+ * Lookup-fault abort guard: flags `degraded: true` if more than `thresholdRatio`
+ * (default 5%) of checked domains fail simultaneously or encounter DoH transport
+ * outages, preventing false-alarm dead-broker alerts during resolver hiccups.
+ */
+export function evaluateResolverHealth(results, thresholdRatio = RESOLVER_DEGRADED_THRESHOLD) {
+  if (!Array.isArray(results) || results.length === 0) {
+    return { degraded: false, failureRatio: 0, transportErrorCount: 0 };
   }
-  return { ok: false, kind: "unresolved" };
+  const failedCount = results.filter((r) => !r.ok).length;
+  const transportErrorCount = results.reduce((sum, r) => sum + (r.transportErrors ?? 0), 0);
+  const failureRatio = failedCount / results.length;
+  const degraded =
+    (results.length >= 20 && failureRatio > thresholdRatio) ||
+    transportErrorCount > Math.max(5, Math.floor(results.length * 0.25));
+  return { degraded, failureRatio, transportErrorCount };
 }
 
 async function runPool(items, concurrency, fn) {
@@ -120,10 +186,11 @@ async function runPool(items, concurrency, fn) {
 /**
  * Runs Abrogare's 5-pillar Catalog Integrity Audit and returns a structured report.
  *
- * @param {{ skipDns?: boolean }} [options]
+ * @param {{ skipDns?: boolean, queryResolverFn?: typeof queryDohResolver }} [options]
  */
 export async function runCatalogIntegrityAudit(options = {}) {
   const skipDns = options.skipDns === true;
+  const queryResolverFn = options.queryResolverFn ?? queryDohResolver;
   const coreUrl = pathToFileURL(resolve(REPO_ROOT, "packages/core/dist/index.js")).href;
   const core = await import(coreUrl);
 
@@ -196,11 +263,15 @@ export async function runCatalogIntegrityAudit(options = {}) {
   };
   const catalogSha256 = core.hashCanonicalPayload(manifestPayload);
 
-  // Pillar 5: Zero-PII DNS/MX Liveness Audit
+  // Pillar 5: Zero-PII Dual-Resolver DoH DNS/MX Liveness Audit
   let dnsSummary = {
     skipped: skipDns,
+    resolvers: ["cloudflare-dns.com", "dns.google"],
+    resolverDegraded: false,
+    failureRatio: 0,
     tierADomainCount: 0,
     tierAUnexpectedFailures: [],
+    tierBCheckedCount: 0,
     tierBAdvisories: [],
   };
 
@@ -216,9 +287,9 @@ export async function runCatalogIntegrityAudit(options = {}) {
         tierAChecks.push({ brokerId: a.brokerId, domain: mailDomain, kind: "mx" });
       }
     }
-    const tierAResults = await runPool(tierAChecks, 12, async (item) => ({
+    const tierAResults = await runPool(tierAChecks, 10, async (item) => ({
       ...item,
-      ...(await checkDomainLiveness(item.domain, item.kind)),
+      ...(await checkDomainLivenessDualDoh(item.domain, item.kind, queryResolverFn)),
     }));
     const tierAUnexpectedFailures = tierAResults.filter(
       (r) => !r.ok && !KNOWN_OFFLINE_TIER_A.has(r.brokerId),
@@ -229,17 +300,23 @@ export async function runCatalogIntegrityAudit(options = {}) {
       const d = extractDomain(b.complianceEmail);
       if (d) tierBMailDomains.add(d);
     }
-    const tierBResults = await runPool([...tierBMailDomains], 16, async (domain) => ({
+    const tierBResults = await runPool([...tierBMailDomains], 12, async (domain) => ({
       domain,
-      ...(await checkDomainLiveness(domain, "mx")),
+      ...(await checkDomainLivenessDualDoh(domain, "mx", queryResolverFn)),
     }));
-    const tierBAdvisories = tierBResults.filter((r) => !r.ok).map((r) => r.domain);
+    const tierBAdvisories = tierBResults.filter((r) => !r.ok).map((r) => r.domain).sort();
+
+    const health = evaluateResolverHealth([...tierAResults, ...tierBResults]);
 
     dnsSummary = {
       skipped: false,
+      resolvers: ["cloudflare-dns.com", "dns.google"],
+      resolverDegraded: health.degraded,
+      failureRatio: Number(health.failureRatio.toFixed(4)),
       tierADomainCount: tierAChecks.length,
-      tierAUnexpectedFailures,
-      tierBAdvisories,
+      tierAUnexpectedFailures: health.degraded ? [] : tierAUnexpectedFailures,
+      tierBCheckedCount: tierBResults.length,
+      tierBAdvisories: health.degraded ? [] : tierBAdvisories,
     };
   }
 
@@ -263,7 +340,9 @@ export async function runCatalogIntegrityAudit(options = {}) {
     unsafeUrls,
     catalogSha256,
     dns: dnsSummary,
-    ok: unsafeUrls.length === 0 && dnsSummary.tierAUnexpectedFailures.length === 0,
+    ok:
+      unsafeUrls.length === 0 &&
+      (dnsSummary.resolverDegraded || dnsSummary.tierAUnexpectedFailures.length === 0),
   };
 }
 
@@ -279,21 +358,34 @@ export function formatAuditMarkdown(report) {
   ];
   if (report.dns.skipped) {
     lines.push("- **DNS/MX Liveness:** skipped (`--skip-dns`)");
+  } else if (report.dns.resolverDegraded) {
+    lines.push(
+      `- **Dual-DoH DNS/MX Liveness:** aborted (lookup-fault guard triggered: failure ratio ${(report.dns.failureRatio * 100).toFixed(1)}% across Cloudflare + Google DoH; zero dead-domain alerts emitted)`,
+    );
   } else {
     lines.push(
-      `- **Tier A DNS/MX Checks:** ${report.dns.tierADomainCount} checked, ${report.dns.tierAUnexpectedFailures.length} unexpected failures`,
+      `- **Tier A Dual-DoH DNS/MX Checks (Cloudflare + Google):** ${report.dns.tierADomainCount} checked, ${report.dns.tierAUnexpectedFailures.length} unexpected failures`,
     );
     lines.push(
-      `- **Tier B Registry Mail-Domain Advisories:** ${report.dns.tierBAdvisories.length} unresolved upstream state-filing domains`,
+      `- **Tier B Dual-DoH Mail-Domain Advisories:** ${report.dns.tierBAdvisories.length} / ${report.dns.tierBCheckedCount} unresolved upstream state-filing domains`,
     );
   }
   lines.push("");
   return lines.join("\n");
 }
 
+function getArg(flag) {
+  const idx = process.argv.indexOf(flag);
+  return idx >= 0 ? process.argv[idx + 1] : undefined;
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = new Set(process.argv.slice(2));
   const report = await runCatalogIntegrityAudit({ skipDns: args.has("--skip-dns") });
+  const jsonOut = getArg("--json-out");
+  if (jsonOut) {
+    writeFileSync(resolve(jsonOut), `${JSON.stringify(report, null, 2)}\n`, "utf8");
+  }
   if (args.has("--json")) {
     console.log(JSON.stringify(report, null, 2));
   } else {

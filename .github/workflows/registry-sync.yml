@@ -1,0 +1,148 @@
+name: Registry Sync & Snapshot Staleness Check
+
+on:
+  schedule:
+    # Weekly polite CA CPPA registry.csv sync (Tuesdays 06:23 UTC)
+    - cron: "23 6 * * 2"
+    # Monthly hand-kept state snapshot staleness check (1st of month 08:11 UTC)
+    - cron: "11 8 1 * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: registry-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-ca:
+    name: Fetch & Validate California CPPA Registry
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '23 6 * * 2'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.sync.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies and build @abrogare/core
+        run: npm ci && npm run build --workspace=@abrogare/core
+
+      - name: Sync California CPPA registry.csv (zero-PII role emails + 50% sanity guard)
+        id: sync
+        run: |
+          mkdir -p /tmp/abrogare-ca-sync
+          node scripts/sync-ca-registry.mjs \
+            --ca-fetch \
+            --out packages/core/data/master-broker-catalog.json \
+            --diff-out /tmp/abrogare-ca-sync/diff.md
+
+      - name: Verify schema, fusion invariants, and zero-PII hygiene
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          cp packages/core/data/master-broker-catalog.json /tmp/abrogare-ca-sync/master-broker-catalog.json
+          npm test --workspace=@abrogare/core -- src/brokers/registry-fusion.test.ts src/repo-hygiene.test.ts
+
+      - name: Upload verified catalog update artifact
+        if: steps.sync.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ca-cppa-catalog-sync
+          path: /tmp/abrogare-ca-sync/
+          retention-days: 7
+
+  open-pr:
+    name: Open Review PR for California CPPA Update
+    needs: sync-ca
+    if: needs.sync-ca.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: ca-cppa-catalog-sync
+          path: /tmp/abrogare-ca-sync
+
+      - name: Push sync branch and open or update PR (never pushes to main)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_BRANCH: chore/ca-cppa-registry-sync
+        run: |
+          cp /tmp/abrogare-ca-sync/master-broker-catalog.json packages/core/data/master-broker-catalog.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$SYNC_BRANCH"
+          git add packages/core/data/master-broker-catalog.json
+          git commit -m "chore(catalog): sync California CPPA data broker registry"
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push --force-with-lease origin "$SYNC_BRANCH"
+          EXISTING_PR="$(gh pr list --head "$SYNC_BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --body-file /tmp/abrogare-ca-sync/diff.md
+          else
+            gh pr create \
+              --base main \
+              --head "$SYNC_BRANCH" \
+              --title "chore(catalog): sync California CPPA data broker registry" \
+              --body-file /tmp/abrogare-ca-sync/diff.md
+          fi
+
+  staleness-check:
+    name: Monthly Hand-Kept Registry Snapshot Staleness Check
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '11 8 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies and build @abrogare/core
+        run: npm ci && npm run build --workspace=@abrogare/core
+
+      - name: Check TX / OR / VT snapshot freshness (>45 days)
+        id: stale
+        run: |
+          node scripts/sync-ca-registry.mjs \
+            --check-staleness \
+            --max-age-days 45 \
+            --diff-out /tmp/staleness-report.md
+
+      - name: Open or update single deduplicated staleness reminder issue
+        if: steps.stale.outputs.stale == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_TITLE: "[Catalog] State registry snapshot refresh due"
+        run: |
+          EXISTING="$(gh issue list --state open --limit 100 --json number,title --jq '.[] | select(.title == env.ISSUE_TITLE) | .number' | head -n 1)"
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --body-file /tmp/staleness-report.md
+          else
+            gh issue create --title "$ISSUE_TITLE" --body-file /tmp/staleness-report.md
+          fi
