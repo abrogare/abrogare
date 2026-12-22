@@ -22,6 +22,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { homedir, release as osRelease } from "node:os";
 import { join } from "node:path";
 import type { Page } from "patchright";
+import { DEFAULT_BROWSER_USER_AGENT, findSystemChromiumExecutable } from "./browser.js";
 import {
   FlareSolverrError,
   getFlareSolverrClientFromEnv,
@@ -232,34 +233,108 @@ function attachPassiveRedirectGuard(page: Page): () => string | null {
   return () => violation;
 }
 
+export interface ChromiumExecutableProbe {
+  platform?: NodeJS.Platform;
+  existsFn?: (candidatePath: string) => boolean;
+}
+
+export interface BuiltinSolverLaunchOptionsInput {
+  platform?: NodeJS.Platform;
+  executablePath?: string;
+  displayEnv?: Record<string, string | undefined>;
+  env?: Record<string, string | undefined>;
+}
+
+export interface BuiltinSolverLaunchOptions {
+  headless: boolean;
+  executablePath?: string;
+  args?: string[];
+  env?: Record<string, string>;
+}
+
+function isTruthyEnvFlag(value: string | undefined): boolean {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on";
+}
+
+/**
+ * Builds Patchright launch options for the built-in anti-bot solver.
+ *
+ * - On Windows and macOS (where Xvfb is unavailable), launches full Chrome/Edge
+ *   silently via `--headless=new` with a standard desktop Chrome `--user-agent`
+ *   so background searches never pop up visible browser windows or advertise
+ *   `HeadlessChrome`. Opt out for visual debugging via `ABROGARE_SOLVER_HEADED=1`.
+ * - On Linux (including Docker), keeps headed launch inside Xvfb (`withVirtualDisplay`).
+ */
+export function buildBuiltinSolverLaunchOptions(
+  input: BuiltinSolverLaunchOptionsInput,
+): BuiltinSolverLaunchOptions {
+  const platform = input.platform ?? process.platform;
+  const env = input.env ?? process.env;
+  const forceHeaded = isTruthyEnvFlag(env.ABROGARE_SOLVER_HEADED);
+  const forceHeadlessNew = isTruthyEnvFlag(env.ABROGARE_SOLVER_HEADLESS_NEW);
+  const useSilentDesktopHeadless =
+    !forceHeaded && (platform === "win32" || platform === "darwin" || forceHeadlessNew);
+
+  const launchOptions: BuiltinSolverLaunchOptions = {
+    headless: false,
+    executablePath: input.executablePath,
+    env: input.displayEnv as Record<string, string> | undefined,
+  };
+
+  if (useSilentDesktopHeadless) {
+    launchOptions.args = [
+      "--headless=new",
+      `--user-agent=${DEFAULT_BROWSER_USER_AGENT}`,
+    ];
+  }
+
+  return launchOptions;
+}
+
 /**
  * Locates the pre-installed Playwright Chromium executable so `patchright`
- * reuses it without downloading a second browser binary.
+ * reuses it without downloading a second browser binary, falling back to an
+ * installed system Chrome/Edge/Brave/Chromium binary on desktop machines that
+ * do not have `ms-playwright` downloaded.
  */
 export function findPlaywrightChromiumExecutable(
   env: NodeJS.ProcessEnv = process.env,
+  probe?: ChromiumExecutableProbe,
 ): string | undefined {
+  const platform = probe?.platform ?? process.platform;
+  const existsFn = probe?.existsFn ?? existsSync;
+
+  for (const overrideKey of [
+    "ABROGARE_BROWSER_EXECUTABLE",
+    "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH",
+  ] as const) {
+    const override = env[overrideKey]?.trim();
+    if (override && existsFn(override)) return override;
+  }
+
   const candidates: string[] = [];
   if (env.PLAYWRIGHT_BROWSERS_PATH?.trim()) {
     candidates.push(env.PLAYWRIGHT_BROWSERS_PATH.trim());
   }
   candidates.push("/ms-playwright");
   const home = homedir();
-  if (process.platform === "win32") {
+  if (platform === "win32") {
     const localAppData = env.LOCALAPPDATA?.trim() || join(home, "AppData", "Local");
     candidates.push(join(localAppData, "ms-playwright"));
-  } else if (process.platform === "darwin") {
+  } else if (platform === "darwin") {
     candidates.push(join(home, "Library", "Caches", "ms-playwright"));
   }
   candidates.push(join(home, ".cache", "ms-playwright"));
 
   const relExecutables =
-    process.platform === "win32"
+    platform === "win32"
       ? [
           ["chrome-win64", "chrome.exe"],
           ["chrome-win", "chrome.exe"],
         ]
-      : process.platform === "darwin"
+      : platform === "darwin"
         ? [
             ["chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"],
             ["chrome-mac-x64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"],
@@ -271,7 +346,7 @@ export function findPlaywrightChromiumExecutable(
           ];
 
   for (const base of candidates) {
-    if (!existsSync(base)) continue;
+    if (!existsFn(base)) continue;
     let dirs: string[];
     try {
       dirs = readdirSync(base)
@@ -283,11 +358,12 @@ export function findPlaywrightChromiumExecutable(
     for (const dir of dirs) {
       for (const parts of relExecutables) {
         const full = join(base, dir, ...parts);
-        if (existsSync(full)) return full;
+        if (existsFn(full)) return full;
       }
     }
   }
-  return undefined;
+
+  return findSystemChromiumExecutable({ platform, env, existsFn });
 }
 
 export interface BuiltinSolverEnvProbe {
@@ -367,15 +443,15 @@ export function getBuiltinSolverUnavailableReason(
   const kernelError = getLinuxKernelCompatibilityError(probe);
   if (kernelError) return kernelError;
 
+  const platform = probe?.platform ?? process.platform;
   const hasChromium =
     probe && "chromiumExecutable" in probe
       ? Boolean(probe.chromiumExecutable)
-      : Boolean(findPlaywrightChromiumExecutable(env));
+      : Boolean(findPlaywrightChromiumExecutable(env, { platform }));
   if (!hasChromium) {
-    return "Playwright Chromium binary not found.";
+    return "No Chromium browser binary found (install Google Chrome or Microsoft Edge, or run `npx playwright install chromium`).";
   }
 
-  const platform = probe?.platform ?? process.platform;
   if (platform === "linux" && !env.DISPLAY?.trim()) {
     const hasXvfb =
       probe && "xvfbInstalled" in probe
@@ -572,15 +648,19 @@ const defaultPatchrightExecutor: BuiltinSolverExecutor = {
     const { chromium } = await import("patchright");
 
     return withVirtualDisplay(async (displayEnv) => {
-      const browser = await chromium.launch({
-        headless: false,
+      const launchOptions = buildBuiltinSolverLaunchOptions({
         executablePath,
-        env: displayEnv as Record<string, string>,
+        displayEnv,
       });
+      const browser = await chromium.launch(launchOptions);
 
       try {
-        // Ephemeral blank context with viewport: null so Patchright's native fingerprint stays unmodified.
-        const context = await browser.newContext({ viewport: null });
+        // Ephemeral blank context: use a desktop viewport under --headless=new and viewport: null under Xvfb/headed.
+        const context = await browser.newContext({
+          viewport: launchOptions.args?.includes("--headless=new")
+            ? { width: 1280, height: 800 }
+            : null,
+        });
         const page = await context.newPage();
         const getRedirectViolation = attachPassiveRedirectGuard(page);
         const navTimeout = Math.min(25_000, maxTimeoutMs);
@@ -692,14 +772,18 @@ const defaultPatchrightExecutor: BuiltinSolverExecutor = {
     const start = Date.now();
 
     return withVirtualDisplay(async (displayEnv) => {
-      const browser = await chromium.launch({
-        headless: false,
+      const launchOptions = buildBuiltinSolverLaunchOptions({
         executablePath,
-        env: displayEnv as Record<string, string>,
+        displayEnv,
       });
+      const browser = await chromium.launch(launchOptions);
 
       try {
-        const context = await browser.newContext({ viewport: null });
+        const context = await browser.newContext({
+          viewport: launchOptions.args?.includes("--headless=new")
+            ? { width: 1280, height: 800 }
+            : null,
+        });
         const page = await context.newPage();
 
         // Intercept only the exact target document with a minimal Turnstile widget container,
@@ -758,14 +842,19 @@ const defaultPatchrightExecutor: BuiltinSolverExecutor = {
     const timeoutMs = Math.max(15_000, timeoutSeconds * 1000);
 
     return withVirtualDisplay(async (displayEnv) => {
-      const browser = await chromium.launch({
-        headless: false,
+      const launchOptions = buildBuiltinSolverLaunchOptions({
         executablePath,
-        env: displayEnv as Record<string, string>,
+        displayEnv,
       });
+      const browser = await chromium.launch(launchOptions);
 
       try {
-        const context = await browser.newContext({ viewport: null, locale: "en-US" });
+        const context = await browser.newContext({
+          viewport: launchOptions.args?.includes("--headless=new")
+            ? { width: 1280, height: 800 }
+            : null,
+          locale: "en-US",
+        });
         const page = await context.newPage();
 
         await page.route(siteurl, async (route) => {

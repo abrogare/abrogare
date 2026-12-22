@@ -535,6 +535,11 @@ code and CI — not just prose — across five layers:
    only), `SEARCH_FIELDS_ALLOWLIST`, and allowlisted network egress /
    zero-telemetry checks across both server TypeScript and browser `apps/web/public/*.js`.
 
+### Silent desktop browser launches & system Chromium fallback (Spec 024)
+
+- **Why:** Native Tauri 2 desktop installers (`apps/desktop`) do not bundle a 300+ MB Chromium binary, and Windows/macOS lack Linux's `Xvfb` virtual display. Launching Patchright with bare `headless: false` popped up foreground browser windows during background searches, and missing `ms-playwright` caches broke first-run searches even when Google Chrome or Microsoft Edge was already installed.
+- **What:** `packages/core/src/browser.ts` (`findSystemChromiumExecutable`) resolves `ABROGARE_BROWSER_EXECUTABLE` → `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` → OS-standard Chrome/Edge/Brave/Chromium paths (including Linux Snap `/snap/bin/chromium`), and `launchStealthBrowserPage()` falls back automatically when Playwright's cached binary is absent. `packages/core/src/builtin-solver.ts` (`buildBuiltinSolverLaunchOptions`) reuses the same discovery chain and defaults on `win32`/`darwin` to full Chromium with `--headless=new` and a clean desktop Chrome `--user-agent` (never `HeadlessChrome`; opt out for visual debugging via `ABROGARE_SOLVER_HEADED=1`), preserving `Xvfb` headed behavior on `linux`.
+
 ## Storage backends
 
 Two implementations of one `PeopleStore` interface
