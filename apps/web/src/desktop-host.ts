@@ -13,6 +13,7 @@
  *   loopback host and port (never secrets, vault paths, or PII).
  * - Exits cleanly and idempotently on SIGINT, SIGTERM, or stdin EOF.
  */
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { serve, type ServerType } from "@hono/node-server";
 import {
@@ -23,10 +24,141 @@ import {
 } from "@abrogare/core";
 import { createDedicatedMcpApp } from "./mcp-route.js";
 import type { EffectiveMcpConfig } from "./mcp-local-config.js";
+import type { DesktopUpdaterBridge } from "./update-checker.js";
 import { start } from "./server.js";
 
 export const DESKTOP_HOST_BIND_ADDR = "127.0.0.1";
 export const DESKTOP_READY_PREFIX = "ABROGARE_DESKTOP_READY ";
+export const DESKTOP_CMD_PREFIX = "ABROGARE_DESKTOP_CMD ";
+export const DESKTOP_RES_PREFIX = "ABROGARE_DESKTOP_RES ";
+
+interface DesktopControlResponse {
+  id: string;
+  ok: boolean;
+  data?: unknown;
+  error?: string;
+}
+
+/**
+ * Framed JSON-over-stdio RPC bridge between `desktop-host.js` (Node) and the
+ * Tauri 2 Rust host (`apps/desktop/src-tauri/src/lib.rs`).
+ *
+ * Security invariants:
+ * - Uses the existing private parent↔child stdin/stdout pipes (zero new TCP
+ *   ports, zero `withGlobalTauri`, zero remote WebView IPC exposure).
+ * - Allowlists strictly `check_update` and `install_update` commands.
+ * - Enforces per-command timeouts and rejects all pending requests on EOF.
+ */
+export function createDesktopStdioUpdaterBridge(
+  input: NodeJS.ReadableStream,
+  output: NodeJS.WritableStream,
+  options?: { checkTimeoutMs?: number; installTimeoutMs?: number },
+): DesktopUpdaterBridge & { dispose: () => void } {
+  const checkTimeoutMs = options?.checkTimeoutMs ?? 30_000;
+  const installTimeoutMs = options?.installTimeoutMs ?? 300_000;
+  const pending = new Map<
+    string,
+    {
+      resolve: (value: unknown) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  let lineBuffer = "";
+  let disposed = false;
+
+  const failAll = (reason: string): void => {
+    for (const [id, entry] of pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+      pending.delete(id);
+    }
+  };
+
+  const handleLine = (rawLine: string): void => {
+    const trimmed = rawLine.trim();
+    if (!trimmed.startsWith(DESKTOP_RES_PREFIX)) return;
+    let parsed: DesktopControlResponse;
+    try {
+      parsed = JSON.parse(trimmed.slice(DESKTOP_RES_PREFIX.length)) as DesktopControlResponse;
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed.id !== "string") return;
+    const entry = pending.get(parsed.id);
+    if (!entry) return;
+    pending.delete(parsed.id);
+    clearTimeout(entry.timer);
+    if (parsed.ok) {
+      entry.resolve(parsed.data);
+    } else {
+      entry.reject(new Error(typeof parsed.error === "string" && parsed.error ? parsed.error : "Desktop updater command failed."));
+    }
+  };
+
+  const onData = (chunk: Buffer | string): void => {
+    lineBuffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    if (lineBuffer.length > 524_288) {
+      lineBuffer = "";
+      return;
+    }
+    let idx = lineBuffer.indexOf("\n");
+    while (idx !== -1) {
+      const line = lineBuffer.slice(0, idx);
+      lineBuffer = lineBuffer.slice(idx + 1);
+      handleLine(line);
+      idx = lineBuffer.indexOf("\n");
+    }
+  };
+
+  const onEnd = (): void => {
+    failAll("Desktop host control pipe closed.");
+  };
+
+  input.on("data", onData);
+  input.on("end", onEnd);
+  input.on("close", onEnd);
+
+  const sendCommand = <T>(cmd: "check_update" | "install_update", timeoutMs: number): Promise<T> => {
+    if (disposed) {
+      return Promise.reject(new Error("Desktop updater bridge is closed."));
+    }
+    const id = randomUUID();
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Desktop updater command '${cmd}' timed out.`));
+      }, timeoutMs);
+      timer.unref?.();
+      pending.set(id, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer,
+      });
+      const frame = `${DESKTOP_CMD_PREFIX}${JSON.stringify({ id, cmd })}\n`;
+      try {
+        output.write(frame);
+      } catch (err) {
+        clearTimeout(timer);
+        pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  };
+
+  return {
+    checkUpdate: () => sendCommand("check_update", checkTimeoutMs),
+    installUpdate: () => sendCommand("install_update", installTimeoutMs),
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      input.off("data", onData);
+      input.off("end", onEnd);
+      input.off("close", onEnd);
+      failAll("Desktop updater bridge disposed.");
+    },
+  };
+}
 
 export interface DesktopHostArgs {
   waitForGo: boolean;
@@ -150,6 +282,9 @@ function closeHttpServer(srv: ServerType): Promise<void> {
 export async function startDesktopHost(options?: {
   sessionIdleMinutes?: number;
   env?: Record<string, string | undefined>;
+  desktopUpdaterBridge?: DesktopUpdaterBridge;
+  updateFetchImpl?: typeof fetch;
+  appVersion?: string;
 }): Promise<DesktopHostHandle> {
   const env = options?.env ?? process.env;
   const unlockSource = resolveUnlockSource(env);
@@ -245,6 +380,9 @@ export async function startDesktopHost(options?: {
       tlsEnabled: false,
       enableHsts: false,
       desktopMode: true,
+      ...(options?.desktopUpdaterBridge ? { desktopUpdaterBridge: options.desktopUpdaterBridge } : {}),
+      ...(options?.updateFetchImpl ? { updateFetchImpl: options.updateFetchImpl } : {}),
+      ...(options?.appVersion ? { appVersion: options.appVersion } : {}),
       sessionIdleTimeoutMs: idleMinutes * 60_000,
       mcpDesktopBridge: {
         getState: () => ({ ...mcpState }),
@@ -314,14 +452,20 @@ async function runCli(): Promise<void> {
     await waitForGoSignal(process.stdin);
   }
 
+  const updaterBridge = args.waitForGo
+    ? createDesktopStdioUpdaterBridge(process.stdin, process.stdout)
+    : undefined;
+
   const handle = await startDesktopHost({
     sessionIdleMinutes: args.sessionIdleMinutes,
+    ...(updaterBridge ? { desktopUpdaterBridge: updaterBridge } : {}),
   });
 
   let shuttingDown = false;
   const shutdown = (exitCode = 0): void => {
     if (shuttingDown) return;
     shuttingDown = true;
+    updaterBridge?.dispose();
     const hardExit = setTimeout(() => process.exit(exitCode), 3_000);
     hardExit.unref?.();
     void handle.close().finally(() => {

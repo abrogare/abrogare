@@ -191,6 +191,14 @@ import {
   savePersistedMcpConfig,
   type EffectiveMcpConfig,
 } from "./mcp-local-config.js";
+import {
+  ABROGARE_RELEASES_PAGE_URL,
+  checkForUpdatesOnline,
+  readInstalledAppVersion,
+  sanitizeReleaseUrl,
+  type DesktopUpdaterBridge,
+  type UpdateCheckResult,
+} from "./update-checker.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // dist/server.js -> ../public (public/ sits next to src/ at the package root).
@@ -309,6 +317,12 @@ export interface WebServerOptions {
   mcp?: Partial<McpHttpConfig>;
   /** True when hosted inside the native Tauri 2 desktop wrapper (`desktop-host.ts`). */
   desktopMode?: boolean;
+  /** Optional native Tauri 2 updater bridge (`stdin`/`stdout` control pipe; Spec 027). */
+  desktopUpdaterBridge?: DesktopUpdaterBridge;
+  /** Optional fetch override for deterministic on-demand update-checker tests. */
+  updateFetchImpl?: typeof fetch;
+  /** Optional application version override for deterministic update-checker tests. */
+  appVersion?: string;
   /** Optional desktop dedicated-MCP-port runtime bridge (status + live reconfigure). */
   mcpDesktopBridge?: {
     getState: () => { listening: boolean; port: number | null; error: string | null };
@@ -2748,6 +2762,121 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       return c.json({ error: "No local MCP token has been generated yet." }, 404);
     }
     return c.json(buildMcpSettingsPayload(c, current, { includeToken: true }));
+  });
+
+  // ── On-demand Application & Updates endpoints (Spec 027) ───────────────────
+  // Zero unsolicited background network requests: GET /status reads local metadata
+  // only; outbound release checks occur exclusively on explicit POST /check.
+  let lastUpdateCheck: UpdateCheckResult | null = null;
+  let updateInstallInFlight = false;
+
+  app.get("/api/system/updates/status", (c) => {
+    c.header("Cache-Control", "no-store");
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+    const installMode = detectInstallMode(process.env, Boolean(options.desktopMode));
+    const currentVersion = readInstalledAppVersion(options.appVersion);
+    return c.json({
+      currentVersion,
+      installMode,
+      canSelfUpdate: Boolean(options.desktopMode && options.desktopUpdaterBridge),
+      installInProgress: updateInstallInFlight,
+      releasePageUrl: ABROGARE_RELEASES_PAGE_URL,
+      lastCheckedAt: lastUpdateCheck?.checkedAt ?? null,
+      lastResult: lastUpdateCheck,
+    });
+  });
+
+  app.post("/api/system/updates/check", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+    const installMode = detectInstallMode(process.env, Boolean(options.desktopMode));
+    const currentVersion = readInstalledAppVersion(options.appVersion);
+    const checkedAt = new Date().toISOString();
+
+    if (options.desktopMode && options.desktopUpdaterBridge) {
+      try {
+        const nativeRes = await options.desktopUpdaterBridge.checkUpdate();
+        if (!nativeRes.error) {
+          const latest = nativeRes.latestVersion ?? currentVersion;
+          const result: UpdateCheckResult = {
+            currentVersion: nativeRes.currentVersion || currentVersion,
+            latestVersion: nativeRes.latestVersion,
+            updateAvailable: Boolean(nativeRes.updateAvailable),
+            canSelfUpdate: Boolean(nativeRes.canSelfUpdate && nativeRes.updateAvailable),
+            installMode,
+            releaseUrl: sanitizeReleaseUrl(nativeRes.releaseUrl, latest),
+            notes: nativeRes.notes ?? null,
+            publishedAt: nativeRes.publishedAt ?? null,
+            checkedAt,
+            source: "tauri_updater",
+            message: nativeRes.updateAvailable && nativeRes.latestVersion
+              ? `Signed update Abrogare v${nativeRes.latestVersion} is ready to install.`
+              : `Abrogare v${nativeRes.currentVersion || currentVersion} is up to date.`,
+          };
+          lastUpdateCheck = result;
+          return c.json(result);
+        }
+      } catch {
+        // Fall through to official GitHub Releases metadata check (manual link only; never unsigned self-install).
+      }
+    }
+
+    try {
+      const result = await checkForUpdatesOnline({
+        currentVersion,
+        installMode,
+        ...(options.updateFetchImpl ? { fetchImpl: options.updateFetchImpl } : {}),
+      });
+      lastUpdateCheck = result;
+      return c.json(result);
+    } catch (err) {
+      return c.json(
+        {
+          error: sanitizeErrorText(
+            err instanceof Error ? err.message : "Failed to check for updates.",
+          ),
+        },
+        502,
+      );
+    }
+  });
+
+  app.post("/api/system/updates/install", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+    if (!options.desktopMode || !options.desktopUpdaterBridge) {
+      return c.json(
+        {
+          error:
+            "In-app self-update is only available inside the native Abrogare Desktop app. For Docker or CLI installs, upgrade using your container image or package manager.",
+        },
+        400,
+      );
+    }
+    if (updateInstallInFlight) {
+      return c.json({ error: "An update installation is already in progress." }, 409);
+    }
+    updateInstallInFlight = true;
+    try {
+      const res = await options.desktopUpdaterBridge.installUpdate();
+      if (res.status === "up_to_date") {
+        updateInstallInFlight = false;
+      }
+      return c.json(res);
+    } catch (err) {
+      updateInstallInFlight = false;
+      return c.json(
+        {
+          error: sanitizeErrorText(
+            err instanceof Error ? err.message : "Update download or signature verification failed.",
+          ),
+        },
+        502,
+      );
+    }
   });
 
   // Unauthenticated, zero-PII liveness probe used by the native Tauri desktop

@@ -1614,6 +1614,29 @@
               <textarea id="mcp-snippet-http" rows="7" readonly spellcheck="false"></textarea>
             </div>
           </section>
+
+          <section id="settings-updates-card" class="settings-card settings-section">
+            <div class="settings-card-head">
+              <div class="field-label-row">
+                <h3 class="settings-section-title">Application &amp; Updates</h3>
+                <span id="updates-version-badge" class="badge badge-xs badge-muted">v0.1.0</span>
+              </div>
+              <p class="field-hint">
+                Zero background phone-home: Abrogare only checks GitHub Releases when you click <strong>Check for Updates</strong>. Desktop updates require a valid Ed25519 signature verified natively by Tauri before installing.
+              </p>
+            </div>
+
+            <div class="settings-test-row">
+              <button id="updates-check-button" type="button" class="btn btn-secondary btn-sm">Check for Updates</button>
+              <button id="updates-install-button" type="button" class="btn btn-primary btn-sm" hidden>Download &amp; Install Update</button>
+              <a id="updates-release-link" class="btn btn-ghost btn-sm" href="https://github.com/abrogare/abrogare/releases/latest" target="_blank" rel="noopener noreferrer" hidden>View Release on GitHub</a>
+            </div>
+            <div id="updates-feedback" class="callout" role="status" aria-live="polite" hidden></div>
+            <div id="updates-notes-wrap" class="field" hidden>
+              <label for="updates-notes-text">Release Notes</label>
+              <textarea id="updates-notes-text" rows="5" readonly spellcheck="false"></textarea>
+            </div>
+          </section>
         </div>
 
         <div class="modal-footer modal-footer-between">
