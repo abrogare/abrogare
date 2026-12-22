@@ -47,7 +47,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ISSUE_TITLE: "[Catalog] Dual-DoH broker domain / MX liveness alert"
         run: |
-          node -e '
+          node <<'EOF'
             const fs = require("node:fs");
             const r = JSON.parse(fs.readFileSync("/tmp/catalog-audit.json", "utf8"));
             if (r.dns.skipped || r.dns.resolverDegraded) {
@@ -72,7 +72,7 @@ jobs:
             ];
             fs.writeFileSync("/tmp/dns-alert.md", lines.join("\n") + "\n");
             fs.writeFileSync("/tmp/dns-alert-needed", "1");
-          '
+          EOF
           if [ "$(cat /tmp/dns-alert-needed)" = "1" ]; then
             EXISTING="$(gh issue list --state open --limit 100 --json number,title --jq '.[] | select(.title == env.ISSUE_TITLE) | .number' | head -n 1)"
             if [ -n "$EXISTING" ]; then
