@@ -13,11 +13,12 @@ concurrency:
 
 jobs:
   integrity:
-    name: 5-Pillar Catalog Integrity & Zero-PII DNS/MX Audit
+    name: 5-Pillar Catalog Integrity & Dual-DoH DNS/MX Audit
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
+      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,5 +33,60 @@ jobs:
       - name: Install dependencies and build @abrogare/core
         run: npm ci && npm run build --workspace=@abrogare/core
 
-      - name: Run 5-pillar zero-PII catalog integrity & digest audit
-        run: npm run catalog:audit
+      - name: Run 5-pillar zero-PII catalog integrity & dual-DoH DNS/MX audit
+        id: audit
+        run: |
+          set +e
+          node scripts/catalog-integrity.mjs --json-out /tmp/catalog-audit.json
+          STATUS=$?
+          echo "exit_code=$STATUS" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Open or update deduplicated DNS alert issue on dual-confirmed failures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_TITLE: "[Catalog] Dual-DoH broker domain / MX liveness alert"
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync("/tmp/catalog-audit.json", "utf8"));
+            if (r.dns.skipped || r.dns.resolverDegraded) {
+              fs.writeFileSync("/tmp/dns-alert-needed", "0");
+              process.exit(0);
+            }
+            const tierAFail = r.dns.tierAUnexpectedFailures || [];
+            if (tierAFail.length === 0) {
+              fs.writeFileSync("/tmp/dns-alert-needed", "0");
+              process.exit(0);
+            }
+            const lines = [
+              "## Dual-Resolver DoH (Cloudflare + Google) Broker Domain Alert",
+              "",
+              `Audited at: **${r.auditedAt}**`,
+              "",
+              "Both Cloudflare DoH (`cloudflare-dns.com`) and Google DoH (`dns.google`) agreed that the following Tier A domains have no MX/A/AAAA records:",
+              "",
+              ...tierAFail.map((f) => `- \`${f.brokerId}\` — \`${f.domain}\` (${f.kind})`),
+              "",
+              `Tier B unresolved upstream filing domains (advisory only): ${r.dns.tierBAdvisories.length} / ${r.dns.tierBCheckedCount}`,
+            ];
+            fs.writeFileSync("/tmp/dns-alert.md", lines.join("\n") + "\n");
+            fs.writeFileSync("/tmp/dns-alert-needed", "1");
+          '
+          if [ "$(cat /tmp/dns-alert-needed)" = "1" ]; then
+            EXISTING="$(gh issue list --state open --limit 100 --json number,title --jq '.[] | select(.title == env.ISSUE_TITLE) | .number' | head -n 1)"
+            if [ -n "$EXISTING" ]; then
+              gh issue edit "$EXISTING" --body-file /tmp/dns-alert.md
+            else
+              gh issue create --title "$ISSUE_TITLE" --body-file /tmp/dns-alert.md
+            fi
+          fi
+
+      - name: Enforce integrity audit exit status
+        env:
+          AUDIT_EXIT: ${{ steps.audit.outputs.exit_code }}
+        run: |
+          if [ "$AUDIT_EXIT" != "0" ]; then
+            echo "Catalog integrity audit failed (exit $AUDIT_EXIT)."
+            exit "$AUDIT_EXIT"
+          fi
