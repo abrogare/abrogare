@@ -106,16 +106,22 @@ jobs:
             const path = require("node:path");
             const crypto = require("node:crypto");
             const root = "apps/desktop/src-tauri/target/release/bundle";
-            const exts = new Set([".appimage", ".deb", ".rpm", ".msi", ".exe", ".dmg"]);
+            const exts = new Set([".appimage", ".deb", ".rpm", ".exe", ".dmg"]);
             const lines = [];
             function walk(dir) {
               for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
                 const full = path.join(dir, entry.name);
-                if (entry.isDirectory()) walk(full);
-                else if (exts.has(path.extname(entry.name).toLowerCase())) {
-                  const hash = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
-                  const rel = path.relative(root, full).split(path.sep).join("/");
-                  lines.push(hash + "  " + rel);
+                if (entry.isDirectory()) {
+                  if (entry.name.endsWith(".app") || entry.name.endsWith(".AppDir")) continue;
+                  walk(full);
+                } else {
+                  const lower = entry.name.toLowerCase();
+                  if (lower.startsWith("linuxdeploy")) continue;
+                  if (exts.has(path.extname(lower))) {
+                    const hash = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+                    const rel = path.relative(root, full).split(path.sep).join("/");
+                    lines.push(hash + "  " + rel);
+                  }
                 }
               }
             }
@@ -133,9 +139,9 @@ jobs:
           path: |
             apps/desktop/src-tauri/target/release/bundle/SHA256SUMS.txt
             apps/desktop/src-tauri/target/release/bundle/**/*.AppImage
+            !apps/desktop/src-tauri/target/release/bundle/**/linuxdeploy*.AppImage
             apps/desktop/src-tauri/target/release/bundle/**/*.deb
             apps/desktop/src-tauri/target/release/bundle/**/*.rpm
-            apps/desktop/src-tauri/target/release/bundle/**/*.msi
             apps/desktop/src-tauri/target/release/bundle/**/*.exe
             apps/desktop/src-tauri/target/release/bundle/**/*.dmg
           if-no-files-found: error

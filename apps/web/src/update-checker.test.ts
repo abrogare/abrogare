@@ -478,7 +478,11 @@ describe("Spec 027 (AC-4, AC-5): Release updater manifest generator, tray wiring
     const base = JSON.parse(
       readFileSync(join(REPO_ROOT, "apps/desktop/src-tauri/tauri.conf.json"), "utf8"),
     ) as {
-      bundle?: { createUpdaterArtifacts?: boolean };
+      bundle?: {
+        createUpdaterArtifacts?: boolean;
+        targets?: string[] | string;
+        windows?: { nsis?: { installerHooks?: string } };
+      };
       plugins?: { updater?: { pubkey?: string; endpoints?: string[] } };
     };
     const overlay = JSON.parse(
@@ -491,5 +495,19 @@ describe("Spec 027 (AC-4, AC-5): Release updater manifest generator, tray wiring
     expect(base.plugins?.updater?.endpoints).toEqual([ABROGARE_LATEST_MANIFEST_URL]);
     expect(base.plugins?.updater?.pubkey?.length).toBeGreaterThan(60);
     expect(overlay.bundle?.createUpdaterArtifacts).toBe(true);
+
+    // Windows ships NSIS-only (matching latest.json) with $INSTDIR-scoped process release hooks
+    expect(Array.isArray(base.bundle?.targets)).toBe(true);
+    expect(base.bundle?.targets).toContain("nsis");
+    expect(base.bundle?.targets).not.toContain("msi");
+    expect(base.bundle?.windows?.nsis?.installerHooks).toBe("./windows/hooks.nsh");
+
+    const hooks = readFileSync(join(REPO_ROOT, "apps/desktop/src-tauri/windows/hooks.nsh"), "utf8");
+    expect(hooks).toContain("!macro NSIS_HOOK_PREINSTALL");
+    expect(hooks).toContain("!macro NSIS_HOOK_PREUNINSTALL");
+    expect(hooks).toContain("SetEnvironmentVariableW");
+    expect(hooks).toContain("Sysnative");
+    expect(hooks).toContain("ExecutablePath.StartsWith");
+    expect(hooks).not.toContain("taskkill /F /IM abrogare-desktop.exe /T");
   });
 });

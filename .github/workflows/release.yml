@@ -114,8 +114,6 @@ jobs:
               ".appimage.sig",
               ".deb",
               ".rpm",
-              ".msi",
-              ".msi.sig",
               ".exe",
               ".exe.sig",
               ".dmg",
@@ -131,6 +129,7 @@ jobs:
                   walk(full);
                 } else {
                   const lower = entry.name.toLowerCase();
+                  if (lower.startsWith("linuxdeploy")) continue;
                   if (allowedSuffixes.some((sfx) => lower.endsWith(sfx))) {
                     fs.copyFileSync(full, path.join(outDir, entry.name));
                     count += 1;

@@ -15,7 +15,14 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": [
+      "nsis",
+      "app",
+      "dmg",
+      "deb",
+      "rpm",
+      "appimage"
+    ],
     "category": "Utility",
     "shortDescription": "Local-first, zero-knowledge data broker removal.",
     "longDescription": "Abrogare is a free and open-source (AGPL-3.0) desktop application for removing personal information from online data brokers with zero cloud accounts and AES-256-GCM local encryption.",
@@ -28,7 +35,12 @@
     ],
     "resources": [
       "resources/**/*"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installerHooks": "./windows/hooks.nsh"
+      }
+    }
   },
   "plugins": {
     "updater": {
