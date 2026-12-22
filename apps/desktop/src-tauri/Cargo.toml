@@ -1,6 +1,6 @@
 [package]
 name = "abrogare-desktop"
-version = "0.2.0"
+version = "0.2.1"
 description = "Abrogare — Privacy as a Right. Native local-first desktop wrapper for the Abrogare engine."
 authors = ["Abrogare Contributors"]
 license = "AGPL-3.0-only"

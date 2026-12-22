@@ -1,6 +1,6 @@
 {
   "name": "@abrogare/monorepo",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "Abrogare — Privacy as a Right. FOSS, local-first engine for removing personal data from online data brokers.",
