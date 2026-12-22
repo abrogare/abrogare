@@ -1063,7 +1063,21 @@ describe("architecture and AI SDLC harness", () => {
     expect(liveViolations, liveViolations.join("\n")).toEqual([]);
   });
 
-  it("Spec 001 AC-8: exposes a single root `npm run verify` script covering build, lint, typecheck, test, and frontend syntax", () => {
+  it("Spec 004 AC-7: audits production dependencies in CI and documents the MCP server in every canonical doc", () => {
+    const required: ReadonlyArray<readonly [string, readonly string[]]> = [
+      [".github/workflows/ci.yml", ["npm audit --omit=dev"]],
+      ["THREAT_MODEL.md", ["## Model Context Protocol (MCP) Server Trust Boundary", "docs/MCP.md"]],
+      ["docs/MCP.md", ["## Privacy & Security Boundary", "### Example MCP Client Configuration", "ABROGARE_MCP_TOKEN"]],
+      ["docs/DOCKER.md", ["ABROGARE_MCP_ENABLED=1", "ABROGARE_MCP_TOKEN", "./MCP.md"]],
+      ["docs/ROADMAP.md", ["MCP server"]],
+    ];
+    for (const [relPath, phrases] of required) {
+      const content = readFileSync(resolve(REPO_ROOT, relPath), "utf8");
+      for (const phrase of phrases) expect(content, relPath).toContain(phrase);
+    }
+  });
+
+  it("Spec 001 AC-8, Spec 004 AC-7: exposes a single root `npm run verify` script covering build, lint, typecheck, test, and frontend syntax", () => {
     const rootPkg = JSON.parse(
       readFileSync(resolve(REPO_ROOT, "package.json"), "utf8"),
     ) as { scripts?: Record<string, string> };

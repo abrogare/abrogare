@@ -229,7 +229,7 @@ describe("BuiltinBrowserSolver (Spec 003 AC-2 mutex, fail-closed, 429 preservati
   });
 });
 
-describe("resolveChallengePageSolver & resolveTurnstileSolver (Spec 003 AC-3)", () => {
+describe("resolveChallengePageSolver & resolveTurnstileSolver (Spec 003)", () => {
   const originalBuiltin = process.env.ABROGARE_BUILTIN_SOLVER;
   const originalFs = process.env.FLARESOLVERR_URL;
   const originalTs = process.env.TURNSTILE_SOLVER_URL;
@@ -258,13 +258,13 @@ describe("resolveChallengePageSolver & resolveTurnstileSolver (Spec 003 AC-3)", 
     else process.env.TURNSTILE_SOLVER_URL = originalTs;
   });
 
-  it("returns undefined when both external URL and built-in solver are disabled", () => {
+  it("AC-3: returns undefined when both external URL and built-in solver are disabled", () => {
     process.env.ABROGARE_BUILTIN_SOLVER = "0";
     expect(resolveChallengePageSolver()).toBeUndefined();
     expect(resolveTurnstileSolver()).toBeUndefined();
   });
 
-  it("returns built-in solver out of the box when no external URL is configured", async () => {
+  it("AC-3: returns built-in solver out of the box when no external URL is configured", async () => {
     const builtinPage = vi.fn().mockResolvedValue({
       url: "https://www.advancedbackgroundchecks.com/find/name/John-Smith",
       status: 200,
@@ -297,7 +297,7 @@ describe("resolveChallengePageSolver & resolveTurnstileSolver (Spec 003 AC-3)", 
     expect(builtinTurnstile).toHaveBeenCalledOnce();
   });
 
-  it("tries configured external FlareSolverr first and falls back to built-in when external fails", async () => {
+  it("AC-3: tries configured external FlareSolverr first and falls back to built-in when external fails", async () => {
     process.env.FLARESOLVERR_URL = "http://127.0.0.1:8191";
     vi.stubGlobal(
       "fetch",
@@ -331,7 +331,7 @@ describe("resolveChallengePageSolver & resolveTurnstileSolver (Spec 003 AC-3)", 
     expect(builtinPage).toHaveBeenCalledOnce();
   });
 
-  it("uses external FlareSolverr only and does not fall back when built-in is disabled", async () => {
+  it("AC-3: uses external FlareSolverr only and does not fall back when built-in is disabled", async () => {
     process.env.FLARESOLVERR_URL = "http://127.0.0.1:8191";
     process.env.ABROGARE_BUILTIN_SOLVER = "0";
     vi.stubGlobal(
@@ -364,7 +364,7 @@ describe("resolveChallengePageSolver & resolveTurnstileSolver (Spec 003 AC-3)", 
     expect(solver?.transport).toBe("playwright");
   });
 
-  it("does not leak target URL path or raw upstream solver message when both external and built-in fail", async () => {
+  it("AC-3: does not leak target URL path or raw upstream solver message when both external and built-in fail", async () => {
     process.env.FLARESOLVERR_URL = "http://127.0.0.1:8191";
     vi.stubGlobal(
       "fetch",

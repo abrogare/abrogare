@@ -156,8 +156,12 @@ type SpecFile = { relPath: string; content: string };
 // Modifiers that still run the test. Anything else (skip, todo, fails, skipIf, runIf) is rejected.
 const RUNNING_MODIFIERS = new Set(["each", "for", "concurrent", "sequential"]);
 const NON_RUNNING_OPTIONS = new Set(["skip", "todo", "fails"]);
+const SETUP_HOOKS = new Set(["beforeAll", "beforeEach", "aroundAll", "aroundEach"]);
 const FIRST_SPEC_WITHOUT_EXCEPTIONS = 29;
-const VITEST_COLLECTED_PATH = /^(?:packages|apps)\/[^/]+\/src\/(?:[^/]+\/)*[^/]+\.test\.ts$/;
+const VITEST_WORKSPACES = ["packages/core", "apps/web"];
+const VITEST_COLLECTED_PATH = new RegExp(
+  `^(?:${VITEST_WORKSPACES.join("|")})/src/(?:(?!node_modules/|\\.{1,2}/)[^/]+/)*[^/]+\\.test\\.ts$`,
+);
 // Stands in for the dynamic part of a title so digits on either side never join up.
 const DYNAMIC = "\0";
 
@@ -176,7 +180,7 @@ function someNode(value: unknown, matches: (node: AstNode) => boolean): boolean 
 }
 
 function isFunctionNode(node: AstNode | undefined): node is AstNode {
-  return node?.type === "ArrowFunctionExpression" || node?.type === "FunctionExpression";
+  return /^(?:ArrowFunctionExpression|FunctionExpression|FunctionDeclaration)$/.test(node?.type ?? "");
 }
 
 function nameOf(node: unknown): string | undefined {
@@ -188,9 +192,13 @@ function nameOf(node: unknown): string | undefined {
 function titleText(node: AstNode | undefined): string {
   if (node?.type === "Literal" && typeof node.value === "string") return node.value;
   if (node?.type === "TemplateLiteral") {
+    const expressions = nodesIn(node.expressions);
     return nodesIn(node.quasis)
-      .map((quasi) => (quasi.value as { cooked?: string }).cooked ?? "")
-      .join(DYNAMIC);
+      .map((quasi, idx) => {
+        const text = (quasi.value as { cooked?: string }).cooked ?? DYNAMIC;
+        return idx < expressions.length ? text + titleText(expressions[idx]) : text;
+      })
+      .join("");
   }
   if (node?.type === "BinaryExpression" && node.operator === "+") {
     return titleText(node.left as AstNode) + titleText(node.right as AstNode);
@@ -219,13 +227,38 @@ function runningCallKind(callee: unknown): "test" | "describe" | null {
   return callee.type === "TaggedTemplateExpression" ? runningCallKind(callee.tag) : null;
 }
 
+/** Vitest fills `%s` and `$name` in `each` and `for` titles, so those parts are dynamic too. */
+function registeredTitle(call: AstNode): string {
+  const title = titleText(nodesIn(call.arguments)[0]);
+  const usesTable = isNode(call.callee) && /^(?:CallExpression|TaggedTemplateExpression)$/.test(call.callee.type);
+  return usesTable ? title.replace(/%[a-zA-Z#$%]|\$[\w.]+/g, DYNAMIC) : title;
+}
+
 function optionsAllowRunning(options: AstNode): boolean {
-  return (
-    options.type === "ObjectExpression" &&
-    nodesIn(options.properties).every(
-      (prop) => prop.type === "Property" && !prop.computed && !NON_RUNNING_OPTIONS.has(nameOf(prop.key) ?? "skip"),
-    )
+  const isFalse = (value: unknown): boolean => isNode(value) && value.type === "Literal" && value.value === false;
+  return nodesIn(options.properties).every(
+    (prop) =>
+      prop.type === "Property" &&
+      !prop.computed &&
+      (!NON_RUNNING_OPTIONS.has(nameOf(prop.key) ?? "skip") || isFalse(prop.value)),
   );
+}
+
+/** Maps every function and `const` declared exactly once in the file, so named callbacks and options resolve. */
+function collectBindings(program: AstNode): ReadonlyMap<string, AstNode | null> {
+  const bindings = new Map<string, AstNode | null>();
+  const add = (id: unknown, value: unknown): void => {
+    const name = nameOf(id);
+    if (name) bindings.set(name, bindings.has(name) || !isNode(value) ? null : value);
+  };
+  someNode(program, (node) => {
+    if (node.type === "FunctionDeclaration") add(node.id, node);
+    if (node.type === "VariableDeclaration") {
+      for (const { id, init } of nodesIn(node.declarations)) add(id, node.kind === "const" ? init : null);
+    }
+    return false;
+  });
+  return bindings;
 }
 
 function skipsItself(callback: AstNode): boolean {
@@ -247,12 +280,15 @@ function skipsItself(callback: AstNode): boolean {
   );
 }
 
-/** Reads citations left to right: each AC-N belongs to the nearest `Spec NNN` before it. */
+/**
+ * Reads citations left to right: each AC-N belongs to the nearest `Spec NNN` before it. A dynamic
+ * part could name another spec, so the spec must be stated again after it.
+ */
 function readCitations(title: string, inheritedSpec: string | undefined): { spec: string | undefined; cited: string[] } {
   let spec = inheritedSpec;
   const cited: string[] = [];
-  for (const match of title.matchAll(/\b[Ss]pec\s+0*(\d+[a-z]?)(?![\w\0])|\bAC-(\d+)(?![\w\0])/g)) {
-    if (match[1]) spec = match[1];
+  for (const match of title.matchAll(/\b[Ss]pec\s+0*(\d+[a-z]?)(?![\w\0])|\bAC-(\d+)(?![\w\0])|\0/g)) {
+    if (match[2] === undefined) spec = match[1];
     else if (spec) cited.push(`${spec} AC-${match[2]}`);
   }
   return { spec, cited };
@@ -264,30 +300,48 @@ function readCitations(title: string, inheritedSpec: string | undefined): { spec
  */
 function collectCitations(source: string): Set<string> {
   const found = new Set<string>();
+  const program = parseAst(source, { lang: "ts" }) as unknown as AstNode;
+  // One focused test makes Vitest skip every other test in the file.
+  const isFocused = (node: AstNode): boolean =>
+    node.type === "MemberExpression" &&
+    nameOf(node.property) === "only" &&
+    /^(?:it|test|describe)$/.test(nameOf(node.object) ?? "");
+  if (someNode(program, isFocused)) return found;
+  const bindings = collectBindings(program);
+  const deref = (node: AstNode | undefined): AstNode | undefined =>
+    node?.type === "Identifier" ? (bindings.get(node.name as string) ?? undefined) : node;
+
+  const hookMaySkip = (statement: AstNode): boolean => {
+    const call = statement.type === "ExpressionStatement" ? statement.expression : undefined;
+    if (!isNode(call) || call.type !== "CallExpression" || !SETUP_HOOKS.has(nameOf(call.callee) ?? "")) return false;
+    const callback = deref(nodesIn(call.arguments)[0]);
+    return !isFunctionNode(callback) || skipsItself(callback);
+  };
 
   const visitCall = (call: AstNode, spec: string | undefined, inherited: readonly string[]): void => {
     const kind = runningCallKind(call.callee);
     if (!kind) return;
-    const [title, ...rest] = nodesIn(call.arguments);
-    const hasOptions = rest.length > 1 && !isFunctionNode(rest[0]);
-    if (hasOptions && !optionsAllowRunning(rest[0]!)) return;
-    const callback = hasOptions ? rest[1] : rest[0];
-    if (!callback) return;
+    const args = nodesIn(call.arguments);
+    const second = deref(args[1]);
+    const callback = second?.type === "ObjectExpression" && optionsAllowRunning(second) ? deref(args[2]) : second;
+    if (!isFunctionNode(callback)) return;
 
-    const own = readCitations(titleText(title), spec);
-    if (kind === "test") {
-      if (isFunctionNode(callback) && skipsItself(callback)) return;
-      for (const citation of [...inherited, ...own.cited]) found.add(citation);
-    } else if (isFunctionNode(callback)) {
+    const own = readCitations(registeredTitle(call), spec);
+    const cited = own.cited.length > 0 ? own.cited : inherited;
+    if (kind === "describe") {
       // A describe that lists several criteria names a topic; each of its tests must cite its own.
-      visit(callback.body, own.spec, own.cited.length === 1 ? [...inherited, ...own.cited] : inherited);
+      visit(callback.body, own.spec, cited.length === 1 ? cited : []);
+    } else if (!skipsItself(callback)) {
+      for (const citation of cited) found.add(citation);
     }
   };
 
   const visit = (node: unknown, spec: string | undefined, inherited: readonly string[]): void => {
     if (!isNode(node)) return;
     if (node.type === "Program" || node.type === "BlockStatement") {
-      for (const statement of nodesIn(node.body)) {
+      const statements = nodesIn(node.body);
+      if (statements.some(hookMaySkip)) return;
+      for (const statement of statements) {
         if (statement.type === "ReturnStatement" || statement.type === "ThrowStatement") return;
         visit(statement, spec, inherited);
       }
@@ -300,7 +354,7 @@ function collectCitations(source: string): Set<string> {
     }
   };
 
-  visit(parseAst(source, { lang: "ts" }), undefined, []);
+  visit(program, undefined, []);
   return found;
 }
 
@@ -318,8 +372,7 @@ function hasRunningTestFor(source: string, specId: string, acId: string): boolea
 /** Criteria from before Spec 029 that record a one-time run or a manual check, with the reason. */
 const CRITERIA_WITHOUT_TESTS: ReadonlyMap<string, string> = new Map([
   ["002 AC-7", "Records a live run of four adapters against real broker sites, plus a docs sync"],
-  ["004 AC-7", "Records the full verify gate and an MCP docs sync"],
-  ["011 AC-7", "Records a docs and GitHub Wiki sync, which no offline test can check"],
+  ["011 AC-7", "Records a one-time review and a docs sync that includes the GitHub Wiki, which is outside this repository"],
   ["012 AC-9", "Records a live run against Google's reCAPTCHA demo page"],
 ]);
 
@@ -328,7 +381,7 @@ function mappedTestPaths(body: string, acId: string): string[] {
   const paths = new Set<string>();
   for (const line of stripHtmlComments(extractSection(body, "## Verification") ?? "").split(/\r?\n/)) {
     if (!idPattern.test(line)) continue;
-    for (const match of line.matchAll(/`([^`\s]+\.(?:test|spec)\.[tj]s)`/g)) {
+    for (const match of line.matchAll(/`([^`\s]+\.(?:test|spec)\.[cm]?[tj]sx?)`/g)) {
       paths.add(toPosix(match[1]!));
     }
   }
@@ -345,7 +398,7 @@ function validateMappedTest(
   repoRoot: string,
 ): MappingProblem | null {
   const broken = (message: string): MappingProblem => ({ message, excusable: false });
-  if (!VITEST_COLLECTED_PATH.test(testRelPath) || testRelPath.split("/").includes("..")) {
+  if (!VITEST_COLLECTED_PATH.test(testRelPath)) {
     return broken(`'${acId}' maps to '${testRelPath}', which Vitest does not collect`);
   }
   const testAbsPath = resolve(repoRoot, testRelPath);
@@ -389,7 +442,7 @@ function findStaleExceptions(
       continue;
     }
     const paths = mappedTestPaths(spec.body, acId);
-    if (paths.length > 0 && paths.every((path) => validateMappedTest(path, specId, acId, repoRoot) === null)) {
+    if (paths.some((path) => validateMappedTest(path, specId, acId, repoRoot) === null)) {
       errors.push(`exception '${key}' now has a running test; remove it`);
     }
   }
@@ -402,9 +455,11 @@ function findDuplicateSpecIds(specs: readonly SpecFile[]): string[] {
   for (const { relPath, content } of specs) {
     const id = parseFrontmatter(content).fields.id;
     if (!id) continue;
-    const firstPath = firstPathById.get(id);
+    // Citations ignore leading zeros, so '099' and '0099' are the same spec.
+    const key = id.replace(/^0+/, "");
+    const firstPath = firstPathById.get(key);
     if (firstPath) errors.push(`spec id '${id}' is used by ${firstPath} and ${relPath}`);
-    else firstPathById.set(id, relPath);
+    else firstPathById.set(key, relPath);
   }
   return errors;
 }
@@ -754,10 +809,21 @@ describe("spec-first SDD contract harness", () => {
       ["an each table", `it.each([[1], [2]])("Spec 024 AC-3: row %i", (n: number) => { expect(n).toBe(n); });`],
       ["a loop", "for (const k of ['a']) { it(`Spec 024 AC-3: ${k}`, async () => {}); }"],
       ["a joined title", `it("Spec 024 " + "AC-3: works", () => {});`],
-      ["a named callback", `it("Spec 024 AC-3: works", checkIt);`],
+      ["a named callback", `const checkIt = () => {}; it("Spec 024 AC-3: works", checkIt);`],
+      ["a named callback with a timeout", `function checkIt() {} it("Spec 024 AC-3: works", checkIt, 5_000);`],
+      ["a named describe callback", `function suite() { it("AC-3: works", () => {}); } describe("Spec 024", suite);`],
       ["a timeout option", `it("Spec 024 AC-3: works", { timeout: 5_000 }, () => {});`],
+      ["an option that turns skipping off", `it("Spec 024 AC-3: works", { skip: false }, () => {});`],
+      ["named options", `const options = { timeout: 5_000 }; it("Spec 024 AC-3: works", options, () => {});`],
+      ["a literal inside a template", "it(`Spec ${\"024\"} AC-3: works`, () => {});"],
     ])("AC-1: accepts a running test cited through %s", (_name, source) => {
       expect(cites(source)).toBe(true);
+    });
+
+    it("AC-1: a test that names its own criterion does not also earn its describe's", () => {
+      const source = `describe("Spec 024 AC-3", () => { it("AC-2: works", () => {}); });`;
+      expect(cites(source, "024", "AC-2")).toBe(true);
+      expect(cites(source, "024", "AC-3")).toBe(false);
     });
 
     it("AC-1: a describe listing several criteria sets only the spec", () => {
@@ -790,6 +856,14 @@ describe("spec-first SDD contract harness", () => {
       ["nested under a skipped describe", `describe.skip("x", () => { describe("Spec 024", () => { it("AC-3", () => {}); }); });`],
       ["given an empty each table", `it.each([])("Spec 024 AC-3: works", () => {});`],
       ["only a describe with no tests", `describe("Spec 024 AC-3", () => {});`],
+      ["a todo by option with no callback", `it("Spec 024 AC-3: works", { todo: true });`],
+      ["skipped by option with no callback", `it("Spec 024 AC-3: works", { skip: true });`],
+      ["given undefined as its callback", `it("Spec 024 AC-3: works", undefined);`],
+      ["given options it cannot read", `const options = { todo: true }; it("Spec 024 AC-3: works", options);`],
+      ["skipped by a file hook", `beforeEach(({ skip }) => { skip(); }); it("Spec 024 AC-3: works", () => {});`],
+      ["skipped by a later describe hook", `describe("Spec 024", () => { it("AC-3", () => {}); beforeEach((ctx) => ctx.skip()); });`],
+      ["inside a describe skipped by option", `describe("Spec 024", { skip: true }, () => { it("AC-3: works", () => {}); });`],
+      ["skipped because another test is focused", `it.only("other", () => {}); it("Spec 024 AC-3: works", () => {});`],
     ])("AC-2: rejects a citation that is %s", (_name, source) => {
       expect(cites(source)).toBe(false);
     });
@@ -801,6 +875,9 @@ describe("spec-first SDD contract harness", () => {
       ["a longer criterion number", `it("Spec 024 AC-30: works", () => {});`],
       ["a lettered sibling spec", `it("Spec 024b AC-3: works", () => {});`],
       ["a spec overridden by a nearer one", `describe("Spec 024", () => { it("Spec 003 AC-3: works", () => {}); });`],
+      ["a number an each row can extend", `it.each(["0"])("Spec 024 AC-3%s: works", (s) => { expect(s).toBe("0"); });`],
+      ["a number an each field can extend", `it.each([{ n: 0 }])("Spec 024 AC-3$n: works", ({ n }) => { expect(n).toBe(0); });`],
+      ["a spec an each row can replace", `it.each(["Spec 003"])("Spec 024 %s AC-3: works", (s) => { expect(s).toBeTruthy(); });`],
     ])("AC-3: rejects a citation of %s", (_name, source) => {
       expect(cites(source)).toBe(false);
     });
@@ -820,12 +897,20 @@ describe("spec-first SDD contract harness", () => {
     });
 
     it("AC-4: rejects mapped files that Vitest does not collect", () => {
-      for (const workspace of ["packages/core", "apps/web"]) {
+      for (const workspace of VITEST_WORKSPACES) {
         expect(readFileSync(resolve(REPO_ROOT, workspace, "vitest.config.ts"), "utf8")).toContain(
           'include: ["src/**/*.test.ts"]',
         );
       }
-      for (const path of ["packages/core/test/a.test.ts", "packages/core/src/a.spec.ts", "scripts/a.test.ts"]) {
+      for (const path of [
+        "packages/core/test/a.test.ts",
+        "packages/core/src/a.spec.ts",
+        "packages/core/src/a.test.mts",
+        "packages/core/src/a.test.tsx",
+        "packages/core/src/node_modules/a.test.ts",
+        "packages/not-a-workspace/src/a.test.ts",
+        "scripts/a.test.ts",
+      ]) {
         const errors = validateSpecDocument(
           "specs/archive/099-sample.md",
           makeSampleSpec({ status: "implemented", verification: `| AC-1 | \`${path}\` | not collected |` }),
@@ -864,6 +949,17 @@ describe("spec-first SDD contract harness", () => {
           REPO_ROOT,
         ),
       ).toEqual(["exception '011 AC-3' now has a running test; remove it"]);
+      const partlyCovered = covered.replace(
+        "`packages/core/src/brokers/anti-enrichment.test.ts`",
+        "`packages/core/src/brokers/anti-enrichment.test.ts`, `packages/core/src/repo-hygiene.test.ts`",
+      );
+      expect(
+        findStaleExceptions(
+          new Map([["011 AC-3", "x"]]),
+          [{ relPath: "specs/archive/011-sample.md", content: partlyCovered }],
+          REPO_ROOT,
+        ),
+      ).toEqual(["exception '011 AC-3' now has a running test; remove it"]);
       expect(findStaleExceptions(new Map([["029 AC-1", "x"]]), [], REPO_ROOT)).toEqual([
         "exception '029 AC-1' is not allowed; Spec 029 and later need a running test",
       ]);
@@ -883,6 +979,12 @@ describe("spec-first SDD contract harness", () => {
           { relPath: "specs/archive/099-b.md", content },
         ]),
       ).toEqual(["spec id '099' is used by specs/099-a.md and specs/archive/099-b.md"]);
+      expect(
+        findDuplicateSpecIds([
+          { relPath: "specs/099-a.md", content },
+          { relPath: "specs/0099-b.md", content: content.replace('id: "099"', 'id: "0099"') },
+        ]),
+      ).toEqual(["spec id '0099' is used by specs/099-a.md and specs/0099-b.md"]);
     });
 
     it("AC-7: documents the title format wherever contributors look for it", () => {

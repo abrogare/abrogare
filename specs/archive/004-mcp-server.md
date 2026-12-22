@@ -56,7 +56,7 @@ pr: ""
 - **AC-1, AC-2, AC-3, AC-4:** `packages/core/src/mcp/server.test.ts` — tool registry audit, synthetic PII redaction + zero-PII outputs, `dryRun: true` enforcement, locked-vault behavior, and zero-PII audit/reply-sync summaries.
 - **AC-2:** `packages/core/src/mcp/pii-boundary.test.ts` — opaque person mapping, email metadata stripping, short-name/short-phone boundary enforcement, audit evidence allowlist, and intentional-leak fail-closed tests.
 - **AC-5, AC-6:** `apps/web/src/mcp-route.test.ts` — default-off `404`, short-token fail-closed, missing/invalid Bearer `401`, cookie-rejected `401`, `> 64 KiB` `413`, and live end-to-end `@modelcontextprotocol/client` (`StdioClientTransport` + `StreamableHTTPClientTransport`) tests against a real encrypted temporary household vault.
-- **AC-7:** `packages/core/src/spec-harness.test.ts` — repository spec/verification traceability and `npm run verify` gate across all workspaces.
+- **AC-7:** `packages/core/src/architecture-harness.test.ts` — repository spec/verification traceability and `npm run verify` gate across all workspaces.
 
 ## Open Questions
 

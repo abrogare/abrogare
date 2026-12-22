@@ -51,5 +51,6 @@ deterministically in `npm run verify` and CI:
    an existing test file. That file needs a running test whose full title
    (`describe` titles plus its own) cites `Spec NNN AC-N`, for example
    `it("Spec 029 AC-1: ...")` or `describe("Spec 029")` around `it("AC-1: ...")`.
-   A `describe` that lists several criteria sets only the spec. Comments and
-   skipped, `todo`, `fails`, or conditional tests do not count.
+   A `describe` that lists several criteria sets only the spec, and a test that
+   names its own criterion earns only that one. Comments and skipped, `todo`,
+   `fails`, or conditional tests do not count.
