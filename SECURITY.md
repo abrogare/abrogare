@@ -90,20 +90,18 @@ gh attestation verify abrogare-v0.1.0-source.tar.gz --owner abrogare
 sha256sum -c SHA256SUMS.txt
 ```
 
-## Code signing policy
+## Release signing & verification status
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(Windows Authenticode certificate enrollment in progress; once active, official Windows installers built from GitHub Actions releases are signed via SignPath Foundation, alongside Tauri Ed25519 minisign updater signatures, keyless Sigstore Cosign bundles, and SLSA Build Provenance attestations)*.
+Official Abrogare releases built from automated GitHub Actions workflows in this repository ship with the following cryptographic verification artifacts:
 
-### Team roles
+- **In-app desktop updates (`latest.json`):** verified with **Tauri Ed25519 minisign** signatures before installation.
+- **Release checksums & source archives:** `SHA256SUMS.txt` and source tarballs are signed with **keyless Sigstore Cosign** (`*.sigstore.json`) and accompanied by **SLSA Build Provenance** (`*.intoto.jsonl`).
+- **Container images (`ghcr.io/abrogare/abrogare`):** multi-arch (`amd64` + `arm64`) OCI digests are signed with **keyless Sigstore Cosign** and attested with **SLSA Build Provenance** and a **CycloneDX SBOM**.
+- **Windows Authenticode & macOS notarization:** desktop installers are **not yet Authenticode-signed or Apple-notarized**, so Windows Defender SmartScreen and macOS Gatekeeper may show an unknown-publisher warning on first browser download. Verify downloaded installers against the Cosign-signed `SHA256SUMS.txt` before running them.
 
-- **Committers and reviewers:** [abrogare organization members](https://github.com/orgs/abrogare/people)
-- **Approvers:** [abrogare organization owners](https://github.com/orgs/abrogare/people?query=role%3Aowner)
+### Privacy & network egress policy
 
-All repository maintainers and signing approvers enforce multi-factor authentication on GitHub and SignPath.io, and only official artifacts built by automated GitHub Actions workflows from this repository are eligible for signing.
-
-### Privacy policy
-
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+Abrogare will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
 Specifically, Abrogare has **zero telemetry**, **zero analytics**, **zero crash reporting**, and **zero central Abrogare servers**. Outbound network connections occur exclusively when explicitly configured or initiated by the user:
 - Broker search, verification, and opt-out requests to public data-broker websites or official state registries (user-triggered or via the user's opt-in local re-check schedule).

@@ -177,12 +177,8 @@ export function renderReleaseNotes({ version, dateIso, commits, catalogReport, p
       "`) are signed with keyless Sigstore Cosign and attested with SLSA Build Provenance + CycloneDX SBOM.",
     "- Desktop in-app updates (`latest.json`) are verified with Tauri Ed25519 minisign signatures.",
     "- Release source archive and `SHA256SUMS.txt` are signed with keyless Sigstore Cosign (`SHA256SUMS.txt.sigstore.json`) and accompanied by SLSA provenance (`*.intoto.jsonl`).",
+    "- Desktop installers are not yet Windows Authenticode-signed or macOS-notarized; verify downloaded installers against the Cosign-signed `SHA256SUMS.txt` before running them. See [SECURITY.md](https://github.com/abrogare/abrogare/blob/main/SECURITY.md#release-signing--verification-status).",
     "- Zero telemetry, zero central PII server, zero paid CAPTCHA APIs.",
-    "",
-    "### Code signing policy",
-    "- Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(Windows Authenticode enrollment in progress)*.",
-    "- **Committers and reviewers:** [abrogare organization members](https://github.com/orgs/abrogare/people) · **Approvers:** [abrogare organization owners](https://github.com/orgs/abrogare/people?query=role%3Aowner).",
-    "- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Full policy: [SECURITY.md#code-signing-policy](https://github.com/abrogare/abrogare/blob/main/SECURITY.md#code-signing-policy).",
     "",
   );
 
