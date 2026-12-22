@@ -16,6 +16,7 @@ import {
   isUpdateAvailable,
   parseSemver,
   sanitizeReleaseUrl,
+  UPDATE_CHECK_USER_AGENT,
   type DesktopUpdaterBridge,
 } from "./update-checker.js";
 import {
@@ -154,6 +155,63 @@ describe("Spec 027 (AC-1, AC-2): On-demand online update checker", () => {
       }),
     ).rejects.toThrow(/non-official Abrogare endpoint/);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("sends a static User-Agent and never leaks local package.json or installed version in outbound headers (CodeQL #54)", async () => {
+    const capturedRequests: Array<{ url: string; headers: Headers }> = [];
+    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      capturedRequests.push({ url: String(url), headers: new Headers(init?.headers) });
+      if (String(url) === ABROGARE_LATEST_MANIFEST_URL) {
+        return new Response("Not Found", { status: 404 });
+      }
+      return new Response(
+        JSON.stringify({
+          tag_name: "v9.9.0",
+          html_url: "https://github.com/abrogare/abrogare/releases/tag/v9.9.0",
+          body: "Release notes",
+          published_at: "2026-12-22T15:00:00Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    // 1. Divergent synthetic SemVer canary: must stay local and never enter outbound headers or URLs.
+    const canaryVersion = "9.8.7-canary.42";
+    const canaryResult = await checkForUpdatesOnline({
+      currentVersion: canaryVersion,
+      installMode: "docker",
+      fetchImpl: fetchMock,
+    });
+    expect(canaryResult.currentVersion).toBe(canaryVersion);
+    expect(canaryResult.updateAvailable).toBe(true);
+    expect(UPDATE_CHECK_USER_AGENT).toBe("Abrogare");
+    expect(capturedRequests).toHaveLength(2);
+    expect(capturedRequests[0]?.url).toBe(ABROGARE_LATEST_MANIFEST_URL);
+    expect(capturedRequests[1]?.url).toBe(ABROGARE_RELEASES_API_URL);
+    for (const req of capturedRequests) {
+      expect(req.headers.get("user-agent")).toBe(UPDATE_CHECK_USER_AGENT);
+      expect(req.url).not.toContain(canaryVersion);
+      for (const [, value] of req.headers.entries()) {
+        expect(value).not.toContain(canaryVersion);
+      }
+    }
+
+    // 2. Omitted currentVersion (read from local package.json): file data must never enter outbound requests.
+    capturedRequests.length = 0;
+    const fromDiskResult = await checkForUpdatesOnline({
+      installMode: "cli",
+      fetchImpl: fetchMock,
+    });
+    expect(parseSemver(fromDiskResult.currentVersion)).not.toBeNull();
+    expect(capturedRequests).toHaveLength(2);
+    expect(capturedRequests[0]?.url).toBe(ABROGARE_LATEST_MANIFEST_URL);
+    expect(capturedRequests[1]?.url).toBe(ABROGARE_RELEASES_API_URL);
+    for (const req of capturedRequests) {
+      expect(req.headers.get("user-agent")).toBe(UPDATE_CHECK_USER_AGENT);
+      for (const [, value] of req.headers.entries()) {
+        expect(value).not.toContain(fromDiskResult.currentVersion);
+      }
+    }
   });
 });
 

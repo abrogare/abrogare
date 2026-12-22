@@ -6,7 +6,8 @@
  *   explicitly invoked by a user clicking "Check for Updates".
  * - Strictly restricted to official `github.com/abrogare/abrogare` and
  *   `api.github.com/repos/abrogare/abrogare` HTTPS endpoints (fail-closed URL guard).
- * - Sends zero PII, hostnames, vault state, or machine identifiers.
+ * - Sends zero PII, local file data, installed version, hostnames, vault state,
+ *   or machine identifiers (uses a static User-Agent header).
  * - Never auto-downloads or executes unsigned binaries; in Desktop mode, signed
  *   in-app updates are cryptographically verified by Tauri 2's mandatory Ed25519
  *   minisign verifier inside Rust (`tauri-plugin-updater`).
@@ -22,6 +23,7 @@ export const ABROGARE_RELEASES_API_URL =
   "https://api.github.com/repos/abrogare/abrogare/releases/latest";
 export const ABROGARE_RELEASES_PAGE_URL =
   "https://github.com/abrogare/abrogare/releases/latest";
+export const UPDATE_CHECK_USER_AGENT = "Abrogare";
 
 const UPDATE_FETCH_TIMEOUT_MS = 10_000;
 const MAX_RESPONSE_BYTES = 262_144;
@@ -224,7 +226,7 @@ export async function checkForUpdatesOnline(options: {
   const checkedAt = (options.now?.() ?? new Date()).toISOString();
   const headers = {
     Accept: "application/json",
-    "User-Agent": `Abrogare/${currentVersion}`,
+    "User-Agent": UPDATE_CHECK_USER_AGENT,
   };
 
   // 1. Try Tauri's static `latest.json` release manifest first (zero GitHub API rate limit).
