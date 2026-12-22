@@ -4,6 +4,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   BuiltinBrowserSolver,
   BuiltinSolverError,
+  buildBuiltinSolverLaunchOptions,
+  findPlaywrightChromiumExecutable,
   getBuiltinSolverUnavailableReason,
   isBuiltinSolverAvailable,
   isBuiltinSolverEnabled,
@@ -662,5 +664,90 @@ describe("BuiltinBrowserSolver.solveRecaptcha & resolveRecaptchaSolver (Spec 012
     expect(compose).toContain("ABROGARE_RECAPTCHA_SOLVER_URL");
     expect(compose).toContain("ABROGARE_RECAPTCHA_AUTO_DOWNLOAD");
     expect(compose).toContain("internal: true");
+  });
+});
+
+describe("Spec 024 silent desktop solver launch and system Chromium fallback", () => {
+  it("uses silent --headless=new with a clean Chrome user-agent by default on win32 and darwin (AC-3)", () => {
+    for (const platform of ["win32", "darwin"] as const) {
+      const opts = buildBuiltinSolverLaunchOptions({
+        platform,
+        executablePath: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+        displayEnv: {},
+        env: {},
+      });
+      expect(opts.headless).toBe(false);
+      expect(opts.args).toContain("--headless=new");
+      const uaArg = opts.args?.find((a) => a.startsWith("--user-agent="));
+      expect(uaArg).toBeDefined();
+      expect(uaArg).toContain("Chrome/");
+      expect(uaArg).not.toContain("HeadlessChrome");
+    }
+  });
+
+  it("preserves headed launch on Linux/Xvfb and when ABROGARE_SOLVER_HEADED=1 is set on desktop (AC-4)", () => {
+    const linuxOpts = buildBuiltinSolverLaunchOptions({
+      platform: "linux",
+      executablePath: "/usr/bin/chromium",
+      displayEnv: { DISPLAY: ":99" },
+      env: {},
+    });
+    expect(linuxOpts.headless).toBe(false);
+    expect(linuxOpts.args ?? []).not.toContain("--headless=new");
+
+    const winHeadedOpts = buildBuiltinSolverLaunchOptions({
+      platform: "win32",
+      executablePath: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+      displayEnv: {},
+      env: { ABROGARE_SOLVER_HEADED: "1" },
+    });
+    expect(winHeadedOpts.headless).toBe(false);
+    expect(winHeadedOpts.args ?? []).not.toContain("--headless=new");
+  });
+
+  it("prefers ABROGARE_BROWSER_EXECUTABLE over PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH when both exist (AC-1)", () => {
+    const abrogareBin = "C:\\ProgramData\\Abrogare\\preferred-chrome.exe";
+    const pwBin = "C:\\ProgramData\\Abrogare\\pw-chrome.exe";
+    expect(
+      findPlaywrightChromiumExecutable(
+        {
+          ABROGARE_BROWSER_EXECUTABLE: abrogareBin,
+          PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: pwBin,
+        },
+        { platform: "win32", existsFn: (p) => p === abrogareBin || p === pwBin },
+      ),
+    ).toBe(abrogareBin);
+  });
+
+  it("reports built-in solver available via system Chromium fallback when Playwright cache is absent (AC-5)", () => {
+    const edgeBin = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+    const resolved = findPlaywrightChromiumExecutable(
+      {
+        PLAYWRIGHT_BROWSERS_PATH: "C:\\ProgramData\\Abrogare\\nonexistent-pw-cache",
+        "PROGRAMFILES(X86)": "C:\\Program Files (x86)",
+      },
+      {
+        platform: "win32",
+        existsFn: (p) => p === edgeBin,
+      },
+    );
+    expect(resolved).toBe(edgeBin);
+    expect(
+      getBuiltinSolverUnavailableReason(
+        {
+          PLAYWRIGHT_BROWSERS_PATH: "C:\\ProgramData\\Abrogare\\nonexistent-pw-cache",
+          "PROGRAMFILES(X86)": "C:\\Program Files (x86)",
+        },
+        { platform: "win32", chromiumExecutable: resolved },
+      ),
+    ).toBeUndefined();
+    expect(
+      isBuiltinSolverAvailable(
+        {
+          PLAYWRIGHT_BROWSERS_PATH: "C:\\ProgramData\\Abrogare\\nonexistent-pw-cache",
+        },
+        { platform: "win32", chromiumExecutable: resolved },
+      ),
+    ).toBe(true);
   });
 });
