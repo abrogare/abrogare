@@ -174,7 +174,23 @@ import {
   parseAllowedOrigin,
   parseSessionIdleMinutes,
 } from "./cli-args.js";
-import { registerMcpRoute, type McpHttpConfig } from "./mcp-route.js";
+import {
+  registerMcpRoute,
+  type McpHttpConfig,
+} from "./mcp-route.js";
+import {
+  DEFAULT_DESKTOP_MCP_PORT,
+  buildMcpClientSnippets,
+  detectInstallMode,
+  generateMcpBearerToken,
+  loadPersistedMcpConfig,
+  maskMcpToken,
+  parseMcpPort,
+  resolveEffectiveMcpConfig,
+  resolveMcpDataDir,
+  savePersistedMcpConfig,
+  type EffectiveMcpConfig,
+} from "./mcp-local-config.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // dist/server.js -> ../public (public/ sits next to src/ at the package root).
@@ -289,8 +305,22 @@ export interface WebServerOptions {
   ) => Promise<ConfirmLinkClickResult>;
   /** Optional broker throttler override (defaults to a shared server-wide BrokerThrottler). */
   throttler?: BrokerThrottler;
-  /** Optional MCP Streamable HTTP endpoint configuration override (defaults to env; OFF by default). */
+  /** Optional MCP Streamable HTTP endpoint configuration override (defaults to env / local file; OFF by default). */
   mcp?: Partial<McpHttpConfig>;
+  /** True when hosted inside the native Tauri 2 desktop wrapper (`desktop-host.ts`). */
+  desktopMode?: boolean;
+  /** Optional desktop dedicated-MCP-port runtime bridge (status + live reconfigure). */
+  mcpDesktopBridge?: {
+    getState: () => { listening: boolean; port: number | null; error: string | null };
+    applyConfig: (
+      cfg: EffectiveMcpConfig,
+    ) => Promise<{ listening: boolean; port: number | null; error: string | null }>;
+  };
+  /** Internal callback invoked with live MCP resolvers for Desktop's dedicated loopback port. */
+  onRegisterMcpResolver?: (resolver: {
+    resolveDeps: () => import("@abrogare/core").AbrogareMcpDeps;
+    resolveConfig: () => EffectiveMcpConfig;
+  }) => void;
   /** Optional timer injection for deterministic scheduler tests. */
   schedulerSetTimer?: (fn: () => void, ms: number) => SchedulerTimerHandle;
   schedulerClearTimer?: (handle: SchedulerTimerHandle) => void;
@@ -1379,30 +1409,35 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     };
   }
 
-  // Opt-in Tier 1 PII-free MCP Streamable HTTP endpoint (Spec 004 AC-5; OFF by default).
-  registerMcpRoute(
-    app,
-    () => {
-      checkIdleTimeout();
-      const source = resolveUnlockSource();
-      const lockedLogPath =
-        source.kind === "bws"
-          ? runLogPathFor({ kind: "bws", secretId: source.secretId })
-          : readAppEnv("WEB_STORE_PATH")
-            ? runLogPathFor({ kind: "local-file", path: readAppEnv("WEB_STORE_PATH")! })
-            : null;
-      return {
-        getUnlockedContext: () => resolveHouseholdContext(),
-        getLockedLogPath: () => lockedLogPath,
-        getAdapter: resolveAdapter,
-        withBrowserPage,
-        fetchImapRepliesFn: options.fetchImapRepliesFn,
-        throttler: brokerThrottler,
-        now: () => new Date(now()),
-      };
-    },
-    options.mcp,
-  );
+  // Opt-in Tier 1 PII-free MCP Streamable HTTP endpoint (Spec 004 AC-5, Spec 026; OFF by default).
+  const resolveMcpDeps = () => {
+    checkIdleTimeout();
+    const source = resolveUnlockSource();
+    const lockedLogPath =
+      source.kind === "bws"
+        ? runLogPathFor({ kind: "bws", secretId: source.secretId })
+        : readAppEnv("WEB_STORE_PATH")
+          ? runLogPathFor({ kind: "local-file", path: readAppEnv("WEB_STORE_PATH")! })
+          : null;
+    return {
+      getUnlockedContext: () => resolveHouseholdContext(),
+      getLockedLogPath: () => lockedLogPath,
+      getAdapter: resolveAdapter,
+      withBrowserPage,
+      fetchImapRepliesFn: options.fetchImapRepliesFn,
+      throttler: brokerThrottler,
+      now: () => new Date(now()),
+    };
+  };
+  const resolveEffectiveMcp = (): EffectiveMcpConfig =>
+    resolveEffectiveMcpConfig({ env: process.env, configOverride: options.mcp });
+
+  options.onRegisterMcpResolver?.({
+    resolveDeps: resolveMcpDeps,
+    resolveConfig: resolveEffectiveMcp,
+  });
+
+  registerMcpRoute(app, resolveMcpDeps, resolveEffectiveMcp);
 
   app.get("/api/system/status", async (c) => {
     const unlocked = isSessionUnlocked();
@@ -2591,6 +2626,128 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         ? `Connected to ${kind === "flaresolverr" ? "FlareSolverr / Byparr" : "Turnstile solver"} at ${checked.url}.`
         : `Could not reach ${checked.url}. Verify the container/service is running on your local network.`,
     });
+  });
+
+  // Universal Local MCP management endpoints (Spec 026).
+  // Strictly gated behind an unlocked Web UI session; GET never returns raw tokens.
+  const buildMcpSettingsPayload = (
+    c: { req: { url: string } },
+    cfg: EffectiveMcpConfig,
+    opts?: { includeToken?: boolean },
+  ) => {
+    const installMode = detectInstallMode(process.env, Boolean(options.desktopMode));
+    const desktopState = options.mcpDesktopBridge?.getState();
+    const effectivePort = desktopState?.port ?? cfg.port;
+    const reqUrl = new URL(c.req.url);
+    const httpEndpoint =
+      installMode === "desktop"
+        ? `http://127.0.0.1:${effectivePort}/mcp`
+        : `${reqUrl.origin}/mcp`;
+    const storePath = readAppEnv("WEB_STORE_PATH")?.trim() || null;
+    const tokenToInclude = opts?.includeToken && !cfg.envLocked ? cfg.token : null;
+    const snippets = buildMcpClientSnippets({
+      installMode,
+      httpUrl: httpEndpoint,
+      token: tokenToInclude,
+      storePath,
+    });
+    return {
+      enabled: cfg.enabled,
+      source: cfg.source,
+      envLocked: cfg.envLocked,
+      installMode,
+      port: effectivePort,
+      defaultPort: DEFAULT_DESKTOP_MCP_PORT,
+      httpEndpoint,
+      listening: installMode === "desktop" ? Boolean(desktopState?.listening) : cfg.enabled,
+      listenError: desktopState?.error ?? null,
+      tokenConfigured: Boolean(cfg.token && cfg.token.length >= 32),
+      tokenPreview: maskMcpToken(cfg.token),
+      storePath,
+      snippets,
+      ...(opts?.includeToken && !cfg.envLocked && cfg.token ? { token: cfg.token } : {}),
+    };
+  };
+
+  app.get("/api/settings/mcp", (c) => {
+    c.header("Cache-Control", "no-store");
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+    return c.json(buildMcpSettingsPayload(c, resolveEffectiveMcp()));
+  });
+
+  app.put("/api/settings/mcp", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+    const current = resolveEffectiveMcp();
+    if (current.envLocked) {
+      return c.json(
+        {
+          error:
+            "MCP settings are managed by startup environment variables (ABROGARE_MCP_ENABLED / ABROGARE_MCP_TOKEN). Remove them to manage MCP from Settings.",
+        },
+        409,
+      );
+    }
+
+    const parsed = await c.req.json<unknown>().catch(() => undefined);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return c.json({ error: "Invalid JSON body." }, 400);
+    }
+    const body = parsed as Record<string, unknown>;
+    const dataDir = resolveMcpDataDir(process.env);
+    const existing = loadPersistedMcpConfig(dataDir);
+
+    let nextPort = existing?.port ?? DEFAULT_DESKTOP_MCP_PORT;
+    if (body.port !== undefined) {
+      try {
+        nextPort = parseMcpPort(body.port, nextPort);
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : "Invalid MCP port." }, 400);
+      }
+    }
+
+    const nextEnabled =
+      typeof body.enabled === "boolean" ? body.enabled : existing?.enabled ?? false;
+    const rotateToken = body.rotateToken === true;
+    const needsFreshToken = rotateToken || !existing?.token;
+    const nextToken = needsFreshToken ? generateMcpBearerToken() : existing.token;
+
+    savePersistedMcpConfig(dataDir, {
+      version: 1,
+      enabled: nextEnabled,
+      token: nextToken,
+      port: nextPort,
+      updatedAt: new Date(now()).toISOString(),
+    });
+
+    const updated = resolveEffectiveMcp();
+    if (options.mcpDesktopBridge) {
+      await options.mcpDesktopBridge.applyConfig(updated);
+    }
+    return c.json(
+      buildMcpSettingsPayload(c, updated, {
+        includeToken: needsFreshToken || nextEnabled,
+      }),
+    );
+  });
+
+  app.post("/api/settings/mcp/reveal", (c) => {
+    c.header("Cache-Control", "no-store");
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+    const current = resolveEffectiveMcp();
+    if (current.envLocked) {
+      return c.json(
+        { error: "Environment-configured MCP tokens cannot be revealed through the web UI." },
+        403,
+      );
+    }
+    if (!current.token) {
+      return c.json({ error: "No local MCP token has been generated yet." }, 404);
+    }
+    return c.json(buildMcpSettingsPayload(c, current, { includeToken: true }));
   });
 
   // Unauthenticated, zero-PII liveness probe used by the native Tauri desktop

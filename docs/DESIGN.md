@@ -545,6 +545,11 @@ code and CI — not just prose — across five layers:
 - **Why:** Manual refreshes of `master-broker-catalog.json` let California CPPA additions drift, hand-kept state portals (`TX`, `OR`, and `VT` effective `2027-01-01`) lack staleness tracking, and single-resolver DNS checks risk noisy false positives when one resolver hiccups.
 - **What:** `scripts/sync-ca-registry.mjs` refreshes California CPPA `registry.csv` via polite `If-Modified-Since` while losslessly preserving committed TX/OR/VT entries and source metadata, enforcing `includeNonRoleEmails: false` and a fail-closed 50% broker-drop sanity guard, and runs a 45-day snapshot staleness audit. `scripts/catalog-integrity.mjs` cross-verifies broker domains and compliance MX records via both Cloudflare DoH (`cloudflare-dns.com`) and Google DoH (`dns.google`) with a >5% lookup-fault abort guard. `.github/workflows/registry-sync.yml` and `.github/workflows/catalog-integrity.yml` run both under least-privilege SHA-pinned actions (`permissions: {}`, PR-only sync, deduplicated alert issues).
 
+### Universal local MCP access across Desktop, Docker & CLI installs (Spec 026)
+
+- **Why:** Desktop installs bind the main Web UI to an OS-assigned ephemeral port (`port: 0`), preventing stable HTTP MCP client configs, while non-CLI users lacked an in-app way to toggle MCP, manage a bearer token, or discover bundled stdio paths.
+- **What:** `apps/web/src/mcp-local-config.ts` stores opt-in local MCP config (`enabled`, 64-hex CSPRNG bearer token, Desktop fixed loopback port defaulting to `4174`) atomically with `0600` permissions in `<dataDir>/mcp-config.json` while honoring startup env vars (`ABROGARE_MCP_ENABLED` / `ABROGARE_MCP_TOKEN`) with strict precedence (`envLocked: true`). Authenticated `/api/settings/mcp` routes and the Settings UI card expose toggle/rotation and copyable stdio + Streamable HTTP client configs for Desktop (using the bundled Node + staged `mcp-cli.js`), Docker (`docker exec -i`), and CLI/Web. In Desktop mode (`desktop-host.ts`), enabling HTTP MCP spins up a dedicated loopback-only (`127.0.0.1:<port>`) minimal Hono listener serving solely `POST /mcp` with non-loopback `Origin` rejection (`403`) and clean live start/stop/restart persistence.
+
 ## Storage backends
 
 Two implementations of one `PeopleStore` interface

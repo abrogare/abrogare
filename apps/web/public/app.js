@@ -4614,6 +4614,162 @@ function populateSettingsForm(data) {
   updateEmailAliasControls();
 }
 
+async function loadMcpSettingsCard() {
+  const badge = document.getElementById("setting-source-mcp");
+  const toggle = document.getElementById("setting-mcp-enabled");
+  const portRow = document.getElementById("setting-mcp-port-row");
+  const portInput = document.getElementById("setting-mcp-port");
+  const preview = document.getElementById("setting-mcp-token-preview");
+  const statusHint = document.getElementById("setting-mcp-status-hint");
+  const applyBtn = document.getElementById("mcp-apply-button");
+  const rotateBtn = document.getElementById("mcp-rotate-button");
+  const revealBtn = document.getElementById("mcp-reveal-button");
+  const feedback = document.getElementById("mcp-feedback");
+  const snippetsWrap = document.getElementById("mcp-snippets-wrap");
+  const stdioArea = document.getElementById("mcp-snippet-stdio");
+  const httpArea = document.getElementById("mcp-snippet-http");
+  if (!badge || !toggle) return;
+
+  const renderMcp = (mcp, showSnippets = false) => {
+    toggle.checked = Boolean(mcp.enabled);
+    toggle.disabled = Boolean(mcp.envLocked);
+    if (portRow) portRow.hidden = mcp.installMode !== "desktop" && !mcp.tokenConfigured;
+    if (portInput) {
+      portInput.value = String(mcp.port || mcp.defaultPort || 4174);
+      portInput.disabled = Boolean(mcp.envLocked) || mcp.installMode !== "desktop";
+    }
+    if (preview) {
+      preview.textContent = mcp.tokenPreview || (mcp.tokenConfigured ? "Configured" : "Not generated");
+    }
+    if (applyBtn) applyBtn.disabled = Boolean(mcp.envLocked);
+    if (rotateBtn) rotateBtn.disabled = Boolean(mcp.envLocked) || !mcp.tokenConfigured;
+    if (revealBtn) revealBtn.disabled = Boolean(mcp.envLocked) && !mcp.snippets;
+    if (badge) {
+      if (mcp.envLocked) {
+        badge.textContent = mcp.enabled ? "env · active" : "env · off";
+      } else if (mcp.enabled) {
+        badge.textContent = mcp.listening ? `active · ${mcp.installMode}` : "error";
+      } else {
+        badge.textContent = "off";
+      }
+    }
+    if (statusHint) {
+      if (mcp.listenError) {
+        statusHint.textContent = mcp.listenError;
+      } else if (mcp.enabled) {
+        statusHint.textContent = `Listening at ${mcp.httpEndpoint} (loopback Bearer auth, zero PII).`;
+      } else {
+        statusHint.textContent =
+          mcp.installMode === "desktop"
+            ? `Off by default. Enabling binds stable loopback endpoint http://127.0.0.1:${mcp.port || 4174}/mcp (Stdio also works while Desktop is closed).`
+            : `Off by default. Enabling activates ${mcp.httpEndpoint} with Bearer token authentication.`;
+      }
+    }
+    if (stdioArea && mcp.snippets?.stdio) {
+      stdioArea.value = mcp.snippets.stdio.claudeDesktopJson;
+    }
+    if (httpArea && mcp.snippets?.streamableHttp) {
+      httpArea.value = mcp.snippets.streamableHttp.claudeDesktopJson;
+    }
+    if (snippetsWrap && showSnippets) {
+      snippetsWrap.hidden = false;
+    }
+  };
+
+  if (feedback) feedback.hidden = true;
+  if (snippetsWrap) snippetsWrap.hidden = true;
+
+  try {
+    const mcp = await api("/api/settings/mcp");
+    renderMcp(mcp, false);
+  } catch (err) {
+    if (feedback) {
+      feedback.className = "callout callout-danger";
+      feedback.textContent = err.message;
+      feedback.hidden = false;
+    }
+    return;
+  }
+
+  if (applyBtn && !applyBtn.dataset.bound) {
+    applyBtn.dataset.bound = "true";
+    applyBtn.addEventListener("click", async () => {
+      if (feedback) feedback.hidden = true;
+      applyBtn.disabled = true;
+      try {
+        const body = { enabled: Boolean(toggle.checked) };
+        if (portInput && !portInput.disabled && portInput.value) {
+          body.port = Number.parseInt(portInput.value, 10);
+        }
+        const updated = await api("/api/settings/mcp", {
+          method: "PUT",
+          body: JSON.stringify(body),
+        });
+        renderMcp(updated, Boolean(updated.enabled));
+        if (feedback) {
+          feedback.className = updated.listenError ? "callout callout-warn" : "callout callout-info";
+          feedback.textContent = updated.listenError
+            ? updated.listenError
+            : updated.enabled
+              ? `Local MCP enabled at ${updated.httpEndpoint}. Copy the client config below.`
+              : "Local MCP HTTP endpoint disabled (Stdio remains available when launched directly).";
+          feedback.hidden = false;
+        }
+      } catch (err) {
+        if (feedback) {
+          feedback.className = "callout callout-danger";
+          feedback.textContent = err.message;
+          feedback.hidden = false;
+        }
+      } finally {
+        applyBtn.disabled = false;
+      }
+    });
+  }
+
+  if (rotateBtn && !rotateBtn.dataset.bound) {
+    rotateBtn.dataset.bound = "true";
+    rotateBtn.addEventListener("click", async () => {
+      if (feedback) feedback.hidden = true;
+      rotateBtn.disabled = true;
+      try {
+        const updated = await api("/api/settings/mcp", {
+          method: "PUT",
+          body: JSON.stringify({ enabled: Boolean(toggle.checked), rotateToken: true }),
+        });
+        renderMcp(updated, true);
+        if (feedback) {
+          feedback.className = "callout callout-info";
+          feedback.textContent = "Rotated MCP Bearer token. Update your AI client with the new token below.";
+          feedback.hidden = false;
+        }
+      } catch (err) {
+        if (feedback) {
+          feedback.className = "callout callout-danger";
+          feedback.textContent = err.message;
+          feedback.hidden = false;
+        }
+      } finally {
+        rotateBtn.disabled = false;
+      }
+    });
+  }
+
+  if (revealBtn && !revealBtn.dataset.bound) {
+    revealBtn.dataset.bound = "true";
+    revealBtn.addEventListener("click", async () => {
+      if (feedback) feedback.hidden = true;
+      try {
+        const res = await api("/api/settings/mcp/reveal", { method: "POST", body: JSON.stringify({}) });
+        renderMcp(res, true);
+      } catch {
+        const res = await api("/api/settings/mcp");
+        renderMcp(res, true);
+      }
+    });
+  }
+}
+
 async function openSettingsModal() {
   if (!settingsModalBackdrop) return;
   settingsError.hidden = true;
@@ -4624,6 +4780,7 @@ async function openSettingsModal() {
   try {
     const data = await api("/api/settings");
     populateSettingsForm(data);
+    void loadMcpSettingsCard();
     if (settingsForm) settingsForm.dataset.loaded = "true";
   } catch (err) {
     settingsError.textContent = err.message;

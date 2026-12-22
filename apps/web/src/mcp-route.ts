@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { Hono } from "hono";
+import { Hono } from "hono";
 import {
   MCP_DEFAULT_MAX_HTTP_BODY_BYTES,
   handleStatelessMcpHttpRequest,
@@ -9,6 +9,8 @@ import {
 
 export const MCP_MIN_BEARER_TOKEN_LENGTH = 32;
 export const MCP_MAX_ALLOWED_BODY_BYTES = 262_144;
+
+const LOOPBACK_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
 
 export interface McpHttpConfig {
   enabled: boolean;
@@ -60,6 +62,11 @@ export function verifyMcpBearerToken(
   return timingSafeEqual(sha256Bytes(provided), sha256Bytes(expectedToken));
 }
 
+export function isAllowedMcpOrigin(originHeader: string | undefined): boolean {
+  if (!originHeader) return true;
+  return LOOPBACK_ORIGIN_RE.test(originHeader.trim());
+}
+
 async function readBoundedBody(
   request: Request,
   maxBytes: number,
@@ -108,30 +115,39 @@ async function readBoundedBody(
 
 /**
  * Mounts the opt-in, Bearer-authenticated, stateless Tier 1 MCP Streamable HTTP
- * endpoint at `/mcp` (Spec 004 AC-5). OFF by default (`404`); never accepts Web
- * UI session cookies; constructs a fresh `McpServer` + transport per request.
+ * endpoint at `/mcp` (Spec 004 AC-5, Spec 026). OFF by default (`404`); never
+ * accepts Web UI session cookies; rejects non-loopback `Origin` headers;
+ * constructs a fresh `McpServer` + transport per request.
  */
 export function registerMcpRoute(
   app: Hono,
   resolveDeps: () => AbrogareMcpDeps,
-  configOverride?: Partial<McpHttpConfig>,
+  configSource?: Partial<McpHttpConfig> | (() => McpHttpConfig),
 ): void {
   const resolveConfig = (): McpHttpConfig => {
+    if (typeof configSource === "function") {
+      return configSource();
+    }
     const fromEnv = parseMcpHttpConfig(process.env);
-    if (!configOverride) return fromEnv;
+    if (!configSource) return fromEnv;
     return {
-      enabled: configOverride.enabled ?? fromEnv.enabled,
-      token: configOverride.token !== undefined ? configOverride.token : fromEnv.token,
-      maxBodyBytes: configOverride.maxBodyBytes ?? fromEnv.maxBodyBytes,
+      enabled: configSource.enabled ?? fromEnv.enabled,
+      token: configSource.token !== undefined ? configSource.token : fromEnv.token,
+      maxBodyBytes: configSource.maxBodyBytes ?? fromEnv.maxBodyBytes,
     };
   };
 
   app.all("/mcp", async (c) => {
     c.header("Cache-Control", "no-store");
+    c.header("X-Content-Type-Options", "nosniff");
     const cfg = resolveConfig();
 
     if (!cfg.enabled) {
       return c.json({ error: "Not found" }, 404);
+    }
+
+    if (!isAllowedMcpOrigin(c.req.header("origin"))) {
+      return c.json({ error: "Forbidden origin for local MCP endpoint." }, 403);
     }
 
     if (!cfg.token || cfg.token.length < MCP_MIN_BEARER_TOKEN_LENGTH) {
@@ -181,10 +197,31 @@ export function registerMcpRoute(
     });
     const finalHeaders = new Headers(response.headers);
     finalHeaders.set("Cache-Control", "no-store");
+    finalHeaders.set("X-Content-Type-Options", "nosniff");
     return new Response(response.body, {
       status: response.status,
       statusText: response.statusText,
       headers: finalHeaders,
     });
   });
+}
+
+/**
+ * Builds a minimal Hono app that exposes ONLY `/mcp` (404 on every other path),
+ * used by Desktop mode to bind a dedicated, fixed-port loopback MCP server
+ * (`127.0.0.1:4174` by default) while keeping the main Desktop Web UI on an
+ * OS-assigned ephemeral port.
+ */
+export function createDedicatedMcpApp(
+  resolveDeps: () => AbrogareMcpDeps,
+  resolveConfig: () => McpHttpConfig,
+): Hono {
+  const mcpApp = new Hono();
+  registerMcpRoute(mcpApp, resolveDeps, resolveConfig);
+  mcpApp.all("*", (c) => {
+    c.header("Cache-Control", "no-store");
+    c.header("X-Content-Type-Options", "nosniff");
+    return c.json({ error: "Not found" }, 404);
+  });
+  return mcpApp;
 }
