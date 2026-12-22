@@ -1,6 +1,6 @@
 {
   "name": "@abrogare/core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Broker registry, removal engine, PII-source abstraction, and Playwright adapters shared by every Abrogare surface (Web UI, MCP, desktop).",
   "license": "AGPL-3.0-only",
   "type": "module",

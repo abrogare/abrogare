@@ -2,6 +2,52 @@
 
 All notable releases of **Abrogare** are documented in this ledger.
 
+## Abrogare v0.2.0 (2026-12-22)
+
+> *Privacy as a Right.* — Local-first, zero-knowledge personal data-broker removal (`AGPL-3.0`).
+
+### Catalog & Verification Ledger
+
+| Metric | Verified Count |
+| --- | --- |
+| Total Built-In Brokers | **796** (47 Tier A + 749 Tier B statutory registries) |
+| Tier A Searchability Breakdown | **22** live-searchable · **13** family-cascade/paywalled · **9** WAF/CAPTCHA-gated · **3** offline |
+| Direct Non-Broker Defenses | **22** official HTTPS modules |
+| Statutory Jurisdictions | **27** |
+| Canonical Catalog Digest (SHA-256) | `c67ba09c9de13dcf9fb461757e43c2e50a3079ed1b1695a48a88de85d4e45642` |
+
+### Live Broker Adapters & Catalog
+
+- **catalog:** scheduled CA CPPA sync, staleness reminders, and dual-DoH DNS audit (Spec 025) (#145) (`d000b2b`)
+
+### Zero-Knowledge Sync, Vault & Self-Hosting
+
+- **mcp:** universal local MCP access across Desktop, Docker, and CLI installs (Spec 026) (#147) (`25c31fb`)
+- **site:** above-the-fold broker directory lookup & clean Direct Defenses reference (#138) (`77227c2`)
+- **core,web,security:** autonomous opt-out pipeline, channel router, SLA engine, and pagination (Spec 023) (#140) (`8bfc2d5`)
+- **core,web,security:** encrypted SQLite operational engine, unlimited listings, and durable job queue (Spec 022) (#139) (`c6ebfae`)
+- **web,core:** persistent vault match review queue & Web UI declutter (Spec 021) (#137) (`ced8348`)
+- **email,mcp:** email setup UX polish, reference-only MCP setup tools, and EMAIL_SETUP guide (Spec 020) (#136) (`0ba90b8`)
+- **ci,site:** remove TOCTOU check in cut-release and include .well-known on GitHub Pages (#133) (`baeb730`)
+
+### Security & Supply-Chain Hardening
+
+- **core:** silent desktop browser solver (--headless=new) and system Chromium fallback (Spec 024) (#144) (`5e75632`)
+- **security,tests:** add security assurance case and enforce >=80% statement coverage (#134) (`f82bc5e`)
+
+### Other Improvements & Fixes
+
+- **desktop:** Ed25519-signed in-app updater & on-demand update checking (Spec 027) (#148) (`86e460e`)
+- **deps:** override parse5 to >=8.1.1 (GHSA-wp8c-jm64-5g84) (#146) (`83a15d1`)
+- **desktop:** strip Windows verbatim \?\ path prefix before spawning Node 22 desktop-host (#143) (`a51f256`)
+
+**Full commit diff:** https://github.com/abrogare/abrogare/compare/v0.1.0...v0.2.0
+
+### Supply-Chain Verification
+- Multi-arch GHCR images (`ghcr.io/abrogare/abrogare:v0.2.0`) are signed with keyless Sigstore Cosign and attested with SLSA Build Provenance + CycloneDX SBOM.
+- Release source archive and `SHA256SUMS.txt` are signed with keyless Sigstore Cosign (`SHA256SUMS.txt.sigstore.json`) and accompanied by SLSA provenance (`*.intoto.jsonl`).
+- Zero telemetry, zero central PII server, zero paid CAPTCHA APIs.
+
 ## Abrogare v0.1.0 (2026-12-18)
 
 > *Privacy as a Right.* — Local-first, zero-knowledge personal data-broker removal (`AGPL-3.0`).
