@@ -27,7 +27,7 @@ jobs:
     permissions:
       contents: read
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - platform: linux-x64
@@ -63,6 +63,7 @@ jobs:
           package-manager-cache: false
 
       - name: Validate SemVer input matches package.json and Tauri metadata
+        shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: node scripts/cut-release.mjs --version "$INPUT_VERSION" --verify-version
@@ -126,6 +127,7 @@ jobs:
               for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
                 const full = path.join(dir, entry.name);
                 if (entry.isDirectory()) {
+                  if (entry.name.endsWith(".app") || entry.name.endsWith(".AppDir")) continue;
                   walk(full);
                 } else {
                   const lower = entry.name.toLowerCase();
