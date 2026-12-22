@@ -131,7 +131,8 @@ jobs:
                   walk(full);
                 } else {
                   const lower = entry.name.toLowerCase();
-                  if (allowedSuffixes.some((sfx) => lower.endsWith(sfx))) {
+                  if (lower.startsWith("linuxdeploy")) continue;
+                  if (allowedSuffixes.some((suffix) => lower.endsWith(suffix))) {
                     fs.copyFileSync(full, path.join(outDir, entry.name));
                     count += 1;
                     console.log("Collected:", entry.name);
