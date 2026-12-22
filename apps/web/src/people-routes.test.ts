@@ -234,7 +234,7 @@ describe("household management routes", () => {
     expect(res.status).toBe(400);
   });
 
-  it("AC-6: creates, updates, clears, and validates formerNames with 400 on bad input and 423 when locked", async () => {
+  it("Spec 008 AC-6: creates, updates, clears, and validates formerNames with 400 on bad input and 423 when locked", async () => {
     // Locked vault must reject POST with 423
     const lockedRes = await app.request("/api/people", {
       method: "POST",

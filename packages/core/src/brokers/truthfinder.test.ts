@@ -19,7 +19,7 @@ const syntheticHtml = `
   </article>
 `;
 
-describe("TruthFinder AC-3: search URL, request disclosure, result parsing, and compliance metadata", () => {
+describe("TruthFinder Spec 002 AC-3: search URL, request disclosure, result parsing, and compliance metadata", () => {
   it("builds canonical name-plus-state and name-only URLs without transmitting extra PII", () => {
     expect(
       buildTruthFinderSearchUrl({
@@ -121,7 +121,7 @@ describe("TruthFinder AC-3: search URL, request disclosure, result parsing, and 
   });
 });
 
-describe("TruthFinder AC-5: search blockers, navigation causes, and fail-closed opt-out", () => {
+describe("TruthFinder Spec 002 AC-5: search blockers, navigation causes, and fail-closed opt-out", () => {
   const profile = { firstName: "Jane", lastName: "Doe" };
   const makePage = (status: number, html: string) => ({
     goto: vi.fn(async () => ({ status: () => status })),

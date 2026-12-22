@@ -40,7 +40,7 @@ const profile = {
   addresses: [{ street: "123 Private Lane", city: "Austin", state: "TX", zip: "78701", country: "US" }],
 };
 
-describe("SearchPeopleFREE AC-2: minimal search URL, disclosure, parsing, and solver fallback", () => {
+describe("SearchPeopleFREE Spec 002 AC-2: minimal search URL, disclosure, parsing, and solver fallback", () => {
   it("builds city+state, state-only, or name-only URLs without transmitting extra PII", () => {
     expect(buildSearchPeopleFreeSearchUrl(profile)).toBe("https://www.searchpeoplefree.com/find/jane-doe/tx/austin");
     expect(buildSearchPeopleFreeSearchUrl({ firstName: "Jane", lastName: "Doe", addresses: [{ city: "Austin", state: "Texas" } as never] })).toBe(
@@ -171,7 +171,7 @@ describe("SearchPeopleFREE AC-2: minimal search URL, disclosure, parsing, and so
   });
 });
 
-describe("SearchPeopleFREE AC-5: rate limits, navigation errors, and fail-closed opt-out", () => {
+describe("SearchPeopleFREE Spec 002 AC-5: rate limits, navigation errors, and fail-closed opt-out", () => {
   beforeEach(() => {
     flareSolveMock.mockReset();
     delete process.env.FLARESOLVERR_URL;

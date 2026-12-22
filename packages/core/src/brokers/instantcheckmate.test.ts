@@ -29,7 +29,7 @@ const sampleProfile = {
   phones: ["555-0100"],
 };
 
-describe("InstantCheckmate AC-4: minimal-PII search URL and request description", () => {
+describe("InstantCheckmate Spec 002 AC-4: minimal-PII search URL and request description", () => {
   it("builds canonical name plus optional state URLs without disclosing other profile fields", () => {
     expect(buildInstantCheckmateSearchUrl(sampleProfile)).toBe(
       "https://www.instantcheckmate.com/people/jane-doe/il/",
@@ -125,7 +125,7 @@ describe("InstantCheckmate AC-4: minimal-PII search URL and request description"
   });
 });
 
-describe("InstantCheckmate AC-5: fail-closed WAF, navigation, and opt-out behavior", () => {
+describe("InstantCheckmate Spec 002 AC-5: fail-closed WAF, navigation, and opt-out behavior", () => {
   it("throws WAF_RATE_LIMITED for HTTP 429 or explicit rate-limit text", async () => {
     const adapter = new InstantCheckmateAdapter();
     await expect(adapter.search(makePage({ status: 429 }), { firstName: "Jane", lastName: "Doe" }))

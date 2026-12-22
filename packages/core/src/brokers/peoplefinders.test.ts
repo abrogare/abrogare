@@ -54,7 +54,7 @@ const profile = {
 
 afterEach(() => vi.restoreAllMocks());
 
-describe("PeopleFinders AC-1: search URL disclosure and result parsing", () => {
+describe("PeopleFinders Spec 002 AC-1: search URL disclosure and result parsing", () => {
   it("AC-1 builds canonical city+state, state-only, and name-only URLs without transmitting extra PII", () => {
     expect(buildPeopleFindersSearchUrl(profile)).toBe("https://www.peoplefinders.com/people/jane-doe/il/springfield");
     expect(buildPeopleFindersSearchUrl({ firstName: "Jane", lastName: "Doe", addresses: [{ street: "123 Example Lane", city: "", state: "TX", zip: "12345", country: "US" }] })).toBe("https://www.peoplefinders.com/people/jane-doe/tx");
@@ -157,7 +157,7 @@ describe("PeopleFinders AC-1: search URL disclosure and result parsing", () => {
   });
 });
 
-describe("PeopleFinders AC-5: fail-closed search and opt-out behavior", () => {
+describe("PeopleFinders Spec 002 AC-5: fail-closed search and opt-out behavior", () => {
   it.each([
     [429, "<html><body>Unavailable</body></html>"],
     [200, "<html><body>Too many requests. Please try again later.</body></html>"],

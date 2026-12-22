@@ -292,7 +292,7 @@ describe("letter generator", () => {
     expect(draft.mailtoUrl).not.toContain("+");
   });
 
-  it("AC-6: fails closed on Tier B/custom registry letters unless acknowledgeNonPublicBroker is true, withholds sensitive PII, and preserves Tier A score gate", () => {
+  it("Spec 005 AC-6: fails closed on Tier B/custom registry letters unless acknowledgeNonPublicBroker is true, withholds sensitive PII, and preserves Tier A score gate", () => {
     // Missing explicit acknowledgement must fail closed
     expect(() =>
       draftRegistryDeletionEmail({
@@ -342,7 +342,7 @@ describe("letter generator", () => {
     );
   });
 
-  it("AC-1 & AC-2: California letters cite Delete Act (SB 362 / 11 CCR §§ 7612-7621) and auto-invoke § 1798.121 Sensitive PI limits for flagged CPPA registry brokers without expanding PII", () => {
+  it("Spec 007 AC-1 & AC-2: California letters cite Delete Act (SB 362 / 11 CCR §§ 7612-7621) and auto-invoke § 1798.121 Sensitive PI limits for flagged CPPA registry brokers without expanding PII", () => {
     const caPerson: PiiProfile = {
       ...person,
       addresses: [
@@ -430,7 +430,7 @@ describe("letter generator", () => {
     ).toThrow(CaliforniaResidencyRequiredError);
   });
 
-  it("AC-4: enforces strict zero-leak minimization for formerNames on Tier A and Tier B letters", () => {
+  it("Spec 008 AC-4: enforces strict zero-leak minimization for formerNames on Tier A and Tier B letters", () => {
     const personWithMaiden: PiiProfile = {
       ...californiaPerson,
       firstName: "Jane",

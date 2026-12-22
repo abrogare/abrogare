@@ -334,7 +334,7 @@ describe("runScheduledChecks", () => {
     expect(household.people[0].brokerRunHistory.spokeo.lastStatus).toBe("no_match_found");
   });
 
-  it("AC-3: skips excluded brokers (reporting excludedCount), honors recheckIntervalDays, aborts cleanly, and tags .runs.jsonl with scheduled: true", async () => {
+  it("Spec 006 AC-3: skips excluded brokers (reporting excludedCount), honors recheckIntervalDays, aborts cleanly, and tags .runs.jsonl with scheduled: true", async () => {
     const { mkdtempSync, rmSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
     const { join } = await import("node:path");

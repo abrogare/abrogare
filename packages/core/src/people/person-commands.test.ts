@@ -217,7 +217,7 @@ describe("personToPiiProfile", () => {
     expect(profile.relatives).toEqual(["Jane Smith"]);
   });
 
-  it("AC-1: persists, normalizes, deduplicates, and rejects invalid formerNames across encrypted store round-trip", async () => {
+  it("Spec 008 AC-1: persists, normalizes, deduplicates, and rejects invalid formerNames across encrypted store round-trip", async () => {
     const { mkdtemp, rm } = await import("node:fs/promises");
     const { tmpdir } = await import("node:os");
     const { join } = await import("node:path");

@@ -66,7 +66,8 @@ requirements, architecture, or privacy trade-offs are materially ambiguous.
 
 Implement one slice and one `AC-N` at a time:
 
-1. **RED:** Write a failing behavioral test citing `AC-N` (e.g., `it("AC-1: ...", ...)`).
+1. **RED:** Write a failing behavioral test whose title cites `Spec NNN AC-N`
+   (e.g., `it("Spec 029 AC-1: ...", ...)`).
    Run it and confirm it fails for the right reason.
 2. **GREEN:** Write the minimal production code to make it pass.
 3. **REFACTOR:** Simplify while keeping all tests green.
@@ -107,8 +108,9 @@ Never substitute source-string checks for user-observable behavior.
 1. **Archive the change spec before merge:** Move
    `specs/<NNN>-<short-slug>.md` to `specs/archive/<NNN>-<short-slug>.md`, set
    `status: implemented`, and fill `## Verification` so every `AC-N` maps to an
-   existing test file citing `AC-N` (enforced by
-   `packages/core/src/spec-harness.test.ts`). Keeping `specs/` strictly for
+   existing test file with a running test titled `Spec NNN AC-N` (enforced by
+   `packages/core/src/spec-harness.test.ts`). Comments, skipped or conditional
+   tests, and another spec's `AC-N` do not count. Keeping `specs/` strictly for
    in-flight work prevents shipped specs from polluting future agent context.
 2. **Sync canonical docs:** Fold durable architectural decisions ("why") into
    `docs/DESIGN.md` and live coverage/status into `docs/ROADMAP.md` and
@@ -132,7 +134,7 @@ Never substitute source-string checks for user-observable behavior.
 | Anti-bot policy (zero third-party CAPTCHA-solving dependencies) & clean `dist/` builds | `packages/core/src/architecture-harness.test.ts` |
 | Zero broken repo-relative paths in core governance docs | `packages/core/src/architecture-harness.test.ts` |
 | Stage-0 structured GitHub Issue intake forms (lane routing + PII warning) | `packages/core/src/architecture-harness.test.ts` + `.github/ISSUE_TEMPLATE/config.yml` |
-| Spec frontmatter, archive lifecycle, EARS `SHALL` wording, zero `[OPEN:]`, and `AC-N` → test traceability | `packages/core/src/spec-harness.test.ts` |
+| Spec frontmatter, archive lifecycle, EARS `SHALL` wording, zero `[OPEN:]`, and `Spec NNN AC-N` → running-test traceability | `packages/core/src/spec-harness.test.ts` |
 | SAST, dependency CVEs, container CVEs, and default-HTTPS DISA STIG smoke test | `.github/workflows/ci.yml` (Semgrep, `npm audit --audit-level=moderate`, Trivy, Docker) |
 | Immutable `@sha256:` Docker base images & top-level `permissions: {}` on every workflow | `packages/core/src/repo-hygiene.test.ts` + OpenSSF Scorecard |
 | Property-based security fuzzing (`fast-check`) on untrusted-input boundaries | `packages/core/src/security-fuzz.test.ts` + OpenSSF Scorecard `Fuzzing` |

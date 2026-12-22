@@ -480,7 +480,7 @@ describe("pickPiiFields", () => {
   });
 });
 
-describe("AC-2: former / maiden names and broker extra.aliases matching", () => {
+describe("Spec 008 AC-2: former / maiden names and broker extra.aliases matching", () => {
   const maidenProfile: PiiProfile = {
     firstName: "Jane",
     lastName: "Doe",

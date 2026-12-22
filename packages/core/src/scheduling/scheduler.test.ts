@@ -80,7 +80,7 @@ describe("isDue", () => {
     expect(isDue(person, "advancedbackgroundchecks", now)).toBe(true);
   });
 
-  it("AC-2: honors household recheckIntervalDays override and excludes excluded/alias-excluded brokers in countDueBrokerPairs", () => {
+  it("Spec 006 AC-2: honors household recheckIntervalDays override and excludes excluded/alias-excluded brokers in countDueBrokerPairs", () => {
     const thirtyFiveDaysAgo = new Date(now.getTime() - 35 * 24 * 60 * 60 * 1000).toISOString();
     const person = makePerson({
       spokeo: { lastRunAt: thirtyFiveDaysAgo, lastStatus: "no_match_found" },

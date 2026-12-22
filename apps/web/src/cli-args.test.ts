@@ -12,7 +12,7 @@ describe("parseWebCliArgs", () => {
     expect(parsed.help).toBe(false);
   });
 
-  it("AC-2: supports legacy OPTOUTOS_* env vars as fallback and prefers ABROGARE_* when both are set", () => {
+  it("Spec 010 AC-2: supports legacy OPTOUTOS_* env vars as fallback and prefers ABROGARE_* when both are set", () => {
     const fromLegacy = parseWebCliArgs([], {
       OPTOUTOS_WEB_HOST: "0.0.0.0",
       OPTOUTOS_WEB_PORT: "5151",

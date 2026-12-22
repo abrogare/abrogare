@@ -241,7 +241,7 @@ describe("Web UI Settings API (GET/PUT /api/settings & POST /api/settings/test-s
     expect(js).toContain("hasBuiltinSolverReady");
   });
 
-  it("defaults builtinSolverEnabled to true in /api/system/status and persists vault toggle via PUT /api/settings (AC-5)", async () => {
+  it("defaults builtinSolverEnabled to true in /api/system/status and persists vault toggle via PUT /api/settings (Spec 003 AC-5)", async () => {
     const app = buildServer();
 
     const initialStatus = await (await app.request("/api/system/status")).json();

@@ -55,15 +55,16 @@ and `specs/README.md` for full details.
     before coding.
   - Before merge, archive the spec to `specs/archive/` with
     `status: implemented` and map each `AC-N` to its test file in
-    `## Verification` (enforced by `packages/core/src/spec-harness.test.ts`).
+    `## Verification`. That file needs a running test whose title cites
+    `Spec NNN AC-N` (enforced by `packages/core/src/spec-harness.test.ts`).
 
 ### 2. Implement with strict Test-Driven Development
 
 All new code (features, bug fixes, and adapter changes) must follow strict TDD:
 
-1. **RED** — write a behavioral test for the new requirement first (citing
-   `AC-N` for Lane 2 work). Run it. Watch it fail for the right reason (missing
-   behavior, not a typo).
+1. **RED** — write a behavioral test for the new requirement first (titled
+   `Spec NNN AC-N: ...` for Lane 2 work). Run it. Watch it fail for the right
+   reason (missing behavior, not a typo).
 2. **GREEN** — write the minimal code to make it pass. Run it. Confirm it
    passes and nothing else broke (`npm run verify` from repo root).
 3. **REFACTOR** — clean up with tests staying green throughout.

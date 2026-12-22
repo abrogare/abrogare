@@ -928,7 +928,7 @@ export function findAntiEnrichmentGovernanceViolations(
 }
 
 describe("architecture and AI SDLC harness", () => {
-  it("AC-1: detects cross-app dependencies, cross-app imports, and core-to-app imports", () => {
+  it("Spec 001 AC-1: detects cross-app dependencies, cross-app imports, and core-to-app imports", () => {
     const workspaces: WorkspaceInfo[] = [
       { dir: "packages/core", name: "@abrogare/core", deps: ["@abrogare/web"] },
       { dir: "apps/cli", name: "@abrogare/cli", deps: ["@abrogare/core", "@abrogare/web"] },
@@ -975,7 +975,7 @@ describe("architecture and AI SDLC harness", () => {
     ]);
   });
 
-  it("AC-1: enforces strict workspace layering across the live repository", () => {
+  it("Spec 001 AC-1: enforces strict workspace layering across the live repository", () => {
     const workspaces = discoverWorkspaces(REPO_ROOT);
     expect(workspaces.map((ws) => ws.dir)).toEqual(["packages/core", "apps/web"]);
 
@@ -985,7 +985,7 @@ describe("architecture and AI SDLC harness", () => {
     expect(violations, violations.join("\n")).toEqual([]);
   });
 
-  it("AC-2: detects missing or comment-only Rslint configs and enforces live Rslint isolation", () => {
+  it("Spec 001 AC-2: detects missing or comment-only Rslint configs and enforces live Rslint isolation", () => {
     expect(hasSharedRslintImport("// rslint.shared.ts\nexport default [];")).toBe(false);
     expect(
       hasSharedRslintImport('import { sharedRslintConfig } from "../../rslint.shared.ts";\nexport default sharedRslintConfig;'),
@@ -1004,7 +1004,7 @@ describe("architecture and AI SDLC harness", () => {
     expect(liveViolations, liveViolations.join("\n")).toEqual([]);
   });
 
-  it("AC-3: detects workspaces omitted or only commented in CI and enforces live CI workspace parity", () => {
+  it("Spec 001 AC-3: detects workspaces omitted or only commented in CI and enforces live CI workspace parity", () => {
     const syntheticCi = [
       "jobs:",
       "  core:",
@@ -1043,7 +1043,7 @@ describe("architecture and AI SDLC harness", () => {
     expect(hasRootVerifyCiStep(ciYaml)).toBe(true);
   });
 
-  it("AC-4: extracts repo-relative doc paths, ignores placeholders, and validates live governance docs", () => {
+  it("Spec 001 AC-4: extracts repo-relative doc paths, ignores placeholders, and validates live governance docs", () => {
     const sample = [
       "See `docs/AI_SDLC.md` and `specs/_templates/change.md#verification`.",
       "Placeholders like `specs/<NNN>-<slug>.md`, `specs/NNN-foo.md`, `apps/*`, `packages/core/src/...test.ts` are skipped.",
@@ -1063,7 +1063,7 @@ describe("architecture and AI SDLC harness", () => {
     expect(liveViolations, liveViolations.join("\n")).toEqual([]);
   });
 
-  it("AC-8: exposes a single root `npm run verify` script covering build, lint, typecheck, test, and frontend syntax", () => {
+  it("Spec 001 AC-8: exposes a single root `npm run verify` script covering build, lint, typecheck, test, and frontend syntax", () => {
     const rootPkg = JSON.parse(
       readFileSync(resolve(REPO_ROOT, "package.json"), "utf8"),
     ) as { scripts?: Record<string, string> };
@@ -1078,7 +1078,7 @@ describe("architecture and AI SDLC harness", () => {
     }
   });
 
-  it("AC-9: enforces anti-bot dependency bans, clean dist/ builds, and CI frontend syntax parity", () => {
+  it("Spec 001 AC-9, Spec 012 AC-8: enforces anti-bot dependency bans, clean dist/ builds, and CI frontend syntax parity", () => {
     expect(
       findBannedAntiBotDependencies([
         { relPath: "packages/core/package.json", deps: ["@2captcha/captcha-solver"] },
@@ -1117,7 +1117,7 @@ describe("architecture and AI SDLC harness", () => {
     expect(hasCiFrontendSyntaxCheck(ciYaml)).toBe(true);
   });
 
-  it("AC-10: ships structured Stage-0 AI SDLC GitHub Issue intake templates with lane classification and PII warnings", () => {
+  it("Spec 001 AC-10: ships structured Stage-0 AI SDLC GitHub Issue intake templates with lane classification and PII warnings", () => {
     const configPath = resolve(REPO_ROOT, ".github/ISSUE_TEMPLATE/config.yml");
     const featurePath = resolve(REPO_ROOT, ".github/ISSUE_TEMPLATE/feature.yml");
     const bugPath = resolve(REPO_ROOT, ".github/ISSUE_TEMPLATE/bug.yml");
@@ -1140,7 +1140,7 @@ describe("architecture and AI SDLC harness", () => {
     }
   });
 
-  it("AC-11 (Spec 011 AC-6): enforces anti-enrichment choke-points, SEARCH_FIELDS_ALLOWLIST, and zero-telemetry network egress allowlist", () => {
+  it("Spec 011 AC-6, Spec 027 AC-1: enforces anti-enrichment choke-points, SEARCH_FIELDS_ALLOWLIST, and zero-telemetry network egress allowlist", () => {
     const syntheticViolations = findAntiEnrichmentGovernanceViolations([
       {
         relPath: "apps/web/src/rogue.ts",

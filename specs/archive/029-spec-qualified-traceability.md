@@ -1,7 +1,7 @@
 ---
 id: "029"
 title: "Spec-Qualified Acceptance-Test Traceability"
-status: approved
+status: implemented
 lane: full
 created: "2026-12-22"
 updated: "2026-12-22"
@@ -31,7 +31,7 @@ pr: ""
 
 ## Acceptance Criteria
 
-- **AC-1:** WHEN a spec has `status: implemented`, THE SYSTEM SHALL require every test file mapped to `AC-N` to contain at least one running test whose full title (its `describe` titles plus its own) cites `Spec <id>` followed by `AC-N`.
+- **AC-1:** WHEN a spec has `status: implemented`, THE SYSTEM SHALL require every test file mapped to `AC-N` to contain at least one running test whose full title (its `describe` titles plus its own) cites `Spec <id>` followed by `AC-N`. A `describe` title that lists several criteria SHALL set only the spec, so each of its tests must name its own criterion.
 - **AC-2:** IF the only matching title belongs to a test that does not reliably run (deleted, commented out, `skip`, `todo`, `fails`, `skipIf`, `runIf`, registered inside a condition or an uncalled function, inside a skipped `describe`, given an empty `each` table, or missing a callback), THEN THE SYSTEM SHALL fail and name the spec, criterion, and test file.
 - **AC-3:** IF a title cites `AC-N` for a different spec, or cites `AC-N` with no spec, THEN THE SYSTEM SHALL NOT count it toward this spec's criterion.
 - **AC-4:** IF a mapped path is outside what Vitest collects (`packages/*/src/**/*.test.ts` and `apps/*/src/**/*.test.ts`), THEN THE SYSTEM SHALL fail.
@@ -44,7 +44,7 @@ pr: ""
 - **Pre-conditions:** Mapped test files are TypeScript that the bundled parser accepts.
 - **Post-conditions:** This spec replaces the citation rule in Spec 001 AC-7. The rest of Spec 001 still applies.
 - **Failure cases:** A file that does not parse fails the harness. Titles that are not literals, templates, or joined literals count as citing nothing. Aliased test functions (`const live = it`) are not recognized, so they count as absent.
-- **Known limit:** A test that returns early at run time, or has no assertions, still counts as running.
+- **Known limits:** A test that returns early at run time, has no assertions, or uses an `each` table that is empty only at run time still counts as running. When several tests cite one criterion, deleting one of them passes.
 
 ## Open Questions
 

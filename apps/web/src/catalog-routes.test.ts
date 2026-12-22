@@ -95,7 +95,7 @@ describe("Two-Tier Broker Catalog Web API (Spec 005 AC-4, AC-5, AC-6, AC-7)", ()
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it("AC-5: fails closed with 423 when locked and returns merged Tier A + Tier B + custom directory when unlocked", async () => {
+  it("Spec 005 AC-5, Spec 013 AC-7: fails closed with 423 when locked and returns merged Tier A + Tier B + custom directory when unlocked", async () => {
     const app = buildServer();
 
     const locked = await app.request("/api/brokers/directory");

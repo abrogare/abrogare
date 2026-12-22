@@ -44,7 +44,7 @@ const SYNTHETIC_CPPA_CSV_HEADER = [
 ].join(",");
 
 describe("Two-Tier Broker Catalog (Spec 005)", () => {
-  it("AC-1: loads and validates the bundled multi-state Tier B catalog (all 625 CalPrivacy + TX SOS + OR DFR entries) with disclosures, metrics, and Tier A cross-links", () => {
+  it("Spec 005 AC-1, Spec 013 AC-1: loads and validates the bundled multi-state Tier B catalog (all 625 CalPrivacy + TX SOS + OR DFR entries) with disclosures, metrics, and Tier A cross-links", () => {
     clearBundledTierBCatalogCache();
     const catalog = loadBundledTierBCatalog();
 

@@ -76,7 +76,7 @@ Always obey these rules; never weaken or bypass them:
    `.github/pull_request_template.md`, wait for all 5 CI jobs, and leave PRs
    open for maintainer squash-merge unless explicitly told to merge.
 3. **Follow strict TDD (`RED` → `GREEN` → `REFACTOR`):** Write a failing
-   behavioral test first (citing `AC-N` for Lane 2 work), verify it fails for
+   behavioral test first (titled `Spec NNN AC-N: ...` for Lane 2 work), verify it fails for
    the right reason, implement the minimal fix, and refactor while green. Never
    use source-string checks in place of real behavioral tests. Inject zero-delay
    `BrokerThrottler` (`packages/core/src/brokers/throttler.ts`) in unrelated
@@ -99,7 +99,7 @@ Always obey these rules; never weaken or bypass them:
    recent CVEs before pinning. Never claim a clean install without a real fresh
    `rm -rf node_modules` + `npm ci` (or `npm install` when changing deps).
 6. **Close the loop and compound:** Before merge, archive any Lane 2 spec from
-   `specs/` to `specs/archive/` with `status: implemented` and verified `AC-N`
+   `specs/` to `specs/archive/` with `status: implemented` and verified `Spec NNN AC-N`
    test mappings (`packages/core/src/spec-harness.test.ts`), sync canonical
    `docs/`, and turn recurring bug classes into deterministic tests rather than
    longer prose.
