@@ -175,8 +175,14 @@ export function renderReleaseNotes({ version, dateIso, commits, catalogReport, p
     "- Multi-arch GHCR images (`ghcr.io/abrogare/abrogare:v" +
       version +
       "`) are signed with keyless Sigstore Cosign and attested with SLSA Build Provenance + CycloneDX SBOM.",
+    "- Desktop in-app updates (`latest.json`) are verified with Tauri Ed25519 minisign signatures.",
     "- Release source archive and `SHA256SUMS.txt` are signed with keyless Sigstore Cosign (`SHA256SUMS.txt.sigstore.json`) and accompanied by SLSA provenance (`*.intoto.jsonl`).",
     "- Zero telemetry, zero central PII server, zero paid CAPTCHA APIs.",
+    "",
+    "### Code signing policy",
+    "- Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(Windows Authenticode enrollment in progress)*.",
+    "- **Committers and reviewers:** [abrogare organization members](https://github.com/orgs/abrogare/people) · **Approvers:** [abrogare organization owners](https://github.com/orgs/abrogare/people?query=role%3Aowner).",
+    "- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Full policy: [SECURITY.md#code-signing-policy](https://github.com/abrogare/abrogare/blob/main/SECURITY.md#code-signing-policy).",
     "",
   );
 
