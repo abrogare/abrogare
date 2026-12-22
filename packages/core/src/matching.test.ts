@@ -344,6 +344,28 @@ describe("scoreCandidate", () => {
     expect(duplicateSingleRelative.score).toBeLessThan(MATCH_CONFIDENCE_THRESHOLD);
   });
 
+  it.each([
+    { name: "city", location: { observedCity: "Seattle" } },
+    { name: "state", location: { observedState: "WA" } },
+    { name: "ZIP", location: { observedZip: "98101" } },
+  ])("NEVER counts zero overlapping relatives as a match, keeping a same-name stranger with the same $name below 60%", ({ location }) => {
+    const stranger = scoreCandidate(
+      {
+        candidateId: "rel-zero-overlap",
+        observedName: "John Smith",
+        observedRelatives: ["Unrelated Person", "Another Stranger"],
+        ...location,
+      },
+      fullProfile,
+    );
+    expect(stranger.matchedFields).not.toContain("relatives");
+    expect(stranger.signals.find((signal) => signal.field === "relatives")).toMatchObject({
+      matched: false,
+      weight: 0.1,
+    });
+    expect(stranger.score).toBeLessThan(MATCH_CONFIDENCE_THRESHOLD);
+  });
+
   it("NEVER lets another household member's own listing clear 60% even when address, phone, and relatives all match", () => {
     const profileWithRelatives: PiiProfile = {
       ...fullProfile,
