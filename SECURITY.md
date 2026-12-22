@@ -90,4 +90,25 @@ gh attestation verify abrogare-v0.1.0-source.tar.gz --owner abrogare
 sha256sum -c SHA256SUMS.txt
 ```
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(Windows Authenticode certificate enrollment in progress; once active, official Windows installers built from GitHub Actions releases are signed via SignPath Foundation, alongside Tauri Ed25519 minisign updater signatures, keyless Sigstore Cosign bundles, and SLSA Build Provenance attestations)*.
+
+### Team roles
+
+- **Committers and reviewers:** [abrogare organization members](https://github.com/orgs/abrogare/people)
+- **Approvers:** [abrogare organization owners](https://github.com/orgs/abrogare/people?query=role%3Aowner)
+
+All repository maintainers and signing approvers enforce multi-factor authentication on GitHub and SignPath.io, and only official artifacts built by automated GitHub Actions workflows from this repository are eligible for signing.
+
+### Privacy policy
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+Specifically, Abrogare has **zero telemetry**, **zero analytics**, **zero crash reporting**, and **zero central Abrogare servers**. Outbound network connections occur exclusively when explicitly configured or initiated by the user:
+- Broker search, verification, and opt-out requests to public data-broker websites or official state registries (user-triggered or via the user's opt-in local re-check schedule).
+- Deletion request emails and reply checks via the user's own configured TLS SMTP/IMAPS mail server.
+- Optional end-to-end encrypted vault backups to the user's own configured WebDAV or S3-compatible storage.
+- Explicit user-initiated update checks against `github.com/abrogare/abrogare` and `api.github.com` when the user clicks **Check for Updates**.
+
 See [`docs/ASSURANCE_CASE.md`](./docs/ASSURANCE_CASE.md) for Abrogare's structured security assurance case and [`docs/OPENSSF_COMPLIANCE.md`](./docs/OPENSSF_COMPLIANCE.md) for the full OpenSSF Best Practices & OSPS Baseline compliance matrix.

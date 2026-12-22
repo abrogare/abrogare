@@ -132,6 +132,16 @@ apps/web        — Hono 5 local/LAN HTTPS Web UI (vault unlock, Privacy Command
 
 ---
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(Windows Authenticode enrollment in progress; official releases also ship Tauri Ed25519 minisign updater signatures, keyless Sigstore Cosign bundles, and SLSA Build Provenance attestations)*.
+
+- **Committers and reviewers:** [abrogare organization members](https://github.com/orgs/abrogare/people)
+- **Approvers:** [abrogare organization owners](https://github.com/orgs/abrogare/people?query=role%3Aowner)
+- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+Full details and verification commands: [SECURITY.md#code-signing-policy](./SECURITY.md#code-signing-policy).
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for the GitHub Flow workflow, strict TDD requirements, risk-tiered Spec-Driven Development (`docs/AI_SDLC.md`), and verification gates.
