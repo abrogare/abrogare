@@ -71,9 +71,10 @@ export const BrokerEmailRequestSchema = z.object({
    */
   observedTarget: z
     .object({
-      candidateId: z.string().max(160).optional(),
-      profileUrl: z.string().max(512).optional(),
-      observedName: z.string().max(160).optional(),
+      // Same limits as PendingMatchCandidateSchema, so any listing under review can be recorded.
+      candidateId: z.string().max(200).optional(),
+      profileUrl: z.string().max(1024).optional(),
+      observedName: z.string().max(200).optional(),
       observedCity: z.string().max(120).optional(),
       observedState: z.string().max(40).optional(),
     })

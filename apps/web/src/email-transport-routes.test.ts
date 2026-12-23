@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { LocalEncryptedFileStore, type BrokerAdapter } from "@abrogare/core";
@@ -8,6 +8,9 @@ import { withCookieJar } from "./test-cookie-jar.js";
 
 const buildServer: typeof rawBuildServer = (options) => withCookieJar(rawBuildServer(options));
 const ORIGIN = "http://127.0.0.1:4173";
+
+// Every vault load and save derives a key, so these tests can pass 5 seconds on a busy machine.
+vi.setConfig({ testTimeout: 20_000 });
 
 const SEATTLE_LISTING = {
   candidateId: "cand-1",
@@ -169,7 +172,12 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
       const household = await new LocalEncryptedFileStore(storePath, "test-pass").load();
       return household.people[0]?.brokerRunHistory.spokeo?.emailRequest;
     };
-    return { sendSmtpEmailFn, post, storedRequest };
+    const dashboardDueAt = async () => {
+      const res = await authed(app, `/api/people/${personId}/dashboard`);
+      const rows = (await res.json()) as Array<{ brokerId: string; slaDueAt: string | null }>;
+      return rows.find((row) => row.brokerId === "spokeo")?.slaDueAt;
+    };
+    return { app, personId, sendSmtpEmailFn, post, storedRequest, dashboardDueAt };
   }
 
   it("Spec 028 AC-5: an old California listing is drafted, sent, and recorded under general US terms", async () => {
@@ -238,7 +246,7 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
   });
 
   it("Spec 028 AC-6: marking a final notice sent by hand records the law that notice used", async () => {
-    const { post, storedRequest } = await setupOldCaliforniaListing();
+    const { post, storedRequest, dashboardDueAt } = await setupOldCaliforniaListing();
     await post("email-status", {
       action: "mark_sent",
       referenceId: "req-0a1b2c3d",
@@ -253,10 +261,94 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
       action: "mark_final_notice_sent",
       jurisdictionId: ` ${draft.jurisdictionId.toUpperCase()}`,
     });
-    expect(await storedRequest()).toMatchObject({
-      state: "final_notice_sent",
-      jurisdictionId: "us-general",
+    const stored = await storedRequest();
+    expect(stored).toMatchObject({ state: "final_notice_sent", jurisdictionId: "us-general" });
+    // The scheduler reads the same date, so a stale one would queue a second final notice.
+    expect(await dashboardDueAt()).toBe(stored!.dueAt);
+  });
+
+  it("Spec 028 AC-6: marking a reminder sent by hand keeps the request's original dates and listing", async () => {
+    const { post, storedRequest } = await setupOldCaliforniaListing();
+    await post("email-send", { kind: "initial", candidateId: "cand-1" });
+    const original = await storedRequest();
+    expect(original?.sentAt).toBe("2026-12-15T12:00:00.000Z");
+
+    const draftRes = await post("email-draft", { kind: "overdue_reminder" });
+    const { draft } = (await draftRes.json()) as { draft: { referenceId: string; jurisdictionId: string } };
+    await post("email-status", {
+      action: "mark_sent",
+      referenceId: draft.referenceId,
+      jurisdictionId: draft.jurisdictionId,
     });
+    const { ref, sentAt, dueAt, observedTarget } = original!;
+    expect(await storedRequest()).toMatchObject({ ref, sentAt, dueAt, observedTarget });
+
+    // A new reference is a new request, with its own deadline.
+    await post("email-status", { action: "mark_sent", referenceId: "req-99999999", candidateId: "cand-1" });
+    expect(Date.parse((await storedRequest())!.dueAt)).toBeGreaterThan(Date.parse(dueAt));
+  });
+
+  it.each([
+    ["its deadline has passed", { dueAt: "2026-12-14T00:00:00.000Z" }],
+    ["the broker said it was done", { state: "done_claimed" }],
+  ])("Spec 028 AC-6: an initial letter starts a new request once %s", async (_reason, ended) => {
+    const { post, storedRequest } = await setupOldCaliforniaListing();
+    await post("email-send", { kind: "initial", candidateId: "cand-1" });
+    const store = new LocalEncryptedFileStore(storePath, "test-pass");
+    const endRequest = async () => {
+      const household = await store.load();
+      const request = household.people[0]!.brokerRunHistory.spokeo!.emailRequest!;
+      Object.assign(request, { sentAt: "2026-11-01T00:00:00.000Z", refusalCount: 1 }, ended);
+      await store.save(household);
+      return request.ref;
+    };
+
+    // Kept dates would make the new letter overdue at once and queue a final notice.
+    const firstRef = await endRequest();
+    await post("email-send", { kind: "initial", candidateId: "cand-1" });
+    const resent = (await storedRequest())!;
+    expect(resent).toMatchObject({ state: "sent", sentAt: "2026-12-15T12:00:00.000Z", refusalCount: 0 });
+    expect(resent.ref).not.toBe(firstRef);
+    expect(Date.parse(resent.dueAt)).toBeGreaterThan(Date.parse(resent.sentAt));
+
+    const secondRef = await endRequest();
+    const draftRes = await post("email-draft", { kind: "initial", candidateId: "cand-1" });
+    expect(((await draftRes.json()) as { draft: { referenceId: string } }).draft.referenceId).not.toBe(secondRef);
+  });
+
+  it("Spec 028 AC-6: an older spelling of the same law keeps the due date", async () => {
+    const { post, storedRequest } = await setupOldCaliforniaListing();
+    await post("email-send", { kind: "initial", candidateId: "cand-1", jurisdictionId: "us-or" });
+    const store = new LocalEncryptedFileStore(storePath, "test-pass");
+    const household = await store.load();
+    const request = household.people[0]!.brokerRunHistory.spokeo!.emailRequest!;
+    Object.assign(request, { jurisdictionId: " US-OR ", dueAt: "2027-02-01T00:00:00.000Z" });
+    await store.save(household);
+
+    await post("email-send", { kind: "overdue_reminder" });
+    expect(await storedRequest()).toMatchObject({
+      jurisdictionId: "us-or",
+      dueAt: "2027-02-01T00:00:00.000Z",
+    });
+  });
+
+  it("says a letter was sent when the vault cannot be saved afterwards, so it is not sent twice", async () => {
+    const { app, personId, sendSmtpEmailFn } = await setupOldCaliforniaListing();
+    sendSmtpEmailFn.mockImplementationOnce(async () => {
+      rmSync(storePath);
+      mkdirSync(storePath);
+      return {
+        messageId: "<unsaved@example.com>",
+        acceptedAt: "2026-12-15T12:00:00.000Z",
+        serverResponse: "250 OK",
+      };
+    });
+    const res = await authed(app, `/api/people/${personId}/brokers/spokeo/email-send`, {
+      method: "POST",
+      body: JSON.stringify({ kind: "initial", candidateId: "cand-1" }),
+    });
+    expect(res.status).toBe(500);
+    expect(((await res.json()) as { error: string }).error).toMatch(/was sent.*Do not send it again/);
   });
 
   it("masks SMTP/IMAP passwords in GET/PUT /api/settings and tests via /api/settings/test-email", async () => {

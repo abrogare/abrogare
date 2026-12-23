@@ -4,6 +4,7 @@ import {
   RelationshipEdgeSchema,
   HouseholdSchema,
   RelationshipType,
+  PendingMatchCandidateSchema,
   BrokerEmailRequestSchema,
 } from "./types.js";
 
@@ -84,6 +85,21 @@ describe("PersonRecordSchema", () => {
       refusalCount: 0,
       lastUpdatedAt: "2026-09-09T00:00:00.000Z",
     });
+  });
+
+  it("can record any listing it can hold for review", () => {
+    // A listing that fits one limit but not the other would be sent and then never recorded.
+    const { candidateId, profileUrl, observedName, observedCity, observedState } =
+      PendingMatchCandidateSchema.parse({
+        candidateId: "c".repeat(200),
+        profileUrl: "u".repeat(1024),
+        observedName: "n".repeat(200),
+        observedCity: "t".repeat(120),
+        observedState: "s".repeat(40),
+        score: 1,
+      });
+    const observedTarget = { candidateId, profileUrl, observedName, observedCity, observedState };
+    expect(BrokerEmailRequestSchema.shape.observedTarget.parse(observedTarget)).toEqual(observedTarget);
   });
 
   it("rejects an invalid broker email request ref", () => {

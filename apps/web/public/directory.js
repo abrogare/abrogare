@@ -638,6 +638,7 @@ export function initDirectoryView(deps) {
     emailSubtitle.textContent = `${item.complianceEmail} (${item.tier === "custom" ? "Custom Broker" : `California Registry #${item.cppaBrokerId || ""}`})`;
     emailAckInput.checked = false;
     emailKindSelect.value = item.emailRequest ? "overdue_reminder" : "initial";
+    emailJurisdictionSelect.value = "";
     emailErrorEl.hidden = true;
     emailPreviewWrap.hidden = true;
 
@@ -676,6 +677,9 @@ export function initDirectoryView(deps) {
     const personId = getCurrentPersonId();
     if (!item || !personId) return;
 
+    // Remove the old letter first, so it can't be sent while the new one loads or if it is refused.
+    state.activeDraftResponse = null;
+    emailPreviewWrap.hidden = true;
     emailErrorEl.hidden = true;
     emailGenerateBtn.disabled = true;
     try {
@@ -694,7 +698,8 @@ export function initDirectoryView(deps) {
           body: JSON.stringify(body),
         },
       );
-      state.activeDraftResponse = data;
+      if (state.activeEmailBroker !== item) return;
+      state.activeDraftResponse = { ...data, kind };
       const { draft, emailTransport, existingEmailRequest } = data;
 
       emailSubjectInput.value = draft.subject || "";
@@ -754,12 +759,14 @@ export function initDirectoryView(deps) {
     emailErrorEl.hidden = true;
     emailSendSmtpBtn.disabled = true;
     try {
+      // Send what the preview shows, even if the menus have changed since.
       const body = {
-        kind: emailKindSelect.value,
+        kind: state.activeDraftResponse.kind,
+        jurisdictionId: draft.jurisdictionId,
+        referenceId: draft.referenceId,
         acknowledgeNonPublicBroker: emailAckInput.checked,
         expectedComplianceEmail: draft.to,
       };
-      if (emailJurisdictionSelect.value) body.jurisdictionId = emailJurisdictionSelect.value;
       await api(
         `/api/people/${encodeURIComponent(personId)}/brokers/${encodeURIComponent(item.brokerId)}/email-send`,
         { method: "POST", body: JSON.stringify(body) },
@@ -787,7 +794,7 @@ export function initDirectoryView(deps) {
         {
           method: "POST",
           body: JSON.stringify({
-            action: "mark_sent",
+            action: state.activeDraftResponse.kind === "final_notice" ? "mark_final_notice_sent" : "mark_sent",
             referenceId: draft.referenceId,
             jurisdictionId: draft.jurisdictionId,
           }),

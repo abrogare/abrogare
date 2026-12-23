@@ -1975,6 +1975,7 @@ async function sendDraftViaSmtp() {
     `Send this privacy-minimized removal email now over TLS SMTP?\n\nTo: ${activeEmailDraft.to}${aliasNote}\nSubject: ${activeEmailDraft.subject}`,
   );
   if (!ok) return;
+  const sentDraft = activeEmailDraft;
   emailSendInFlight = true;
   renderReviewModal();
   try {
@@ -1984,12 +1985,16 @@ async function sendDraftViaSmtp() {
         kind: activeEmailDraftKind || "initial",
         ...(activeEmailDraftCandidateId ? { candidateId: activeEmailDraftCandidateId } : {}),
         jurisdictionId: activeEmailDraft.jurisdictionId,
+        referenceId: activeEmailDraft.referenceId,
       }),
     });
     emailSendInFlight = false;
-    activeEmailDraft = null;
-    activeEmailDraftKind = null;
-    activeEmailDraftCandidateId = null;
+    // A letter drafted while this one was sending stays open.
+    if (activeEmailDraft === sentDraft) {
+      activeEmailDraft = null;
+      activeEmailDraftKind = null;
+      activeEmailDraftCandidateId = null;
+    }
     showToast(`Removal email sent via SMTP (${result.sent && result.sent.replyAlias ? result.sent.replyAlias : "TLS"}).`);
     await refreshDashboard();
     renderReviewModal();
@@ -2716,6 +2721,7 @@ function renderEmailSection(row, person) {
           referenceId: draft.referenceId,
           responseDeadlineDays: draft.responseDeadlineDays,
           jurisdictionId: draft.jurisdictionId,
+          ...(activeEmailDraftCandidateId ? { candidateId: activeEmailDraftCandidateId } : {}),
         }, "Email request marked sent.");
       }
     });

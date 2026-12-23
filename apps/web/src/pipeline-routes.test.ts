@@ -2,7 +2,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { LocalEncryptedFileStore, getJurisdiction, type PersonRecord } from "@abrogare/core";
+import {
+  LocalEncryptedFileStore,
+  getJurisdiction,
+  type BrokerEmailRequest,
+  type PersonRecord,
+} from "@abrogare/core";
 import { buildServer } from "./server.js";
 
 const PASSPHRASE = "test-passphrase-spec023-pipeline-99";
@@ -560,6 +565,79 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       expect(request.observedTarget).toMatchObject(listing);
       expect(sent[1]).toContain(getJurisdiction("us-ca")!.regulatorUrl);
       expect(sent[1]).toContain("Fresno, CA");
+    }, 20_000);
+
+    /** Runs the worker's initial email for one saved Fresno listing, with an optional earlier request. */
+    async function runInitialEmail(profileUrl: string, emailRequest?: BrokerEmailRequest) {
+      const { post, sent } = await startWorker((person) => {
+        Object.assign(person.addresses[0]!, { city: "Fresno", state: "CA", zip: "93701" });
+        person.brokerRunHistory = {
+          spokeo: {
+            lastRunAt: "2026-12-19T10:00:00.000Z",
+            lastStatus: "found",
+            ...(emailRequest ? { emailRequest } : {}),
+            pendingMatches: {
+              capturedAt: "2026-12-19T10:00:00.000Z",
+              candidates: [
+                {
+                  ...listing,
+                  profileUrl,
+                  observedRelatives: [],
+                  priorAddresses: [],
+                  score: 0.94,
+                  matchedFields: ["name", "city", "state"],
+                  signals: [],
+                },
+              ],
+            },
+          },
+        };
+      });
+      const run = await post(`/api/people/${PERSON_ID}/pipeline/run`, {
+        mode: "autonomous",
+        brokerIds: ["spokeo"],
+      });
+      expect(run.status).toBe(202);
+      await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 8000 });
+      const store = new LocalEncryptedFileStore(storePath, PASSPHRASE);
+      return vi.waitFor(
+        async () => {
+          const request = (await store.load()).people[0]?.brokerRunHistory.spokeo?.emailRequest;
+          expect(request?.messageId).toBeTruthy();
+          return request!;
+        },
+        { timeout: 8000, interval: 250 },
+      );
+    }
+
+    it("records the letter when the listing has a long profile URL", async () => {
+      const profileUrl = `${listing.profileUrl}?ref=${"x".repeat(600)}`;
+      expect((await runInitialEmail(profileUrl)).observedTarget?.profileUrl).toBe(profileUrl);
+    }, 20_000);
+
+    const daysFromNow = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString();
+    const earlierRequest = (dueInDays: number): BrokerEmailRequest => ({
+      ref: "req-0a1b2c3d",
+      state: "sent",
+      sentAt: daysFromNow(dueInDays - 45),
+      dueAt: daysFromNow(dueInDays),
+      refusalCount: 1,
+      lastUpdatedAt: daysFromNow(dueInDays - 45),
+      jurisdictionId: "us-ca",
+    });
+
+    it("Spec 028 AC-6: a worker resend continues a request that is still open", async () => {
+      const earlier = earlierRequest(20);
+      const { ref, sentAt, dueAt, refusalCount } = earlier;
+      const stored = await runInitialEmail(listing.profileUrl, earlier);
+      expect(stored).toMatchObject({ ref, sentAt, dueAt, refusalCount });
+    }, 20_000);
+
+    it("Spec 028 AC-6: a worker resend after the deadline starts a new request", async () => {
+      const stored = await runInitialEmail(listing.profileUrl, earlierRequest(-1));
+      expect(stored.ref).not.toBe("req-0a1b2c3d");
+      expect(stored.refusalCount).toBe(0);
+      expect(Date.parse(stored.dueAt)).toBeGreaterThan(Date.now());
     }, 20_000);
 
     it("Spec 028 AC-6: keeps the recorded law when an older request has no saved listing", async () => {
