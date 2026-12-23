@@ -223,4 +223,155 @@ describe("Spec 020: Web UI Email Setup UX (AC-5, AC-6)", () => {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     }
   }, 45_000);
+
+  it("Spec 028 AC-7: SMTP sends the law shown in the preview, and an inferred law never carries to another listing", async () => {
+    const executablePath = resolveE2eBrowserExecutable();
+    expect(executablePath, "Chromium binary must be available for Playwright UI E2E").toBeTruthy();
+
+    const listing = (candidateId: string, city: string, state: string) => ({
+      candidateId,
+      profileUrl: `https://www.spokeo.com/Riley-Synthetic/${candidateId}`,
+      observedName: "Riley Synthetic",
+      observedCity: city,
+      observedState: state,
+      score: 0.85,
+      matchedFields: ["name", "city", "state"],
+      signals: [],
+    });
+    const address = (city: string, state: string, zip: string) => ({
+      street: "1 Example St",
+      city,
+      state,
+      zip,
+      country: "US",
+    });
+    await new LocalEncryptedFileStore(storePath, PASS).save({
+      people: [
+        {
+          id: "55555555-5555-4555-8555-555555555555",
+          firstName: "Riley",
+          lastName: "Synthetic",
+          formerNames: [],
+          dateOfBirth: "1990-01-01",
+          addresses: [
+            address("Seattle", "WA", "98101"),
+            address("Portland", "OR", "97201"),
+            address("Fresno", "CA", "93701"),
+          ],
+          emails: ["riley@example.com"],
+          phones: [],
+          brokerRunHistory: {
+            spokeo: {
+              lastRunAt: "2026-12-18T12:00:00.000Z",
+              lastStatus: "found",
+              pendingMatches: {
+                capturedAt: "2026-12-18T12:00:00.000Z",
+                candidates: [listing("cand-or", "Portland", "OR"), listing("cand-ca", "Fresno", "CA")],
+              },
+            },
+          },
+          dismissedCandidates: [],
+        },
+      ],
+      relationships: [],
+      settings: {
+        builtinSolverEnabled: false,
+        emailTransport: {
+          smtpHost: "smtp.example.com",
+          smtpPort: 465,
+          smtpSecurity: "tls",
+          username: "optout@example.com",
+          fromAddress: "optout@example.com",
+          password: "test-pw",
+          aliasStrategy: "symbolic_subaddress",
+          maxEmailsPerDay: 15,
+        },
+      },
+    });
+
+    const sendSmtpEmailFn = vi.fn().mockResolvedValue({
+      messageId: "<ui-law@example.com>",
+      acceptedAt: "2026-12-23T12:00:00.000Z",
+      serverResponse: "250 OK",
+    });
+    const server = start(0, { sendSmtpEmailFn, enableBackgroundWorker: false }, "127.0.0.1");
+    await new Promise<void>((resolveListen) => {
+      if (server.listening) resolveListen();
+      else server.once("listening", () => resolveListen());
+    });
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath,
+      args: process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : [],
+    });
+
+    try {
+      const page = await browser.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      page.on("dialog", (dialog) => void dialog.accept());
+      const draftRequests: Array<{ candidateId?: string; jurisdictionId?: string }> = [];
+      let holdDrafts = Promise.resolve();
+      await page.route("**/email-draft", async (route) => {
+        draftRequests.push(route.request().postDataJSON());
+        await holdDrafts;
+        await route.continue();
+      });
+
+      await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+      await page.fill("#passphrase-input", PASS);
+      await page.click("#unlock-submit-button");
+      await page.waitForSelector("#overview-screen:not([hidden])", { timeout: 15_000 });
+      await page.click('[data-nav="brokers"]');
+      await page.click('[data-review-broker="spokeo"]');
+      await page.waitForSelector("#review-modal-backdrop:not([hidden])");
+
+      const letter = page.locator("#email-deletion-section .email-draft-body");
+      const law = page.locator("#email-deletion-section select");
+      const send = page.locator("#email-deletion-section button", { hasText: "Send via SMTP" });
+      const draftButtons = page.locator("#review-modal-body button", { hasText: "Draft Deletion Email" });
+      const oregonLaw = "Oregon Consumer Privacy Act";
+      const generalLaw = "Broker privacy policy";
+
+      await draftButtons.nth(0).click();
+      await letter.filter({ hasText: /Riley-Synthetic\/cand-/ }).waitFor();
+      await draftButtons.nth(1).click();
+      await expect.poll(() => draftRequests.length).toBe(2);
+      expect(draftRequests.map((request) => request.candidateId).sort()).toEqual(["cand-ca", "cand-or"]);
+      expect(draftRequests.map((request) => request.jurisdictionId)).toEqual([undefined, undefined]);
+      await letter
+        .filter({ hasText: draftRequests[1]!.candidateId === "cand-or" ? oregonLaw : generalLaw })
+        .waitFor();
+
+      // A refused choice leaves no older letter behind to send by mistake.
+      await law.selectOption("us-ca");
+      await expect.poll(() => draftRequests.length).toBe(3);
+      await expect.poll(() => letter.count()).toBe(0);
+      expect(await send.count()).toBe(0);
+
+      await law.selectOption("us-general");
+      await letter.filter({ hasText: generalLaw }).waitFor();
+
+      // Nothing can be sent while the letter for a new choice is still loading.
+      let release = () => {};
+      holdDrafts = new Promise((resolve) => (release = resolve));
+      await law.selectOption("us-or");
+      await expect.poll(() => draftRequests.length).toBe(5);
+      expect(await send.count()).toBe(0);
+      release();
+      await letter.filter({ hasText: oregonLaw }).waitFor();
+      await send.click();
+      // Wait for the saved result: cleanup deletes the store, and the server is still writing until then.
+      await page.getByText("Removal email sent via SMTP").first().waitFor();
+      expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(sendSmtpEmailFn.mock.calls)).toContain(oregonLaw);
+      const [saved] = (await new LocalEncryptedFileStore(storePath, PASS).load()).people;
+      expect(saved?.brokerRunHistory.spokeo?.emailRequest?.jurisdictionId).toBe("us-or");
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+  }, 45_000);
 });

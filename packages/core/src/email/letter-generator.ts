@@ -376,6 +376,7 @@ function authorizationFraming(
   person: PiiProfile,
   role: AuthorizationRole | undefined,
   writtenPermissionOnFile: boolean | undefined,
+  jurisdictionId: string,
   displayNameOverride?: string,
   allowVaultNameFallback = true,
 ): {
@@ -398,8 +399,9 @@ function authorizationFraming(
   if (role === "authorized_adult") {
     const subjectRef = name || "the individual referenced in the listing below";
     const followUpRef = name || "the individual referenced below";
+    const permissionRule = jurisdictionId === "us-ca" ? " under applicable law, such as 11 CCR § 7063" : "";
     const permissionClause = writtenPermissionOnFile
-      ? " with signed written permission on file (available upon request under applicable law, such as 11 CCR § 7063)"
+      ? ` with signed written permission on file (available upon request${permissionRule})`
       : " with their permission (direct confirmation or signed permission can be provided upon request)";
     return {
       initialClause: `as an authorized agent on behalf of ${subjectRef}${permissionClause}, `,
@@ -545,6 +547,7 @@ export function draftRemovalEmail(input: DraftRemovalEmailInput): EmailLetterDra
     input.person,
     input.authorizationRole,
     input.writtenPermissionOnFile,
+    jurisdiction.id,
     target.displayName,
     false,
   );
@@ -655,6 +658,7 @@ export function draftRegistryDeletionEmail(
     input.person,
     input.authorizationRole,
     input.writtenPermissionOnFile,
+    jurisdiction.id,
   );
   const sensitivePi = buildSensitivePiClause(jurisdiction.id, input.person, input.brokerDisclosures);
   const subject = `Data Deletion and Do-Not-Sell/Share Request [${referenceId}]`;
@@ -759,6 +763,7 @@ export function draftFollowUpEmail(input: DraftFollowUpEmailInput): EmailLetterD
     input.person,
     input.authorizationRole,
     input.writtenPermissionOnFile,
+    jurisdiction.id,
     observedTarget?.displayName,
     !isTierA,
   );

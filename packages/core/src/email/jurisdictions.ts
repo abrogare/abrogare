@@ -332,8 +332,10 @@ function isCanada(country: string): boolean {
   return country === "ca" || country === "canada";
 }
 
-function isUnitedStates(country: string): boolean {
-  return country === "us" || country === "usa" || country === "united states";
+const US_COUNTRY_NAMES = new Set(["us", "usa", "united states", "united states of america"]);
+
+export function isUnitedStates(country: string): boolean {
+  return US_COUNTRY_NAMES.has(normalize(country));
 }
 
 /** Return all registered jurisdiction options in stable display order. */

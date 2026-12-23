@@ -1159,7 +1159,7 @@ function isCaliforniaPerson(person) {
   const primary = Array.isArray(person.addresses) ? person.addresses[0] : null;
   if (!primary) return false;
   const country = String(primary.country || "").trim().toUpperCase();
-  if (country && country !== "US" && country !== "USA" && country !== "UNITED STATES") {
+  if (country && !["US", "USA", "UNITED STATES", "UNITED STATES OF AMERICA"].includes(country)) {
     return false;
   }
   const st = String(primary.state || "").trim().toUpperCase();
@@ -1899,6 +1899,10 @@ async function requestEmailDraft(kind, candidateId = null) {
   const requestJurisdictionId = selectedEmailJurisdictionId;
   const seq = ++emailDraftRequestSeq;
   emailDraftInFlight = true;
+  // Drop the old letter now, so it can't be sent while its replacement loads or if that fails.
+  activeEmailDraft = null;
+  activeEmailDraftKind = kind;
+  activeEmailDraftCandidateId = candidateId;
   renderReviewModal();
   try {
     const response = await api(`/api/people/${personId}/brokers/${brokerId}/email-draft`, {
@@ -1912,11 +1916,8 @@ async function requestEmailDraft(kind, candidateId = null) {
     if (seq !== emailDraftRequestSeq || activeReviewBrokerId !== brokerId || currentPersonId !== personId) return;
     emailDraftInFlight = false;
     activeEmailDraft = response.draft;
-    activeEmailDraftKind = kind;
-    activeEmailDraftCandidateId = candidateId;
     activeEmailTransportMeta = response.emailTransport || null;
     activeEmailClassification = null;
-    selectedEmailJurisdictionId = response.draft.jurisdictionId || selectedEmailJurisdictionId;
     renderReviewModal();
     const section = reviewModalBody.querySelector("#email-deletion-section");
     if (section) section.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1982,7 +1983,7 @@ async function sendDraftViaSmtp() {
       body: JSON.stringify({
         kind: activeEmailDraftKind || "initial",
         ...(activeEmailDraftCandidateId ? { candidateId: activeEmailDraftCandidateId } : {}),
-        ...(selectedEmailJurisdictionId ? { jurisdictionId: selectedEmailJurisdictionId } : {}),
+        jurisdictionId: activeEmailDraft.jurisdictionId,
       }),
     });
     emailSendInFlight = false;
@@ -2224,7 +2225,10 @@ function renderEmailSection(row, person) {
   jurisdictionSelect.setAttribute("aria-label", "Privacy-law jurisdiction");
   const automatic = document.createElement("option");
   automatic.value = "";
-  automatic.textContent = "Auto-detect from address";
+  automatic.textContent =
+    activeEmailDraft && !selectedEmailJurisdictionId
+      ? `Auto-detected: ${activeEmailDraft.jurisdictionLabel} — ${activeEmailDraft.statuteName}`
+      : "Auto-detect";
   jurisdictionSelect.appendChild(automatic);
   for (const jurisdiction of emailJurisdictions) {
     const option = document.createElement("option");
@@ -2241,23 +2245,10 @@ function renderEmailSection(row, person) {
   jurisdictionSelect.value = selectedEmailJurisdictionId;
   jurisdictionSelect.addEventListener("change", () => {
     selectedEmailJurisdictionId = jurisdictionSelect.value;
-    if (activeEmailDraft && activeEmailDraftKind) {
+    if (activeEmailDraftKind) {
       void requestEmailDraft(activeEmailDraftKind, activeEmailDraftCandidateId);
     }
   });
-  if (activeEmailDraft && activeEmailDraftKind) {
-    queueMicrotask(() => {
-      const refreshedSelect = reviewModalBody.querySelector("#email-deletion-section select");
-      if (!refreshedSelect || !activeEmailDraft) return;
-      if (!selectedEmailJurisdictionId && activeEmailDraft.jurisdictionId) {
-        selectedEmailJurisdictionId = activeEmailDraft.jurisdictionId;
-      }
-      if (refreshedSelect.value !== selectedEmailJurisdictionId) {
-        refreshedSelect.value = selectedEmailJurisdictionId;
-        void requestEmailDraft(activeEmailDraftKind, activeEmailDraftCandidateId);
-      }
-    });
-  }
   jurisdictionField.appendChild(jurisdictionSelect);
   section.appendChild(jurisdictionField);
 
@@ -2503,10 +2494,10 @@ function renderEmailSection(row, person) {
     section.appendChild(cascadeStatusEl);
 
     if (emailRequest.refusalCount >= 2 || ["final_notice_sent", "escalated"].includes(emailRequest.state)) {
-      const regulator = (activeEmailDraft && activeEmailDraft.regulatorName)
-        || (emailJurisdictions.find((entry) => entry.id === selectedEmailJurisdictionId) || {}).regulatorName;
-      const regulatorUrl = safeHttpsUrl(activeEmailDraft && activeEmailDraft.regulatorUrl)
-        || safeHttpsUrl((emailJurisdictions.find((entry) => entry.id === selectedEmailJurisdictionId) || {}).regulatorUrl);
+      const lawId = selectedEmailJurisdictionId || emailRequest.jurisdictionId;
+      const regulatorSource = activeEmailDraft || emailJurisdictions.find((entry) => entry.id === lawId) || {};
+      const regulator = regulatorSource.regulatorName;
+      const regulatorUrl = safeHttpsUrl(regulatorSource.regulatorUrl);
       const escalation = makeCallout("Regulator Escalation", `${regulator || "Your privacy regulator"} may be an escalation option. Confirm the applicable requirements before filing.`, "danger");
       if (regulatorUrl) {
         const link = document.createElement("a");
@@ -2715,7 +2706,10 @@ function renderEmailSection(row, person) {
         : "Mark as Sent";
     markSent.addEventListener("click", () => {
       if (isFinal) {
-        void updateEmailStatus({ action: "mark_final_notice_sent" }, "Final notice marked sent.");
+        void updateEmailStatus({
+          action: "mark_final_notice_sent",
+          jurisdictionId: draft.jurisdictionId,
+        }, "Final notice marked sent.");
       } else {
         void updateEmailStatus({
           action: "mark_sent",

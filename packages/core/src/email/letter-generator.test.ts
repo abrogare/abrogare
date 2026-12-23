@@ -606,6 +606,47 @@ describe("letter generator", () => {
       },
     );
 
+    it("cites California's signed-permission rule only for a California resident", () => {
+      const agent = { authorizationRole: "authorized_adult", writtenPermissionOnFile: true } as const;
+      const removal = draftRemovalEmail(
+        removalInput({ person, match: californiaListing, jurisdictionId: undefined, ...agent }),
+      );
+      const registry = draftRegistryDeletionEmail({
+        brokerId: "example-broker",
+        brokerName: "Example Broker",
+        complianceEmail: "privacy@example.com",
+        person,
+        acknowledgeNonPublicBroker: true,
+        ...agent,
+      });
+      for (const draft of [removal, registry]) {
+        expect(draft.jurisdictionId).toBe("us-general");
+        expect(draft.body).toContain("signed written permission on file");
+        expect(draft.body).not.toMatch(/California|CCR|Cal\. Civ\. Code|1798\./);
+      }
+
+      const resident = draftRemovalEmail(
+        removalInput({ match: californiaListing, jurisdictionId: undefined, ...agent }),
+      );
+      expect(resident.body).toContain("11 CCR § 7063");
+    });
+
+    it.each(["US", "usa", " United States ", "United States of America"])(
+      "treats a California address with country %j as a California resident",
+      (country) => {
+        const resident = {
+          ...californiaPerson,
+          addresses: [{ ...californiaPerson.addresses[0]!, country }],
+        };
+        for (const jurisdictionId of [undefined, "us-ca"]) {
+          expect(
+            draftRemovalEmail(removalInput({ person: resident, match: californiaListing, jurisdictionId }))
+              .jurisdictionId,
+          ).toBe("us-ca");
+        }
+      },
+    );
+
     it("still cites California law when the member lives in California", () => {
       const removal = draftRemovalEmail(
         removalInput({ match: californiaListing, jurisdictionId: undefined }),

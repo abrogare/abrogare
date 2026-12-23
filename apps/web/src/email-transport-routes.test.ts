@@ -105,7 +105,10 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
     return created.id;
   }
 
-  it("Spec 028 AC-5: an old California listing gets one consistent general US request from draft to send to record", async () => {
+  const CALIFORNIA_LAW = /California Consumer|Delete Act|Cal\. Civ\. Code|CCR/;
+
+  /** A Washington member whose only listing is an old California address. */
+  async function setupOldCaliforniaListing() {
     const sendSmtpEmailFn = vi.fn().mockResolvedValue({
       messageId: "<req-old-ca@example.com>",
       acceptedAt: "2026-12-15T12:00:00.000Z",
@@ -154,42 +157,106 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
       },
       { timeout: 10_000 },
     );
-    const post = (route: string, body: object) =>
-      authed(app, `/api/people/${personId}/brokers/spokeo/${route}`, {
+    const post = async (route: string, body: object) => {
+      const res = await authed(app, `/api/people/${personId}/brokers/spokeo/${route}`, {
         method: "POST",
         body: JSON.stringify(body),
       });
-    const recordedJurisdiction = async () => {
+      expect(res.status).toBe(200);
+      return res;
+    };
+    const storedRequest = async () => {
       const household = await new LocalEncryptedFileStore(storePath, "test-pass").load();
-      return household.people[0]?.brokerRunHistory.spokeo?.emailRequest?.jurisdictionId;
+      return household.people[0]?.brokerRunHistory.spokeo?.emailRequest;
     };
+    return { sendSmtpEmailFn, post, storedRequest };
+  }
 
+  it("Spec 028 AC-5: an old California listing is drafted, sent, and recorded under general US terms", async () => {
+    const { sendSmtpEmailFn, post, storedRequest } = await setupOldCaliforniaListing();
     const draftRes = await post("email-draft", { kind: "initial", candidateId: "cand-1" });
-    expect(draftRes.status).toBe(200);
-    const { draft } = (await draftRes.json()) as {
-      draft: { jurisdictionId: string; body: string; referenceId: string };
-    };
+    const { draft } = (await draftRes.json()) as { draft: { jurisdictionId: string; body: string } };
     expect(draft.jurisdictionId).toBe("us-general");
-    expect(draft.body).not.toMatch(/California Consumer|Delete Act|Cal\. Civ\. Code/);
+    expect(draft.body).not.toMatch(CALIFORNIA_LAW);
 
-    // The UI records a manually sent letter, or sends it, with the draft's own jurisdiction.
-    const markRes = await post("email-status", {
-      action: "mark_sent",
-      referenceId: draft.referenceId,
-      candidateId: "cand-1",
-    });
-    expect(markRes.status).toBe(200);
-    expect(await recordedJurisdiction()).toBe("us-general");
-
-    const sendRes = await post("email-send", {
+    await post("email-send", {
       kind: "initial",
       candidateId: "cand-1",
       jurisdictionId: draft.jurisdictionId,
     });
-    expect(sendRes.status).toBe(200);
     expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
-    expect(JSON.stringify(sendSmtpEmailFn.mock.calls)).not.toMatch(/California Consumer|Delete Act|Cal\. Civ\. Code/);
-    expect(await recordedJurisdiction()).toBe("us-general");
+    expect(JSON.stringify(sendSmtpEmailFn.mock.calls)).not.toMatch(CALIFORNIA_LAW);
+    expect((await storedRequest())?.jurisdictionId).toBe("us-general");
+  });
+
+  it.each([
+    ["email-send", { kind: "initial", candidateId: "cand-1" }],
+    ["email-status", { action: "mark_sent", referenceId: "req-0a1b2c3d", candidateId: "cand-1" }],
+  ])("Spec 028 AC-5: %s records general US terms when no law is chosen", async (route, body) => {
+    const { post, storedRequest } = await setupOldCaliforniaListing();
+    await post(route, body);
+    expect((await storedRequest())?.jurisdictionId).toBe("us-general");
+  });
+
+  it.each([
+    ["a reminder with no law chosen", { kind: "overdue_reminder" }],
+    ["a resend under general US terms", { kind: "initial", candidateId: "cand-1", jurisdictionId: "us-general" }],
+  ])("Spec 028 AC-6: %s moves a request stored under California law to general US terms", async (_name, body) => {
+    const { sendSmtpEmailFn, post, storedRequest } = await setupOldCaliforniaListing();
+    await post("email-status", {
+      action: "mark_sent",
+      referenceId: "req-0a1b2c3d",
+      candidateId: "cand-1",
+      jurisdictionId: "us-ca",
+    });
+    expect((await storedRequest())?.jurisdictionId).toBe("us-ca");
+
+    await post("email-send", body);
+    expect(JSON.stringify(sendSmtpEmailFn.mock.calls)).not.toMatch(CALIFORNIA_LAW);
+    const stored = await storedRequest();
+    expect(stored?.jurisdictionId).toBe("us-general");
+    expect(Date.parse(stored!.dueAt) - Date.parse(stored!.sentAt)).toBe(30 * 86_400_000);
+  });
+
+  it("Spec 028 AC-6: a follow-up with no law chosen keeps the law its request was sent under", async () => {
+    const { sendSmtpEmailFn, post, storedRequest } = await setupOldCaliforniaListing();
+    await post("email-status", {
+      action: "mark_sent",
+      referenceId: "req-0a1b2c3d",
+      candidateId: "cand-1",
+      jurisdictionId: "us-or",
+    });
+    const original = await storedRequest();
+
+    const draftRes = await post("email-draft", { kind: "overdue_reminder" });
+    const { draft } = (await draftRes.json()) as { draft: { jurisdictionId: string } };
+    expect(draft.jurisdictionId).toBe("us-or");
+
+    await post("email-send", { kind: "overdue_reminder" });
+    expect(JSON.stringify(sendSmtpEmailFn.mock.calls)).toContain("Oregon Consumer Privacy Act");
+    expect(await storedRequest()).toMatchObject({ jurisdictionId: "us-or", dueAt: original!.dueAt });
+  });
+
+  it("Spec 028 AC-6: marking a final notice sent by hand records the law that notice used", async () => {
+    const { post, storedRequest } = await setupOldCaliforniaListing();
+    await post("email-status", {
+      action: "mark_sent",
+      referenceId: "req-0a1b2c3d",
+      candidateId: "cand-1",
+      jurisdictionId: "us-ca",
+    });
+    const draftRes = await post("email-draft", { kind: "final_notice" });
+    const { draft } = (await draftRes.json()) as { draft: { jurisdictionId: string } };
+    expect(draft.jurisdictionId).toBe("us-general");
+
+    await post("email-status", {
+      action: "mark_final_notice_sent",
+      jurisdictionId: ` ${draft.jurisdictionId.toUpperCase()}`,
+    });
+    expect(await storedRequest()).toMatchObject({
+      state: "final_notice_sent",
+      jurisdictionId: "us-general",
+    });
   });
 
   it("masks SMTP/IMAP passwords in GET/PUT /api/settings and tests via /api/settings/test-email", async () => {

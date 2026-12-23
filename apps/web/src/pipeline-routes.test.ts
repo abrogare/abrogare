@@ -1,8 +1,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { LocalEncryptedFileStore } from "@abrogare/core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { LocalEncryptedFileStore, getJurisdiction, type PersonRecord } from "@abrogare/core";
 import { buildServer } from "./server.js";
 
 const PASSPHRASE = "test-passphrase-spec023-pipeline-99";
@@ -461,4 +461,163 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
     });
     expect(lockRes.status).toBe(200);
   }, 15_000);
+
+  describe("worker follow-ups match the request on record", () => {
+    const listing = {
+      candidateId: "cand-ca",
+      profileUrl: "https://www.spokeo.com/Morgan-Pipeline/California/Fresno/p123",
+      observedName: "Morgan Pipeline",
+      observedCity: "Fresno",
+      observedState: "CA",
+    };
+
+    async function startWorker(changePerson: (person: PersonRecord) => void) {
+      const store = new LocalEncryptedFileStore(storePath, PASSPHRASE);
+      const seeded = await store.load();
+      changePerson(seeded.people[0]!);
+      seeded.settings = {
+        builtinSolverEnabled: false,
+        emailTransport: {
+          smtpHost: "smtp.example.com",
+          smtpPort: 465,
+          smtpSecurity: "tls",
+          username: "optout@example.com",
+          fromAddress: "optout@example.com",
+          password: "test-pw",
+          aliasStrategy: "symbolic_subaddress",
+          maxEmailsPerDay: 15,
+        },
+      };
+      await store.save(seeded);
+
+      const sent: string[] = [];
+      const app = buildServer({
+        enableBackgroundWorker: true,
+        backgroundWorkerPollIntervalMs: 250,
+        sendSmtpEmailFn: async (_cfg, message) => {
+          sent.push(JSON.stringify(message));
+          return {
+            messageId: `<worker-msg-${sent.length}@example.com>`,
+            acceptedAt: new Date().toISOString(),
+            serverResponse: "250 OK",
+          };
+        },
+        onRegisterCleanup: (fn) => cleanups.push(fn),
+      });
+      const cookie = await unlockSession(app);
+      const post = (path: string, body: object) =>
+        app.request(path, {
+          method: "POST",
+          headers: { "content-type": "application/json", cookie, origin: "http://127.0.0.1:4173" },
+          body: JSON.stringify(body),
+        });
+      const sendFinalNotice = async () => {
+        const res = await post("/api/engine/jobs", {
+          personId: PERSON_ID,
+          brokerId: "spokeo",
+          jobType: "email_follow_up",
+          approvalPolicy: "auto",
+          payload: { kind: "final_notice" },
+        });
+        expect(res.status).toBe(201);
+        return vi.waitFor(
+          async () => {
+            const request = (await store.load()).people[0]?.brokerRunHistory.spokeo?.emailRequest;
+            expect(request?.state).toBe("final_notice_sent");
+            return request!;
+          },
+          { timeout: 8000, interval: 250 },
+        );
+      };
+      return { app, cookie, post, sent, sendFinalNotice };
+    }
+
+    it("Spec 028 AC-6: keeps California law in a California resident's final notice", async () => {
+      const { post, sent, sendFinalNotice } = await startWorker((person) => {
+        Object.assign(person.addresses[0]!, { city: "Fresno", state: "CA", zip: "93701" });
+        person.brokerRunHistory = {
+          spokeo: {
+            lastRunAt: "2026-12-19T10:00:00.000Z",
+            lastStatus: "found",
+            pendingMatches: {
+              capturedAt: "2026-12-19T10:00:00.000Z",
+              candidates: [
+                { ...listing, score: 0.94, matchedFields: ["name", "city", "state"], signals: [] },
+              ],
+            },
+          },
+        };
+      });
+      const run = await post(`/api/people/${PERSON_ID}/pipeline/run`, {
+        mode: "autonomous",
+        brokerIds: ["spokeo"],
+      });
+      expect(run.status).toBe(202);
+      await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 8000 });
+
+      const request = await sendFinalNotice();
+      expect(request.jurisdictionId).toBe("us-ca");
+      expect(request.observedTarget).toMatchObject(listing);
+      expect(sent[1]).toContain(getJurisdiction("us-ca")!.regulatorUrl);
+      expect(sent[1]).toContain("Fresno, CA");
+    }, 20_000);
+
+    it("Spec 028 AC-6: keeps the recorded law when an older request has no saved listing", async () => {
+      const { sent, sendFinalNotice } = await startWorker((person) => {
+        Object.assign(person.addresses[0]!, { city: "Fresno", state: "CA", zip: "93701" });
+        person.brokerRunHistory = {
+          spokeo: {
+            lastRunAt: "2026-12-01T00:00:00.000Z",
+            lastStatus: "submitted",
+            emailRequest: {
+              ref: "req-0a1b2c3d",
+              state: "sent",
+              sentAt: "2026-12-01T00:00:00.000Z",
+              dueAt: "2027-01-22T00:00:00.000Z",
+              refusalCount: 0,
+              lastUpdatedAt: "2026-12-01T00:00:00.000Z",
+              transport: "smtp",
+              jurisdictionId: "us-ca",
+            },
+          },
+        };
+      });
+
+      const request = await sendFinalNotice();
+      expect(sent[0]).toContain(getJurisdiction("us-ca")!.regulatorUrl);
+      expect(request).toMatchObject({ jurisdictionId: "us-ca", dueAt: "2027-01-22T00:00:00.000Z" });
+    }, 20_000);
+
+    it("Spec 028 AC-6: moves a former resident's request from California law to general US terms", async () => {
+      const { app, cookie, sent, sendFinalNotice } = await startWorker((person) => {
+        person.brokerRunHistory = {
+          spokeo: {
+            lastRunAt: "2026-12-01T00:00:00.000Z",
+            lastStatus: "submitted",
+            emailRequest: {
+              ref: "req-0a1b2c3d",
+              state: "sent",
+              sentAt: "2026-12-01T00:00:00.000Z",
+              dueAt: "2027-01-15T00:00:00.000Z",
+              refusalCount: 0,
+              lastUpdatedAt: "2026-12-01T00:00:00.000Z",
+              transport: "smtp",
+              jurisdictionId: "us-ca",
+              observedTarget: listing,
+            },
+          },
+        };
+      });
+
+      const request = await sendFinalNotice();
+      expect(sent[0]).toContain(getJurisdiction("us-general")!.regulatorUrl);
+      expect(request.jurisdictionId).toBe("us-general");
+      expect(request.dueAt).toBe("2026-12-31T00:00:00.000Z");
+      await vi.waitFor(async () => {
+        const res = await app.request(`/api/people/${PERSON_ID}/dashboard`, { headers: { cookie } });
+        const rows = (await res.json()) as Array<{ brokerId: string; slaDueAt: string | null }>;
+        expect(rows.find((row) => row.brokerId === "spokeo")?.slaDueAt).toBe("2026-12-31T00:00:00.000Z");
+      });
+    }, 20_000);
+  });
 });

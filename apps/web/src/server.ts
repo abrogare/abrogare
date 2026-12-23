@@ -49,6 +49,7 @@ import {
   computeStatutoryDeadlines,
   getActiveDropCycleDays,
   isCaliforniaResident,
+  followUpJurisdictionId,
   limitCaliforniaToResidents,
   generateAuthorizedAgentPermissionLetter,
   buildRegulatorComplaintPacket,
@@ -102,6 +103,7 @@ import {
   scoreCandidate,
   personToPiiProfile,
   type BrokerEmailRequest,
+  type EmailLetterDraft,
   type BrokerThrottleSettingsPatch,
   type SchedulerSettingsPatch,
   type EmailRequestState,
@@ -360,6 +362,21 @@ function formatZodError(err: { issues: Array<{ path?: unknown[]; message?: strin
       return `${path}${issue.message ?? "Invalid input"}`;
     })
     .join("; ");
+}
+
+/** The law and due date to store after a send, matching the letter that went out. */
+function sentLawRecord(
+  draft: Pick<EmailLetterDraft, "jurisdictionId" | "responseDeadlineDays">,
+  sentAt: string,
+  existing?: BrokerEmailRequest,
+): { jurisdictionId: string; dueAt: string } {
+  const { jurisdictionId } = draft;
+  if (existing?.jurisdictionId === jurisdictionId) return { jurisdictionId, dueAt: existing.dueAt };
+  const requestedAt = Date.parse(existing?.sentAt ?? sentAt);
+  return {
+    jurisdictionId,
+    dueAt: new Date(requestedAt + draft.responseDeadlineDays * 86_400_000).toISOString(),
+  };
 }
 
 async function defaultWithBrowserPage<T>(
@@ -876,21 +893,25 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             now: new Date(now()),
             sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail,
           });
-          const dueAt = new Date(
-            Date.parse(sent.sentAt) + draft.responseDeadlineDays * 86_400_000,
-          ).toISOString();
+          const law = sentLawRecord(draft, sent.sentAt);
           await withStoreWriteLock(() =>
             saveBrokerEmailRequest(ctx.store, person.id, adapter.brokerId, {
               ref: draft.referenceId,
               state: "sent",
               sentAt: sent.sentAt,
-              dueAt,
               refusalCount: 0,
               lastUpdatedAt: sent.sentAt,
               transport: "smtp",
               messageId: sent.messageId,
               replyAlias: sent.replyAlias,
-              jurisdictionId: draft.jurisdictionId,
+              ...law,
+              observedTarget: {
+                candidateId: candidate.candidateId,
+                profileUrl: candidate.profileUrl,
+                observedName: candidate.observedName,
+                observedCity: candidate.observedCity,
+                observedState: candidate.observedState,
+              },
             }),
           );
           return {
@@ -899,7 +920,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             body: draft.body,
             recipient: draft.to,
             messageId: sent.messageId,
-            slaDueAt: dueAt,
+            slaDueAt: law.dueAt,
           };
         },
         executeEmailFollowUp: async (person, household, adapter, kind) => {
@@ -952,6 +973,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             observedName: existing.observedTarget?.observedName,
             observedCity: existing.observedTarget?.observedCity,
             observedState: existing.observedTarget?.observedState,
+            jurisdictionId: followUpJurisdictionId(existing, person.addresses),
             allowedProfileHosts: target.allowedProfileHosts,
             authorizationRole: person.authorizationRole,
             writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -967,9 +989,11 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             now: new Date(now()),
             sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail,
           });
+          const law = sentLawRecord(draft, sent.sentAt, existing);
           await withStoreWriteLock(() =>
             saveBrokerEmailRequest(ctx.store, person.id, adapter.brokerId, {
               ...existing,
+              ...law,
               state: kind === "final_notice" ? "final_notice_sent" : existing.state,
               lastUpdatedAt: sent.sentAt,
               messageId: sent.messageId,
@@ -981,6 +1005,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             body: draft.body,
             recipient: draft.to,
             messageId: sent.messageId,
+            slaDueAt: law.dueAt,
           };
         },
         executeImapSync: async (household) => {
@@ -4499,7 +4524,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           observedName: boundTarget?.observedName,
           observedCity: boundTarget?.observedCity,
           observedState: boundTarget?.observedState,
-          jurisdictionId: normalizedJurisdictionId,
+          jurisdictionId: normalizedJurisdictionId ?? followUpJurisdictionId(existing, person.addresses),
           allowedProfileHosts,
           authorizationRole: person.authorizationRole,
           writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -4567,6 +4592,9 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           return c.json({ error: "responseDeadlineDays must be an integer from 1 to 120." }, 400);
         }
       }
+    }
+
+    if (action === "mark_sent" || action === "mark_final_notice_sent") {
       if (body.jurisdictionId !== undefined) {
         const explicit =
           typeof body.jurisdictionId === "string" ? getJurisdiction(body.jurisdictionId) : undefined;
@@ -4714,6 +4742,9 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         const emailRequest: BrokerEmailRequest = {
           ...existing,
           state: "final_notice_sent",
+          ...(typeof body.jurisdictionId === "string"
+            ? { jurisdictionId: getJurisdiction(body.jurisdictionId)!.id }
+            : {}),
           dueAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
           lastUpdatedAt: now,
         };
@@ -4975,7 +5006,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             observedName: boundObservedTarget?.observedName,
             observedCity: boundObservedTarget?.observedCity,
             observedState: boundObservedTarget?.observedState,
-            jurisdictionId: normalizedJurisdictionId,
+            jurisdictionId: normalizedJurisdictionId ?? followUpJurisdictionId(existing, person.addresses),
             allowedProfileHosts,
             authorizationRole: person.authorizationRole,
             writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -5006,7 +5037,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         });
 
         const nowIso = sent.sentAt;
-        const dueAt = existing?.dueAt ?? new Date(Date.parse(nowIso) + draft.responseDeadlineDays * 86_400_000).toISOString();
+        const law = sentLawRecord(draft, nowIso, existing);
         const nextState: EmailRequestState =
           kind === "final_notice"
             ? "final_notice_sent"
@@ -5018,7 +5049,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           ref: draft.referenceId,
           state: nextState,
           sentAt: existing?.sentAt ?? nowIso,
-          dueAt,
+          ...law,
           ...(existing?.brokerTicketId ? { brokerTicketId: existing.brokerTicketId } : {}),
           refusalCount: existing?.refusalCount ?? 0,
           lastUpdatedAt: nowIso,
@@ -5026,7 +5057,6 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           messageId: sent.messageId,
           replyAlias: sent.replyAlias,
           ...(existing?.lastReplyMessageId ? { lastReplyMessageId: existing.lastReplyMessageId } : {}),
-          jurisdictionId: existing?.jurisdictionId ?? draft.jurisdictionId,
           ...(boundObservedTarget ? { observedTarget: boundObservedTarget } : {}),
         };
 
@@ -5053,7 +5083,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               });
               engineDb.transitionBrokerStage(person.id, brokerId, {
                 stage: kind === "final_notice" ? "escalated" : "awaiting_broker_response",
-                slaDueAt: dueAt,
+                slaDueAt: law.dueAt,
                 optOutChannel: "email",
                 at: nowIso,
                 eventType: kind === "initial" ? "email_sent" : "follow_up_sent",
