@@ -1,0 +1,15 @@
+{
+  "name": "@abrogare/domutils-compat",
+  "version": "4.1.2",
+  "description": "domutils 4.1.2 with the seven helpers cheerio 1.2.0 still imports from domutils 3",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "exports": {
+    ".": "./index.js"
+  },
+  "dependencies": {
+    "domhandler": "^5.0.3",
+    "domutils-v4": "npm:domutils@^4.1.2"
+  }
+}
