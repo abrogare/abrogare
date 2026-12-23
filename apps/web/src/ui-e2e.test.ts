@@ -472,3 +472,204 @@ describe("Spec 016b: Consumer Web UI Parity & Playwright Chromium E2E", () => {
     }
   }, 60_000);
 });
+
+// Regression for hsf_c72b992ac4fdb99decded79d: switching the dashboard person while
+// a load is in flight SHALL NOT let a stale California DROP form write one member's
+// tracking data to another member, and superseded person loads SHALL be discarded.
+describe("California DROP panel person-switch race (real Chromium)", () => {
+  const DROP_PASS = "drop-race-e2e-passphrase-2026!!";
+  const PERSON_A = "00000000-0000-4000-8000-0000000d0a01";
+  const PERSON_B = "00000000-0000-4000-8000-0000000d0b02";
+  let tempDir = "";
+  let storePath = "";
+  const originalToken = process.env.BWS_ACCESS_TOKEN;
+  const originalSecret = process.env.ABROGARE_BWS_SECRET_ID;
+  const originalStorePath = process.env.ABROGARE_WEB_STORE_PATH;
+
+  const caMember = (id: string, firstName: string, lastName: string, email: string) => ({
+    id,
+    firstName,
+    lastName,
+    formerNames: [],
+    emails: [email],
+    phones: [],
+    addresses: [{ street: "1 Synthetic Way", city: "Sacramento", state: "CA", zip: "95814", country: "US" }],
+    brokerRunHistory: {},
+    dismissedCandidates: [],
+  });
+
+  beforeEach(async () => {
+    delete process.env.BWS_ACCESS_TOKEN;
+    delete process.env.ABROGARE_BWS_SECRET_ID;
+    tempDir = await mkdtemp(join(tmpdir(), "abrogare-drop-race-e2e-"));
+    storePath = join(tempDir, "household.enc.json");
+    process.env.ABROGARE_WEB_STORE_PATH = storePath;
+    await new LocalEncryptedFileStore(storePath, DROP_PASS).save({
+      people: [
+        {
+          ...caMember(PERSON_A, "Jane", "Doe", "jane@example.com"),
+          dropTracking: {
+            submittedAt: "2026-11-01T12:00:00.000Z",
+            residencyVerified: true,
+            lastDropStatus: "record_deleted",
+            authorizedAgentDisclosed: true,
+          },
+        },
+        caMember(PERSON_B, "Zaphod", "Beeblebrox", "zaphod@example.com"),
+      ],
+      relationships: [],
+    });
+  });
+
+  afterEach(async () => {
+    if (originalToken === undefined) delete process.env.BWS_ACCESS_TOKEN;
+    else process.env.BWS_ACCESS_TOKEN = originalToken;
+    if (originalSecret === undefined) delete process.env.ABROGARE_BWS_SECRET_ID;
+    else process.env.ABROGARE_BWS_SECRET_ID = originalSecret;
+    if (originalStorePath === undefined) delete process.env.ABROGARE_WEB_STORE_PATH;
+    else process.env.ABROGARE_WEB_STORE_PATH = originalStorePath;
+    if (tempDir) await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it("never writes a stale member's DROP form to the newly selected member, and drops superseded loads", async () => {
+    const executablePath = resolveE2eBrowserExecutable();
+    expect(executablePath, "Expected Chromium/Chrome/Edge executable for real-browser E2E").toBeTruthy();
+
+    const { cert, key } = generateSelfSignedCertificate(["127.0.0.1", "localhost"]);
+    const server = start(0, {}, "127.0.0.1", {
+      enabled: true,
+      source: "self-signed",
+      cert,
+      key,
+      certPath: join(tempDir, "cert.pem"),
+      keyPath: join(tempDir, "key.pem"),
+      fingerprintSha256: "e2e-test-fingerprint",
+      sans: ["127.0.0.1", "localhost"],
+    });
+    await new Promise<void>((resolveListen) => {
+      if (server.listening) resolveListen();
+      else server.once("listening", () => resolveListen());
+    });
+    const baseUrl = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const pageErrors: string[] = [];
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+
+    try {
+      browser = await chromium.launch({
+        headless: true,
+        executablePath,
+        args: process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : [],
+      });
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      const dropWrites: { url: string; body: Record<string, unknown> }[] = [];
+      page.on("request", (req) => {
+        if (req.method() === "PUT" && req.url().includes("/drop-tracking")) {
+          dropWrites.push({ url: req.url(), body: JSON.parse(req.postData() ?? "{}") as Record<string, unknown> });
+        }
+      });
+
+      // Hold Person B's first record load open to create the in-flight window.
+      let releaseB: () => void = () => {};
+      const bGate = new Promise<void>((resolveGate) => {
+        releaseB = resolveGate;
+      });
+      let gatedOnce = false;
+      await page.route(`**/api/people/${PERSON_B}`, async (route) => {
+        if (!gatedOnce && route.request().method() === "GET") {
+          gatedOnce = true;
+          await bGate;
+        }
+        await route.continue();
+      });
+
+      await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+      await page.fill("#passphrase-input", DROP_PASS);
+      await page.click("#unlock-submit-button");
+      await page.waitForSelector("#overview-screen:not([hidden])", { timeout: 15_000 });
+      await page.click('[data-nav="brokers"]');
+      await page.waitForSelector("#dashboard-screen:not([hidden])");
+      await page.waitForFunction(() => {
+        const panel = document.getElementById("ca-drop-panel");
+        const status = document.getElementById("drop-status-select") as HTMLSelectElement | null;
+        return Boolean(panel && !panel.hidden && status?.value === "record_deleted");
+      });
+
+      // Attack trigger: switch to B while B's load is still in flight.
+      const bRequestStarted = page.waitForRequest((req) => req.url().endsWith(`/api/people/${PERSON_B}`));
+      await page.selectOption("#dashboard-person-select", PERSON_B);
+      await bRequestStarted;
+
+      // The stale A form must be invalidated, not left visible and clickable.
+      expect(await page.evaluate(() => document.getElementById("ca-drop-panel")?.hidden)).toBe(true);
+      expect(
+        await page.evaluate(() => (document.getElementById("btn-save-drop-tracking") as HTMLButtonElement).disabled),
+      ).toBe(true);
+
+      // Alternate representation: force the stale control back on and click it anyway.
+      await page.evaluate(() => {
+        const panel = document.getElementById("ca-drop-panel");
+        const btn = document.getElementById("btn-save-drop-tracking") as HTMLButtonElement;
+        if (panel) panel.hidden = false;
+        btn.disabled = false;
+        btn.click();
+      });
+      await page.waitForTimeout(300);
+      expect(dropWrites).toEqual([]);
+
+      // Out-of-order: switch back to A, then let B's superseded response land late.
+      await page.selectOption("#dashboard-person-select", PERSON_A);
+      await page.waitForFunction(() => {
+        const panel = document.getElementById("ca-drop-panel");
+        const status = document.getElementById("drop-status-select") as HTMLSelectElement | null;
+        return Boolean(panel && !panel.hidden && status?.value === "record_deleted");
+      });
+      const lateB = page.waitForResponse((res) => res.url().endsWith(`/api/people/${PERSON_B}`));
+      releaseB();
+      expect((await lateB).status()).toBe(200);
+      await page.waitForTimeout(300);
+      expect(await page.inputValue("#drop-status-select")).toBe("record_deleted");
+      expect(await page.inputValue("#dashboard-person-select")).toBe(PERSON_A);
+      expect(dropWrites).toEqual([]);
+
+      const midStore = await new LocalEncryptedFileStore(storePath, DROP_PASS).load();
+      expect(midStore.people.find((p) => p.id === PERSON_B)?.dropTracking).toBeUndefined();
+
+      // Legitimate control: B's own rendered form saves to B only.
+      await page.selectOption("#dashboard-person-select", PERSON_B);
+      await page.waitForFunction(() => {
+        const panel = document.getElementById("ca-drop-panel");
+        const status = document.getElementById("drop-status-select") as HTMLSelectElement | null;
+        const btn = document.getElementById("btn-save-drop-tracking") as HTMLButtonElement | null;
+        return Boolean(panel && !panel.hidden && status?.value === "" && btn && !btn.disabled);
+      });
+      await page.selectOption("#drop-status-select", "submitted");
+      const saved = page.waitForResponse(
+        (res) => res.request().method() === "PUT" && res.url().includes("/drop-tracking"),
+      );
+      await page.click("#btn-save-drop-tracking");
+      expect((await saved).status()).toBe(200);
+
+      expect(dropWrites).toHaveLength(1);
+      expect(dropWrites[0].url).toContain(`/api/people/${PERSON_B}/drop-tracking`);
+      expect(dropWrites[0].body.lastDropStatus).toBe("submitted");
+
+      const finalStore = await new LocalEncryptedFileStore(storePath, DROP_PASS).load();
+      const a = finalStore.people.find((p) => p.id === PERSON_A)?.dropTracking;
+      const b = finalStore.people.find((p) => p.id === PERSON_B)?.dropTracking;
+      expect(a?.lastDropStatus).toBe("record_deleted");
+      expect(a?.submittedAt).toBe("2026-11-01T12:00:00.000Z");
+      expect(b?.lastDropStatus).toBe("submitted");
+      expect(b?.residencyVerified).toBe(false);
+      expect(b?.submittedAt).toBeUndefined();
+
+      expect(pageErrors).toEqual([]);
+      await context.close();
+    } finally {
+      await browser?.close();
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+  }, 60_000);
+});
