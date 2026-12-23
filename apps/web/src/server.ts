@@ -49,6 +49,7 @@ import {
   computeStatutoryDeadlines,
   getActiveDropCycleDays,
   isCaliforniaResident,
+  limitCaliforniaToResidents,
   generateAuthorizedAgentPermissionLetter,
   buildRegulatorComplaintPacket,
   summarizeHouseholdCompliance,
@@ -4650,10 +4651,13 @@ export function buildServer(options: WebServerOptions = {}): Hono {
                 ? [{ state: observedTarget.observedState }]
                 : []
               : person.addresses;
-          const resolvedJurisdiction = resolveJurisdiction(
-            typeof body.jurisdictionId === "string" ? body.jurisdictionId : undefined,
-            jurisdictionAddresses,
-          );
+          const resolvedJurisdiction =
+            typeof body.jurisdictionId === "string"
+              ? resolveJurisdiction(body.jurisdictionId, jurisdictionAddresses)
+              : limitCaliforniaToResidents(
+                  resolveJurisdiction(undefined, jurisdictionAddresses),
+                  person.addresses,
+                );
           const responseDeadlineDays =
             typeof body.responseDeadlineDays === "number"
               ? body.responseDeadlineDays

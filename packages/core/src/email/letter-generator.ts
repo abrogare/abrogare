@@ -15,7 +15,11 @@ import type { TierBBrokerDisclosures } from "../brokers/catalog-schema.js";
 import type { PiiField, PiiProfile } from "../pii.js";
 import type { AuthorizationRole } from "../people/types.js";
 import { getJurisdiction, resolveJurisdiction, type JurisdictionInfo } from "./jurisdictions.js";
-import { extractSensitivePiCategories, isCaliforniaResident } from "./cppa-compliance.js";
+import {
+  extractSensitivePiCategories,
+  isCaliforniaResident,
+  limitCaliforniaToResidents,
+} from "./cppa-compliance.js";
 
 export const MAX_MAILTO_URL_LENGTH = 1800;
 
@@ -60,7 +64,10 @@ function resolveLetterJurisdiction(
   if (explicit?.id === "us-ca" && !isCaliforniaResident(memberAddresses)) {
     throw new CaliforniaResidencyRequiredError();
   }
-  return resolveJurisdiction(explicit?.id, inferenceAddresses);
+  return limitCaliforniaToResidents(
+    resolveJurisdiction(explicit?.id, inferenceAddresses),
+    memberAddresses,
+  );
 }
 
 export interface DraftRegistryDeletionEmailInput {
@@ -485,7 +492,9 @@ export function draftRemovalEmail(input: DraftRemovalEmailInput): EmailLetterDra
   // Anti-enrichment (Spec 011): when caller did not explicitly choose a
   // jurisdiction, infer ONLY from the broker's observedState — never from
   // vault person.addresses[0].state, which would disclose a user's current
-  // state of residence via the cited state privacy statute.
+  // state of residence via the cited state privacy statute. The one exception:
+  // a California listing cites California law only for a current resident
+  // (Spec 028 AC-4), because nobody else can claim it.
   const observedAddressesForJurisdiction = input.match.candidate.observedState?.trim()
     ? [{ state: input.match.candidate.observedState.trim(), country: "US" }]
     : [{ country: "US" }];

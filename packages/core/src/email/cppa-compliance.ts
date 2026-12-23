@@ -1,6 +1,6 @@
 import type { TierBBrokerDisclosures } from "../brokers/catalog-schema.js";
 import type { BrokerEmailRequest, EmailRequestState, Household, PersonRecord } from "../people/types.js";
-import { resolveJurisdiction, type JurisdictionInfo } from "./jurisdictions.js";
+import { getJurisdiction, resolveJurisdiction, type JurisdictionInfo } from "./jurisdictions.js";
 
 /**
  * First-class CalPrivacy / CPPA, CCPA/CPRA, and California Delete Act
@@ -47,6 +47,18 @@ export function isCaliforniaResident(
   }
   const state = primary.state?.trim().toUpperCase();
   return state === "CA" || state === "CALIFORNIA";
+}
+
+/**
+ * California deletion law covers only current residents, so an old California
+ * listing gets the general US terms when the member now lives elsewhere.
+ */
+export function limitCaliforniaToResidents(
+  inferred: JurisdictionInfo,
+  memberAddresses?: ReadonlyArray<{ state?: string; country?: string }>,
+): JurisdictionInfo {
+  if (inferred.id !== "us-ca" || isCaliforniaResident(memberAddresses)) return inferred;
+  return getJurisdiction("us-general")!;
 }
 
 /**

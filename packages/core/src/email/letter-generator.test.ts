@@ -572,4 +572,50 @@ describe("letter generator", () => {
       expect(followUp.body).toMatch(/California Consumer Privacy Act/i);
     }
   });
+
+  describe("Spec 028 AC-4: a California listing for a member who lives elsewhere", () => {
+    const californiaListing = {
+      ...makeMatch(),
+      candidate: { ...makeMatch().candidate, observedCity: "Fresno", observedState: "CA" },
+    };
+
+    it("drafts the initial request under general US terms", () => {
+      const draft = draftRemovalEmail(
+        removalInput({ person, match: californiaListing, jurisdictionId: undefined }),
+      );
+      expect(draft.jurisdictionId).toBe("us-general");
+      expect(draft.body).not.toMatch(/California|Cal\. Civ\. Code|1798\./);
+      expect(draft.body).toContain("Fresno, CA");
+    });
+
+    it.each(["refuse_id", "overdue_reminder", "final_notice"] as const)(
+      "drafts the %s follow-up under general US terms",
+      (kind) => {
+        const draft = draftFollowUpEmail(
+          followUpInput({
+            kind,
+            person,
+            jurisdictionId: undefined,
+            observedName: "Jordan Example",
+            observedCity: "Fresno",
+            observedState: "CA",
+          }),
+        );
+        expect(draft.jurisdictionId).toBe("us-general");
+        expect(draft.body).not.toMatch(/California|Cal\. Civ\. Code|1798\./);
+      },
+    );
+
+    it("still cites California law when the member lives in California", () => {
+      const removal = draftRemovalEmail(
+        removalInput({ match: californiaListing, jurisdictionId: undefined }),
+      );
+      const followUp = draftFollowUpEmail(
+        followUpInput({ jurisdictionId: undefined, observedCity: "Fresno", observedState: "CA" }),
+      );
+      expect(removal.jurisdictionId).toBe("us-ca");
+      expect(removal.body).toMatch(/1798\.99\.80/);
+      expect(followUp.jurisdictionId).toBe("us-ca");
+    });
+  });
 });

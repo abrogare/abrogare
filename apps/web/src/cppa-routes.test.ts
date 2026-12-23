@@ -513,5 +513,35 @@ describe("Spec 007 (AC-6, AC-8): First-class CPPA & California Delete Act Web AP
     const afterSend = await store.load();
     const caStored = afterSend.people.find((p) => p.id === caPerson.id);
     expect(caStored?.brokerRunHistory[sensitiveBroker.id]?.emailRequest?.jurisdictionId).toBe("us-ca");
+
+    // A California resident who picks the general US letter gets it, not the inferred California one
+    const otherBroker = loadBundledTierBCatalog().entries.find(
+      (entry) => Boolean(entry.complianceEmail) && entry.id !== sensitiveBroker.id,
+    );
+    expect(otherBroker).toBeDefined();
+    if (!otherBroker) return;
+    const generalChoice = JSON.stringify({
+      kind: "initial",
+      jurisdictionId: "us-general",
+      acknowledgeNonPublicBroker: true,
+    });
+    const generalDraftRes = await app.request(
+      `/api/people/${caPerson.id}/brokers/${otherBroker.id}/email-draft`,
+      { method: "POST", headers, body: generalChoice },
+    );
+    expect(generalDraftRes.status).toBe(200);
+    const generalDraft = (await generalDraftRes.json()) as { draft: { jurisdictionId: string } };
+    expect(generalDraft.draft.jurisdictionId).toBe("us-general");
+
+    const generalSendRes = await app.request(
+      `/api/people/${caPerson.id}/brokers/${otherBroker.id}/email-send`,
+      { method: "POST", headers, body: generalChoice },
+    );
+    expect(generalSendRes.status).toBe(200);
+    const afterGeneral = await store.load();
+    expect(
+      afterGeneral.people.find((p) => p.id === caPerson.id)?.brokerRunHistory[otherBroker.id]?.emailRequest
+        ?.jurisdictionId,
+    ).toBe("us-general");
   });
 });

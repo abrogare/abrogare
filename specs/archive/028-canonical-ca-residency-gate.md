@@ -4,7 +4,7 @@ title: "Canonical California residency gate at letter and route boundaries"
 status: implemented
 lane: full
 created: "2026-12-22"
-updated: "2026-12-22"
+updated: "2026-12-23"
 pr: ""
 ---
 
@@ -15,6 +15,8 @@ pr: ""
 - **Problem:** `POST /api/people/:id/brokers/:brokerId/email-draft` and `POST /api/people/:id/brokers/:brokerId/email-send` resolve `body.jurisdictionId` via `getJurisdiction()` (which trims and lowercases input), then check California residency against the raw `body.jurisdictionId === "us-ca"` string. A non-canonical spelling such as `"US-CA"` or `" us-ca"` resolves to California (`us-ca`) while bypassing the residency check (CWE-841). Additionally, the shared core letter builders (`draftRemovalEmail`, `draftRegistryDeletionEmail`, `draftFollowUpEmail`) accept explicit `us-ca` for non-California members without enforcing California residency.
 - **Outcome:** Explicit `jurisdictionId` input is canonicalized once via `getJurisdiction()`, California residency is enforced on the canonical `explicit.id === "us-ca"` in both web routes and inside the shared core letter-generation path (`packages/core/src/email/letter-generator.ts`), and non-California members are rejected fail-closed before any draft is generated or outbound email is queued/sent.
 
+- **Inferred California (added 2026-12-23):** When no `jurisdictionId` was supplied, the letter law came from the listing alone. A Washington member with an old California listing got, and the automated pipeline sent, a letter citing California law. The UI then sent that draft's `us-ca` back and `email-send` rejected it with 400. A California listing now gets California law only when the member currently lives there.
+
 ## Reproduction & Root Cause
 
 - **Live / fixture reproduction:** For a synthetic non-California member (e.g., Seattle, WA or Madison, WI), pass `jurisdictionId: "US-CA"` or `" us-ca"` to `draftRemovalEmail`, `draftRegistryDeletionEmail`, `draftFollowUpEmail`, `POST /api/people/:id/brokers/:brokerId/email-draft`, or `POST /api/people/:id/brokers/:brokerId/email-send`. Previously, both web routes returned 200 and generated/sent California CCPA/Delete Act text, and all three core builders accepted `"us-ca"`, `"US-CA"`, and `" us-ca"`.
@@ -23,8 +25,8 @@ pr: ""
 
 ## Non-Goals
 
-- Changing how non-explicit (inferred) jurisdictions work for Tier A anti-enrichment (`observedState` inference when `jurisdictionId` is omitted).
-- Adding residency gates to non-California jurisdictions or to historical record-keeping routes (`email-status` `mark_sent`, `complaint-packet`).
+- Changing `observedState` inference for any state other than California.
+- Adding residency gates to non-California jurisdictions or to historical record-keeping routes that name a jurisdiction explicitly (`email-status` `mark_sent`, `complaint-packet`).
 - Changing UI jurisdiction dropdown values.
 
 ## Invariants Checked
@@ -38,6 +40,12 @@ pr: ""
 - **AC-1:** WHEN a caller passes an explicit `jurisdictionId` that canonicalizes to `"us-ca"` (including `"us-ca"`, `"US-CA"`, and `" us-ca"`) to `draftRemovalEmail`, `draftRegistryDeletionEmail`, or `draftFollowUpEmail` for a member whose primary address is not in California, THE SYSTEM SHALL throw `CaliforniaResidencyRequiredError` and SHALL NOT return a letter draft.
 - **AC-2:** WHEN a client posts an explicit `jurisdictionId` that canonicalizes to `"us-ca"` (including `"us-ca"`, `"US-CA"`, and `" us-ca"`) to `POST /api/people/:id/brokers/:brokerId/email-draft` or `POST /api/people/:id/brokers/:brokerId/email-send` for a member whose primary address is not in California, THE SYSTEM SHALL reject the request with HTTP 400, SHALL NOT return a draft, and SHALL NOT invoke SMTP transport or queue/persist an outbound email request.
 - **AC-3:** WHEN a caller or API client passes `"us-ca"` (or a non-canonical spelling such as `"US-CA"` or `" us-ca"`) for an eligible California resident whose primary address is in California, THE SYSTEM SHALL normalize the jurisdiction ID to `"us-ca"` and SHALL generate the intended CCPA / Delete Act letter (including § 1798.121 Sensitive PI clauses when broker disclosures apply).
+- **AC-4:** WHEN no `jurisdictionId` is supplied and the broker listing shows California for a member whose primary address is not in California, THE SYSTEM SHALL draft initial and follow-up letters under `us-general` and SHALL NOT cite California law.
+- **AC-5:** WHEN a client drafts a letter for such a listing, THE SYSTEM SHALL accept the draft's own `jurisdictionId` on `email-send`, and SHALL record `us-general` on `email-status` `mark_sent` when `jurisdictionId` is omitted.
+
+## Accepted Trade-off
+
+- A general US letter for a California listing can hint that the member no longer lives in California. The maintainer accepted this on 2026-12-23: the alternative is claiming a legal right the member does not have. The letter still never states where the member lives now.
 
 ## Open Questions
 
@@ -50,3 +58,5 @@ pr: ""
 | AC-1 | `packages/core/src/email/letter-generator.test.ts` | Failing RED unit tests across all three core builders (`draftRemovalEmail`, `draftRegistryDeletionEmail`, `draftFollowUpEmail`) with `"us-ca"`, `"US-CA"`, and `" us-ca"` for a non-CA synthetic member |
 | AC-2 | `apps/web/src/cppa-routes.test.ts` | Failing RED HTTP route tests on `POST /email-draft` and `POST /email-send` asserting 400 rejection, no draft payload, and zero SMTP send calls / persisted requests for `"us-ca"`, `"US-CA"`, and `" us-ca"` |
 | AC-3 | `packages/core/src/email/letter-generator.test.ts`, `apps/web/src/cppa-routes.test.ts` | Positive regression tests verifying an eligible CA synthetic resident still receives `jurisdictionId: "us-ca"`, Delete Act citations, and § 1798.121 Sensitive PI clauses via core builders and web routes |
+| AC-4 | `packages/core/src/email/letter-generator.test.ts` | Failing RED unit tests on the initial letter and all three follow-up kinds, plus a California-resident control |
+| AC-5 | `apps/web/src/email-transport-routes.test.ts` | Failing RED HTTP test through search, draft, mark-sent, and SMTP send against a real encrypted store |

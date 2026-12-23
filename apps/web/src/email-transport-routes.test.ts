@@ -2,14 +2,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { BrokerAdapter } from "@abrogare/core";
+import { LocalEncryptedFileStore, type BrokerAdapter } from "@abrogare/core";
 import { buildServer as rawBuildServer } from "./server.js";
 import { withCookieJar } from "./test-cookie-jar.js";
 
 const buildServer: typeof rawBuildServer = (options) => withCookieJar(rawBuildServer(options));
 const ORIGIN = "http://127.0.0.1:4173";
 
-function buildMockBroker(): BrokerAdapter {
+const SEATTLE_LISTING = {
+  candidateId: "cand-1",
+  observedName: "Jane Doe",
+  observedCity: "Seattle",
+  observedState: "WA",
+  profileUrl: "https://www.spokeo.com/Jane-Doe/Washington/Seattle/p123",
+};
+
+function buildMockBroker(listing = SEATTLE_LISTING): BrokerAdapter {
   return {
     brokerId: "spokeo",
     brokerName: "Spokeo",
@@ -23,15 +31,7 @@ function buildMockBroker(): BrokerAdapter {
     searchFields: ["firstName", "lastName", "addresses"],
     requiredFields: ["firstName", "lastName", "emails", "addresses"],
     async search() {
-      return [
-        {
-          candidateId: "cand-1",
-          observedName: "Jane Doe",
-          observedCity: "Seattle",
-          observedState: "WA",
-          profileUrl: "https://www.spokeo.com/Jane-Doe/Washington/Seattle/p123",
-        },
-      ];
+      return [listing];
     },
     async optOut() {
       return {
@@ -80,7 +80,7 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
     });
   }
 
-  async function unlockAndSeed(app: ReturnType<typeof buildServer>) {
+  async function unlockAndSeed(app: ReturnType<typeof buildServer>, pastAddresses: object[] = []) {
     const unlockRes = await authed(app, "/api/unlock", {
       method: "POST",
       body: JSON.stringify({ passphrase: "test-pass", confirmPassphrase: "test-pass" }),
@@ -94,13 +94,103 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
         lastName: "Doe",
         emails: ["jane@example.com"],
         phones: [],
-        addresses: [{ street: "100 Main St", city: "Seattle", state: "WA", zip: "98101", country: "US" }],
+        addresses: [
+          { street: "100 Main St", city: "Seattle", state: "WA", zip: "98101", country: "US" },
+          ...pastAddresses,
+        ],
       }),
     });
     expect(personRes.status).toBe(201);
     const created = (await personRes.json()) as { id: string };
     return created.id;
   }
+
+  it("Spec 028 AC-5: an old California listing gets one consistent general US request from draft to send to record", async () => {
+    const sendSmtpEmailFn = vi.fn().mockResolvedValue({
+      messageId: "<req-old-ca@example.com>",
+      acceptedAt: "2026-12-15T12:00:00.000Z",
+      serverResponse: "250 OK",
+    });
+    const oldListing = {
+      candidateId: "cand-1",
+      observedName: "Jane Doe",
+      observedCity: "Fresno",
+      observedState: "CA",
+      profileUrl: "https://www.spokeo.com/Jane-Doe/California/Fresno/p123",
+    };
+    const app = buildServer({
+      getAdapter: (id) => (id === "spokeo" ? buildMockBroker(oldListing) : undefined),
+      withBrowserPage: async (fn) => fn({} as never),
+      sendSmtpEmailFn,
+      now: () => Date.parse("2026-12-15T12:00:00.000Z"),
+    });
+    const personId = await unlockAndSeed(app, [
+      { street: "9 Old Rd", city: "Fresno", state: "CA", zip: "93701", country: "US" },
+    ]);
+    await authed(app, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        emailTransport: {
+          smtpHost: "smtp.example.com",
+          smtpPort: 465,
+          smtpSecurity: "tls",
+          username: "optout@example.com",
+          fromAddress: "optout@example.com",
+          password: "vault-pw",
+          aliasStrategy: "symbolic_subaddress",
+          maxEmailsPerDay: 5,
+        },
+      }),
+    });
+    const runRes = await authed(app, `/api/people/${personId}/runs`, {
+      method: "POST",
+      body: JSON.stringify({ brokerIds: ["spokeo"], mode: "search-only" }),
+    });
+    const { jobId } = (await runRes.json()) as { jobId: string };
+    await vi.waitFor(
+      async () => {
+        const job = (await (await authed(app, `/api/runs/${jobId}`)).json()) as { status: string };
+        expect(job.status).toBe("completed");
+      },
+      { timeout: 10_000 },
+    );
+    const post = (route: string, body: object) =>
+      authed(app, `/api/people/${personId}/brokers/spokeo/${route}`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+    const recordedJurisdiction = async () => {
+      const household = await new LocalEncryptedFileStore(storePath, "test-pass").load();
+      return household.people[0]?.brokerRunHistory.spokeo?.emailRequest?.jurisdictionId;
+    };
+
+    const draftRes = await post("email-draft", { kind: "initial", candidateId: "cand-1" });
+    expect(draftRes.status).toBe(200);
+    const { draft } = (await draftRes.json()) as {
+      draft: { jurisdictionId: string; body: string; referenceId: string };
+    };
+    expect(draft.jurisdictionId).toBe("us-general");
+    expect(draft.body).not.toMatch(/California Consumer|Delete Act|Cal\. Civ\. Code/);
+
+    // The UI records a manually sent letter, or sends it, with the draft's own jurisdiction.
+    const markRes = await post("email-status", {
+      action: "mark_sent",
+      referenceId: draft.referenceId,
+      candidateId: "cand-1",
+    });
+    expect(markRes.status).toBe(200);
+    expect(await recordedJurisdiction()).toBe("us-general");
+
+    const sendRes = await post("email-send", {
+      kind: "initial",
+      candidateId: "cand-1",
+      jurisdictionId: draft.jurisdictionId,
+    });
+    expect(sendRes.status).toBe(200);
+    expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(sendSmtpEmailFn.mock.calls)).not.toMatch(/California Consumer|Delete Act|Cal\. Civ\. Code/);
+    expect(await recordedJurisdiction()).toBe("us-general");
+  });
 
   it("masks SMTP/IMAP passwords in GET/PUT /api/settings and tests via /api/settings/test-email", async () => {
     const testSmtpFn = vi.fn().mockResolvedValue({ ok: true as const, host: "smtp.purelymail.com", port: 465 });
