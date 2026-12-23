@@ -1986,6 +1986,7 @@ async function sendDraftViaSmtp() {
         ...(activeEmailDraftCandidateId ? { candidateId: activeEmailDraftCandidateId } : {}),
         jurisdictionId: activeEmailDraft.jurisdictionId,
         referenceId: activeEmailDraft.referenceId,
+        expectedComplianceEmail: activeEmailDraft.to,
       }),
     });
     emailSendInFlight = false;

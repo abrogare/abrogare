@@ -227,7 +227,13 @@ describe("Spec 020: Web UI Email Setup UX (AC-5, AC-6)", () => {
   }, 45_000);
 
   type LetterRoute = "email-draft" | "email-send";
-  type LetterRequest = { kind?: string; candidateId?: string; jurisdictionId?: string };
+  type LetterRequest = {
+    kind?: string;
+    candidateId?: string;
+    jurisdictionId?: string;
+    referenceId?: string;
+    expectedComplianceEmail?: string;
+  };
 
   /** Seeds a Washington member, unlocks the real UI, and records each letter it drafts or sends. */
   async function openUi(
@@ -417,6 +423,9 @@ describe("Spec 020: Web UI Email Setup UX (AC-5, AC-6)", () => {
       await send.click();
       await expect.poll(() => sends.length).toBe(1);
       expect(sends[0]).toMatchObject({ candidateId: "cand-or", jurisdictionId: "us-or" });
+      // The server refuses the send if the broker's address is no longer the one shown.
+      expect(sends[0]!.expectedComplianceEmail).toMatch(/@/);
+      expect(await section.innerText()).toContain(sends[0]!.expectedComplianceEmail);
 
       // A letter drafted during that send is still there when the send finishes.
       await buttonFor("cand-ca").click();
@@ -508,7 +517,12 @@ describe("Spec 020: Web UI Email Setup UX (AC-5, AC-6)", () => {
       await send.click();
       await page.getByText("Sent deletion email to Acme Data").first().waitFor();
       expect(sends).toHaveLength(1);
-      expect(sends[0]).toMatchObject({ kind: "overdue_reminder", jurisdictionId: "us-or" });
+      expect(sends[0]).toMatchObject({
+        kind: "overdue_reminder",
+        jurisdictionId: "us-or",
+        referenceId: original.ref,
+        expectedComplianceEmail: "privacy@acme-data.example",
+      });
       expect(JSON.stringify(sendSmtpEmailFn.mock.calls)).toContain(OREGON_LAW);
       expect(await ui.storedRequest(brokerId)).toMatchObject({
         state: "sent",
