@@ -1,6 +1,7 @@
 import { readFile, mkdir, open, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { randomBytes } from "node:crypto";
+import { setTimeout } from "node:timers/promises";
 import { HouseholdSchema, type Household } from "./types.js";
 import {
   DEFAULT_SCRYPT_PARAMS,
@@ -14,6 +15,28 @@ import {
 import type { PeopleStore } from "./store.js";
 
 const SALT_LENGTH = 16;
+
+const REPLACE_RETRY_MS = 50;
+const REPLACE_ATTEMPTS = 40;
+
+/**
+ * Renames over `target`. Windows refuses while anything has `target` open, such
+ * as another request loading the vault or an antivirus scan, so wait up to about
+ * 2 seconds. Without this, a letter could be sent but never recorded.
+ */
+async function replaceFile(source: string, target: string, assertNotAborted: () => void): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    assertNotAborted();
+    try {
+      return await rename(source, target);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code ?? "";
+      const inUse = process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(code);
+      if (!inUse || attempt === REPLACE_ATTEMPTS) throw err;
+    }
+    await setTimeout(REPLACE_RETRY_MS);
+  }
+}
 
 interface OnDiskFormat {
   /** Format/version marker for forward-compat migrations. */
@@ -104,8 +127,7 @@ export class LocalEncryptedFileStore implements PeopleStore {
       } finally {
         await handle.close();
       }
-      assertNotAborted();
-      await rename(tmpPath, this.filePath);
+      await replaceFile(tmpPath, this.filePath, assertNotAborted);
     } catch (err) {
       await unlink(tmpPath).catch(() => {});
       throw err;
