@@ -316,6 +316,61 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
     expect(((await draftRes.json()) as { draft: { referenceId: string } }).draft.referenceId).not.toBe(secondRef);
   });
 
+  it.each([
+    ["another letter was sent first", {}],
+    ["its request's deadline passed", { dueAt: "2026-12-14T00:00:00.000Z" }],
+    ["its reference belongs to another broker", { movedTo: "whitepages" }],
+  ])("Spec 028 AC-7: a preview is refused, not sent, once %s", async (reason, change) => {
+    const { app, personId, sendSmtpEmailFn, post, storedRequest } = await setupOldCaliforniaListing();
+    const letter = { kind: "initial", candidateId: "cand-1" };
+    const preview = async () => {
+      const res = await post("email-draft", letter);
+      return ((await res.json()) as { draft: { referenceId: string } }).draft.referenceId;
+    };
+    let previewRef = await preview();
+    await post("email-send", letter);
+    if (reason !== "another letter was sent first") {
+      previewRef = await preview();
+      const store = new LocalEncryptedFileStore(storePath, "test-pass");
+      const household = await store.load();
+      const history = household.people[0]!.brokerRunHistory;
+      if ("movedTo" in change) {
+        history[change.movedTo!] = history.spokeo!;
+        delete history.spokeo;
+      } else {
+        Object.assign(history.spokeo!.emailRequest!, change);
+      }
+      await store.save(household);
+    }
+    const before = await storedRequest();
+
+    for (const [route, body] of [
+      ["email-send", { ...letter, referenceId: previewRef }],
+      ...("movedTo" in change
+        ? [["email-status", { action: "mark_sent", candidateId: "cand-1", referenceId: previewRef }] as const]
+        : []),
+    ] as const) {
+      const res = await authed(app, `/api/people/${personId}/brokers/spokeo/${route}`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      expect(res.status, route).toBe(409);
+      expect(((await res.json()) as { error: string }).error).toMatch(/out of date/);
+    }
+    expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
+    expect(await storedRequest()).toEqual(before);
+  });
+
+  it("Spec 028 AC-7: a malformed preview reference is refused, not replaced", async () => {
+    const { app, personId, sendSmtpEmailFn } = await setupOldCaliforniaListing();
+    const res = await authed(app, `/api/people/${personId}/brokers/spokeo/email-send`, {
+      method: "POST",
+      body: JSON.stringify({ kind: "initial", candidateId: "cand-1", referenceId: "req-nope" }),
+    });
+    expect(res.status).toBe(400);
+    expect(sendSmtpEmailFn).not.toHaveBeenCalled();
+  });
+
   it("Spec 028 AC-6: an older spelling of the same law keeps the due date", async () => {
     const { post, storedRequest } = await setupOldCaliforniaListing();
     await post("email-send", { kind: "initial", candidateId: "cand-1", jurisdictionId: "us-or" });

@@ -366,6 +366,17 @@ function formatZodError(err: { issues: Array<{ path?: unknown[]; message?: strin
 }
 
 const EMAIL_REFERENCE_PATTERN = /^req-[0-9a-f]{8}$/;
+const EMAIL_REFERENCE_ERROR =
+  "referenceId must match req- followed by eight lowercase hexadecimal characters.";
+const OUTDATED_LETTER_ERROR =
+  "This letter is out of date because the request changed after you previewed it. Generate it again before sending.";
+
+/** Replies are matched by reference, so two requests must never share one. */
+function isEmailReferenceUsed(household: Household, reference: string): boolean {
+  return household.people.some((person) =>
+    Object.values(person.brokerRunHistory).some((entry) => entry.emailRequest?.ref === reference),
+  );
+}
 
 /**
  * The request an initial letter continues, while the broker still has time to answer it.
@@ -4597,7 +4608,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
     if (action === "mark_sent") {
       if (typeof body.referenceId !== "string" || !EMAIL_REFERENCE_PATTERN.test(body.referenceId)) {
-        return c.json({ error: "referenceId must match req- followed by eight lowercase hexadecimal characters." }, 400);
+        return c.json({ error: EMAIL_REFERENCE_ERROR }, 400);
       }
       if (body.responseDeadlineDays !== undefined) {
         if (typeof body.responseDeadlineDays !== "number" || !Number.isInteger(body.responseDeadlineDays) || body.responseDeadlineDays < 1 || body.responseDeadlineDays > 120) {
@@ -4660,6 +4671,9 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         if (action === "mark_sent") {
           // The same reference means another letter about the request already on record.
           const followUp = existing?.ref === body.referenceId ? existing : undefined;
+          if (!followUp && isEmailReferenceUsed(household, body.referenceId as string)) {
+            return c.json({ error: OUTDATED_LETTER_ERROR }, 409);
+          }
           const listingId = typeof body.candidateId === "string" ? body.candidateId.trim() : "";
           const matchedCandidate =
             target.tier === "tier_a" && (listingId || !followUp?.observedTarget)
@@ -4915,13 +4929,22 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       const allowedProfileHosts = target.allowedProfileHosts;
       const existing = person.brokerRunHistory[brokerId]?.emailRequest;
       const priorRequest = kind === "initial" ? openEmailRequest(existing, now()) : existing;
-      // A new request uses the reference from its preview, but never one from a finished request.
-      const newReference =
-        typeof body.referenceId === "string" &&
-        EMAIL_REFERENCE_PATTERN.test(body.referenceId) &&
-        body.referenceId !== existing?.ref
-          ? body.referenceId
-          : undefined;
+      const previewReference = body.referenceId;
+      if (
+        previewReference !== undefined &&
+        (typeof previewReference !== "string" || !EMAIL_REFERENCE_PATTERN.test(previewReference))
+      ) {
+        return c.json({ error: EMAIL_REFERENCE_ERROR }, 400);
+      }
+      // The worker may have sent a letter, or the deadline may have passed, since the preview.
+      if (
+        previewReference !== undefined &&
+        (priorRequest
+          ? previewReference !== priorRequest.ref
+          : isEmailReferenceUsed(household, previewReference))
+      ) {
+        return c.json({ error: OUTDATED_LETTER_ERROR }, 409);
+      }
       let replyAlias: string;
       try {
         replyAlias =
@@ -4965,7 +4988,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               person: personToPiiProfile(person, household),
               match,
               jurisdictionId: normalizedJurisdictionId,
-              referenceId: priorRequest?.ref ?? newReference,
+              referenceId: priorRequest?.ref ?? previewReference,
               allowedProfileHosts,
               authorizationRole: person.authorizationRole,
               writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -4982,7 +5005,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               acknowledgeNonPublicBroker: body.acknowledgeNonPublicBroker === true,
               cppaBrokerId: target.tierBEntry?.cppaBrokerId,
               jurisdictionId: normalizedJurisdictionId,
-              referenceId: priorRequest?.ref ?? newReference,
+              referenceId: priorRequest?.ref ?? previewReference,
               authorizationRole: person.authorizationRole,
               writtenPermissionOnFile: person.writtenPermissionOnFile,
               replyToEmail: replyAlias,
