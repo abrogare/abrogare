@@ -2,6 +2,7 @@
 
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18366/badge)](https://www.bestpractices.dev/projects/18366)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/abrogare/abrogare/badge)](https://scorecard.dev/viewer/?uri=github.com/abrogare/abrogare)
+[![Quality Gate Status](https://sonarqube.us/api/project_badges/measure?project=abrogare_abrogare&metric=alert_status)](https://sonarqube.us/summary/new_code?id=abrogare_abrogare)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](./LICENSE)
 
 **Privacy as a Right.**
