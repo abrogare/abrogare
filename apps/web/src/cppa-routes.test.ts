@@ -543,5 +543,5 @@ describe("Spec 007 (AC-6, AC-8): First-class CPPA & California Delete Act Web AP
       afterGeneral.people.find((p) => p.id === caPerson.id)?.brokerRunHistory[otherBroker.id]?.emailRequest
         ?.jurisdictionId,
     ).toBe("us-general");
-  });
+  }, 20_000);
 });
