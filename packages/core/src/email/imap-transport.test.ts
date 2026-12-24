@@ -162,6 +162,33 @@ describe("imap-transport", () => {
     });
   });
 
+  it("Spec 030 AC-1: a full search does not hide a reply that another search finds", async () => {
+    const message = (seq: number, to: string, extra: string[] = []) => ({
+      seq,
+      headers: ["From: privacy@spokeo.example", `To: ${to}`, `Message-ID: <reply-${seq}@spokeo.example>`, ...extra].join("\r\n"),
+      body: "We have deleted your listing from our database.",
+    });
+    const answersOurEmail = message(1, "other@example.com", ["In-Reply-To: <sent@example.com>"]);
+    const sentToAlias = Array.from({ length: 20 }, (_, index) => message(index + 2, "optout+spokeo@example.com"));
+    const newest = message(22, "other@example.com");
+    const { port } = await startMockImapsServer([answersOurEmail, ...sentToAlias, newest], (mail, search) => {
+      if (search.includes(" OR HEADER ")) return mail === answersOurEmail;
+      if (search.includes(" TO ")) return sentToAlias.includes(mail as (typeof sentToAlias)[number]);
+      return search.includes(" FROM ") && mail === newest;
+    });
+    const replies = await fetchBrokerRepliesViaImap(
+      { host: "127.0.0.1", port, username: "optout@example.com", password: "test-pw", tlsRejectUnauthorized: false },
+      {
+        replyAlias: "optout+spokeo@example.com",
+        referenceId: "req-aaaaaaaa",
+        sentMessageId: "<sent@example.com>",
+        brokerDomain: "spokeo.example",
+        maxMessages: 5,
+      },
+    );
+    expect(replies.map((reply) => reply.seq)).toEqual([22, 21, 20, 19, 1]);
+  });
+
   it("Spec 030 AC-7: a chosen reply is found behind more newer mail than one check reads", async () => {
     const messageAt = (seq: number) => ({
       seq,

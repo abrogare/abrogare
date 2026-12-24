@@ -534,7 +534,6 @@ export async function fetchBrokerRepliesViaImap(
   try {
     await session.command(`EXAMINE ${escapeImapQuoted(mailbox)}`, "EXAMINE");
 
-    const candidateSeqs = new Set<number>();
     const searchClauses: string[] = [];
     const dates = query.beforeDate
       ? `SINCE ${sinceToken} BEFORE ${formatImapSearchDate(query.beforeDate)}`
@@ -558,6 +557,7 @@ export async function fetchBrokerRepliesViaImap(
       searchClauses.push(dates);
     }
 
+    const found: number[][] = [];
     for (const clause of searchClauses) {
       if (query.signal?.aborted) {
         throw new ImapTransportError("IMAP reply sync aborted.");
@@ -570,15 +570,18 @@ export async function fetchBrokerRepliesViaImap(
         if (clause === threadSearch && err instanceof ImapCommandRejectedError) continue;
         throw err;
       }
-      for (const seq of parseSearchSequenceNumbers(res.raw)) {
-        candidateSeqs.add(seq);
-      }
-      if (candidateSeqs.size >= maxMessages) break;
+      found.push(parseSearchSequenceNumbers(res.raw));
     }
 
-    const sortedSeqs = Array.from(candidateSeqs)
-      .sort((a, b) => b - a)
-      .slice(0, maxMessages);
+    // The searches take turns, newest first, so a full one cannot hide what another one found.
+    const candidateSeqs = new Set<number>();
+    const mostFound = Math.max(0, ...found.map((seqs) => seqs.length));
+    for (let turn = 0; turn < mostFound; turn += 1) {
+      for (const seqs of found) {
+        if (seqs[turn] !== undefined && candidateSeqs.size < maxMessages) candidateSeqs.add(seqs[turn]);
+      }
+    }
+    const sortedSeqs = [...candidateSeqs].sort((a, b) => b - a);
 
     const replies: FetchedImapReply[] = [];
     for (const seq of sortedSeqs) {

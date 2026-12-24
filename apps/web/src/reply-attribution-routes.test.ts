@@ -6,8 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   isPossibleReply,
   LocalEncryptedFileStore,
+  mergeHouseholds,
   replyReviewId,
   type FetchedImapReply,
+  type Household,
   type NeedsYouItem,
   type PersonRecord,
 } from "@abrogare/core";
@@ -115,6 +117,15 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
       sendSmtpEmailFn: async () => {
         throw new Error("A reply sync must never send email.");
       },
+      confirmLinkClickFn: async (url) => ({
+        attempted: true,
+        confirmed: true,
+        initialUrl: url,
+        finalUrl: url,
+        finalDomainTrusted: true,
+        httpStatus: 200,
+        note: "Synthetic click",
+      }),
       onRegisterCleanup: (fn) => cleanups.push(fn),
       mcp: { enabled: true, token: MCP_TOKEN },
     });
@@ -235,6 +246,27 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
     await new Promise((resolve) => setTimeout(resolve, 1_500));
     expect(save).not.toHaveBeenCalled();
     expect(await saved()).toEqual(answered);
+  });
+
+  it("Spec 030 AC-5: a request sent during a mailbox check stops the reply from being given to someone else", async () => {
+    const initial = await store.load();
+    delete initial.people[1]!.brokerRunHistory.spokeo;
+    await store.save(initial);
+    // A request marked as sent by hand has no broker address, so only this reply fits both people.
+    mailbox = [reply({ to: "optout@example.com", date: undefined })];
+    const fetching = checkpoint();
+    const { post, syncReplies } = await start({ fetch: async () => (await fetching.wait(), mailbox) });
+
+    const check = syncReplies(ALICE);
+    await fetching.reached;
+    const sent = await post(`/api/people/${BLAKE}/brokers/spokeo/email-status`, { action: "mark_sent", referenceId: "req-bbbbbbbb" });
+    expect(sent.status).toBe(200);
+    fetching.release();
+    expect((await check).status).toBe(409);
+    expect(await saved()).toEqual({ states: ["sent", "sent"], reviews: [] });
+
+    expect(await (await syncReplies(ALICE)).json()).toMatchObject({ newRepliesCount: 0, unclearRepliesCount: 1 });
+    expect(await saved()).toEqual({ states: ["sent", "sent"], reviews: [["pending", undefined]] });
   });
 
   it("Spec 030 AC-7: a failed save changes nothing, so a retry cannot apply the reply twice", async () => {
@@ -365,6 +397,56 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
     expect((await post("/api/reply-reviews/nope/dismiss")).status).toBe(400);
     expect((await post(`/api/reply-reviews/${unknown}/dismiss`)).status).toBe(409);
     expect(await saved()).toEqual({ states: ["sent", "sent"], reviews: [] });
+  });
+
+  describe("a confirmation link opened on one device", () => {
+    const linkReply = (extra: Partial<FetchedImapReply> = {}) =>
+      reply({
+        text: "Please click the link to confirm your removal request:\nhttps://www.spokeo.com/optout/confirm?token=synthetic",
+        ...extra,
+      });
+    const requestOf = (household: Household, index: number) =>
+      household.people[index]!.brokerRunHistory.spokeo!.emailRequest!;
+    const mergedBothWays = (a: Household, b: Household) => [mergeHouseholds(a, b), mergeHouseholds(b, a)];
+
+    it("Spec 030 AC-10: does not hide a reply that another device handled before", async () => {
+      const { post, syncReplies } = await start();
+      mailbox = [linkReply({ subject: "Ref: req-aaaaaaaa" })];
+      await syncReplies(ALICE);
+      const laptop = await store.load();
+      const request = requestOf(laptop, 0);
+      expect(request.state).toBe("click_link");
+      laptop.people[0]!.brokerRunHistory.spokeo!.emailRequest = {
+        ...request,
+        state: "done_claimed",
+        lastUpdatedAt: new Date(Date.parse(request.lastUpdatedAt) + 1).toISOString(),
+      };
+
+      expect((await post(`/api/people/${ALICE}/brokers/spokeo/confirm-link/execute`, {})).status).toBe(200);
+      const phone = await store.load();
+      expect(requestOf(phone, 0)).toMatchObject({ state: "received", confirmationLinkStatus: "confirmed" });
+      for (const merged of mergedBothWays(phone, laptop)) expect(requestOf(merged, 0).state).toBe("done_claimed");
+    });
+
+    it("Spec 030 AC-10: does not stop a conflicting answer from being undone", async () => {
+      const { post, syncReplies } = await start();
+      mailbox = [linkReply()];
+      await syncReplies(ALICE);
+      const asked = await store.load();
+
+      expect((await syncReplies(ALICE, REPLY_ID)).status).toBe(200);
+      expect((await post(`/api/people/${ALICE}/brokers/spokeo/confirm-link/execute`, {})).status).toBe(200);
+      const phone = await store.load();
+      expect(requestOf(phone, 0).confirmationLinkStatus).toBe("confirmed");
+
+      await store.save(asked);
+      expect((await syncReplies(BLAKE, REPLY_ID)).status).toBe(200);
+      const laptop = await store.load();
+      for (const merged of mergedBothWays(phone, laptop)) {
+        expect([requestOf(merged, 0).state, requestOf(merged, 1).state]).toEqual(["sent", "sent"]);
+        expect(merged.replyReviews!.map((review) => review.status)).toEqual(["pending"]);
+      }
+    });
   });
 
   it("Spec 030 AC-9: a saved question holds no message text, subject, or address", async () => {

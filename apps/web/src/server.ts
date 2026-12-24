@@ -3695,7 +3695,6 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           const blockedReq: BrokerEmailRequest = {
             ...existingReq,
             confirmationLinkStatus: "blocked",
-            lastUpdatedAt: new Date(now()).toISOString(),
           };
           await saveBrokerEmailRequest(ctx.store, person.id, brokerId, blockedReq);
         }
@@ -3720,7 +3719,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         return c.json({ error: "Household store is locked or not configured." }, 423);
       }
 
-      const nowIso = new Date(now()).toISOString();
+      // Opening a link keeps `lastUpdatedAt`: device sync uses it to find the reply that last changed the request.
       let updatedRequest: BrokerEmailRequest | null = null;
       if (existingReq) {
         if (clickResult.confirmed && clickResult.finalDomainTrusted) {
@@ -3729,14 +3728,12 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             state: existingReq.state === "click_link" ? "received" : existingReq.state,
             pendingConfirmationUrl: targetUrl,
             confirmationLinkStatus: "confirmed",
-            confirmationLinkVerifiedAt: nowIso,
-            lastUpdatedAt: nowIso,
+            confirmationLinkVerifiedAt: new Date(now()).toISOString(),
           };
         } else {
           updatedRequest = {
             ...existingReq,
             confirmationLinkStatus: clickResult.finalDomainTrusted === false ? "blocked" : "failed",
-            lastUpdatedAt: nowIso,
           };
         }
         await saveBrokerEmailRequest(ctx.store, person.id, brokerId, updatedRequest);
@@ -5419,7 +5416,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     return c.json({
       fetchedCount: synced.fetchedCount,
       newRepliesCount: synced.newRepliesCount,
-      unclearRepliesCount: synced.unclearReplies.length,
+      unclearRepliesCount: saved.newQuestions,
       assignment: synced.assignment ?? null,
       latestDate: synced.latestDate ?? null,
       classification: classification ?? null,

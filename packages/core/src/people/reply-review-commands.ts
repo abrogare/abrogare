@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { SyncBrokerRepliesOutput } from "../email/email-service.js";
+import { isEmailRequestDone, type KnownEmailRequest } from "../email/reply-attribution.js";
 import { withBrokerEmailRequest } from "./person-commands.js";
 import type { PeopleStore } from "./store.js";
 import type { BrokerEmailRequest, Household, ReplyDecision, ReplyReview } from "./types.js";
@@ -108,12 +109,27 @@ function decide(review: ReplyReview, decision: ReplyDecision): ReplyReview {
   return withDecisions(review, [...replaced, decision]);
 }
 
+/** Whether a request was sent, replaced, or reopened since the replies were compared with `compared`. */
+function hasNewCandidate(household: Household, compared: readonly KnownEmailRequest[]): boolean {
+  const keyOf = (request: BrokerEmailRequest) =>
+    JSON.stringify([request.ref, request.sentAt, request.messageId, request.replyAlias, isEmailRequestDone(request)]);
+  const known = new Set(compared.map(({ request }) => keyOf(request)));
+  return household.people.some((person) =>
+    Object.values(person.brokerRunHistory).some(
+      ({ emailRequest }) =>
+        emailRequest !== undefined && !isEmailRequestDone(emailRequest) && !known.has(keyOf(emailRequest)),
+    ),
+  );
+}
+
 /**
  * Saves the result of one mailbox check in a single vault write: the changed
  * request, the record of which request each reply belongs to, and new questions.
  *
  * The mailbox check can take a while, so everything is compared with the current
- * vault first. A request or reply that changed in the meantime is left alone.
+ * vault first. A request or reply that changed in the meantime is left alone. If
+ * another request was added, the replies could be about that one, so only the
+ * user's own answer is saved and the next mailbox check decides again.
  * Run this inside the lock that guards the vault.
  */
 export async function saveReplySync(
@@ -129,8 +145,11 @@ export async function saveReplySync(
   const household = await store.load();
   const reviews = new Map((household.replyReviews ?? []).map((review) => [review.id, review]));
   const current = household.people.find((person) => person.id === personId)?.brokerRunHistory[brokerId]?.emailRequest;
+  const isOutdated = hasNewCandidate(household, synced.comparedRequests);
   const isUnchanged =
-    isDeepStrictEqual(current, basedOn) && (input.mayChangeRequest?.(household) ?? true);
+    isDeepStrictEqual(current, basedOn) &&
+    (isAnswer || !isOutdated) &&
+    (input.mayChangeRequest?.(household) ?? true);
   const nowIso = (input.now ?? new Date()).toISOString();
   const candidate = { personId, brokerId, ref: basedOn.ref };
   const before = {
@@ -183,7 +202,7 @@ export async function saveReplySync(
 
   let newQuestions = 0;
   for (const question of synced.unclearReplies) {
-    if (reviews.has(question.id)) continue;
+    if (isOutdated || reviews.has(question.id)) continue;
     put(question);
     newQuestions += 1;
   }
@@ -224,16 +243,18 @@ export async function dismissReplyReview(
 function mergeReview(a: ReplyReview, b: ReplyReview): ReplyReview {
   const decisions = new Map<string, ReplyDecision>();
   for (const decision of [...(a.decisions ?? []), ...(b.decisions ?? [])]) {
-    const key = `${decision.ref ?? "none"} ${decision.decidedAt}`;
+    const { decidedAt, ref, kind, before } = decision;
+    const key = JSON.stringify([decidedAt, ref, kind, before?.lastUpdatedAt, before?.state, before?.refusalCount]);
     if (!decisions.get(key)?.isReplaced) decisions.set(key, decision);
   }
+  const sorted = [...decisions].sort(([x], [y]) => (x < y ? -1 : 1)).map(([, decision]) => decision);
   const candidates = new Map([...a.candidates, ...b.candidates].map((candidate) => [candidate.ref, candidate]));
   const merged: ReplyReview = {
     ...a,
     candidates: [...candidates.values()],
     createdAt: a.createdAt < b.createdAt ? a.createdAt : b.createdAt,
   };
-  return withDecisions(merged, [...decisions.values()]);
+  return withDecisions(merged, sorted);
 }
 
 /**
@@ -260,9 +281,14 @@ export function mergeReplyReviews(
  * newer request is picked, so an undone change cannot hide a valid one.
  */
 export function undoRejectedReplies(household: Household, merged: readonly ReplyReview[] = []): Household {
-  const rejected = merged.flatMap((review) =>
-    (review.decisions ?? []).filter((decision) => decision.isReplaced || review.status === "pending"),
-  );
+  const rejected = merged
+    .flatMap((review) =>
+      (review.decisions ?? [])
+        .filter((decision) => decision.isReplaced || review.status === "pending")
+        .flatMap(({ ref, decidedAt, before }) => (before ? [{ ref, decidedAt, before }] : [])),
+    )
+    // Two devices can apply one reply at the same moment. Go back to the newer of their earlier copies.
+    .sort((a, b) => Date.parse(b.before.lastUpdatedAt) - Date.parse(a.before.lastUpdatedAt));
   if (rejected.length === 0) return household;
 
   const undo = (request: BrokerEmailRequest): BrokerEmailRequest => {
@@ -272,7 +298,7 @@ export function undoRejectedReplies(household: Household, merged: readonly Reply
     for (;;) {
       // A later change to the request did not come from this reply, so it stays.
       const decision = [...remaining].find(
-        ({ ref, decidedAt, before }) => before && ref === result.ref && decidedAt === result.lastUpdatedAt,
+        ({ ref, decidedAt }) => ref === result.ref && decidedAt === result.lastUpdatedAt,
       );
       if (!decision) return result;
       remaining.delete(decision);

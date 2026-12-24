@@ -8,6 +8,7 @@ import {
 import { mergeReplyReviews, undoRejectedReplies } from "../people/reply-review-commands.js";
 import {
   HouseholdSchema,
+  type BrokerEmailRequest,
   type BrokerExclusion,
   type CustomBroker,
   type Household,
@@ -218,6 +219,27 @@ function compareIsoDesc(a?: string, b?: string): number {
   return na - nb;
 }
 
+/** How far opening a confirmation link got, lowest first. */
+const LINK_PROGRESS = ["pending", "failed", "blocked", "confirmed"] as const;
+
+/**
+ * Positive when `a` is the newer copy of the same request. Copies with the same
+ * date can still differ: opening a confirmation link keeps the date, and undoing
+ * a reply clears details. The last step only makes every device pick the same copy.
+ */
+function compareRequests(a: BrokerEmailRequest, b: BrokerEmailRequest): number {
+  const linkProgress = ({ confirmationLinkStatus: status }: BrokerEmailRequest) =>
+    status ? LINK_PROGRESS.indexOf(status) : -1;
+  const asText = (request: BrokerEmailRequest) =>
+    JSON.stringify(Object.entries(request).sort(([x], [y]) => (x < y ? -1 : 1)));
+  return (
+    compareIsoDesc(a.lastUpdatedAt, b.lastUpdatedAt) ||
+    linkProgress(a) - linkProgress(b) ||
+    Object.keys(a).length - Object.keys(b).length ||
+    (asText(a) > asText(b) ? 1 : -1)
+  );
+}
+
 function mergePersonRecords(local: PersonRecord, remote: PersonRecord): PersonRecord {
   const mergedHistory: PersonRecord["brokerRunHistory"] = { ...local.brokerRunHistory };
   for (const [brokerId, remoteEntry] of Object.entries(remote.brokerRunHistory)) {
@@ -226,12 +248,10 @@ function mergePersonRecords(local: PersonRecord, remote: PersonRecord): PersonRe
       !localEntry || compareIsoDesc(remoteEntry.lastRunAt, localEntry.lastRunAt) >= 0 ? remoteEntry : localEntry;
     const other = winner === remoteEntry ? localEntry : remoteEntry;
     // A reply changes the request without a new broker run, so the run date cannot tell which copy is newer.
-    // On a tie, the copy with fewer details is one where a reply was undone, so the untouched one wins.
     const hasNewerRequest =
       other?.emailRequest !== undefined &&
       other.emailRequest.ref === winner.emailRequest?.ref &&
-      (compareIsoDesc(other.emailRequest.lastUpdatedAt, winner.emailRequest.lastUpdatedAt) ||
-        Object.keys(other.emailRequest).length - Object.keys(winner.emailRequest).length) > 0;
+      compareRequests(other.emailRequest, winner.emailRequest) > 0;
     mergedHistory[brokerId] = hasNewerRequest ? { ...winner, emailRequest: other.emailRequest } : winner;
   }
 

@@ -49,6 +49,9 @@ pr: ""
 - Changing how replies are classified, or the order replies are processed in.
 - Matching a reply to a request that was replaced before any sync saw the reply.
 - Changing when follow-up emails are sent. This fix sends no email.
+- Several devices handling replies for the same vault. Vault sync keeps working, and
+  AC-10 covers the simple conflict. Beyond that, a reply's change can be lost, or stay
+  on the wrong request, when two devices handle replies before they sync.
 
 ## Invariants Checked
 
@@ -60,7 +63,9 @@ pr: ""
 
 - **AC-1:** WHEN a reply names exactly one known request, THE SYSTEM SHALL apply
   it to that request only, and SHALL NOT change any other request. Different
-  emails that share a `Message-ID` SHALL count as separate replies.
+  emails that share a `Message-ID` SHALL count as separate replies when their
+  sender, date, subject, thread headers, or quoted references differ. A full
+  mailbox search SHALL NOT hide a reply that another search finds.
 - **AC-2:** WHEN a reply names no request, quotes no unknown Abrogare reference,
   and fits exactly one request, THE SYSTEM SHALL apply it to that request.
 - **AC-3:** IF a reply names several known requests, fits several, or quotes an
@@ -75,7 +80,9 @@ pr: ""
   the first one closed, was replaced, or was removed. The record SHALL be kept for
   as long as a mailbox check can still find the email. The request and the record
   SHALL be saved in one vault write, and SHALL NOT be saved if the request or the
-  record changed since the mailbox check started.
+  record changed since the mailbox check started. IF another request was sent,
+  replaced, or reopened in that time, THEN only the user's own answer SHALL be saved,
+  and the next mailbox check SHALL decide again.
 - **AC-6:** The background worker, in-app scheduler, `email-sync` route, and MCP
   reply sync SHALL all use this rule with every known request in the household,
   including changes saved earlier in the same pass, and the sync function SHALL
@@ -92,9 +99,9 @@ pr: ""
   count, all inside the encrypted vault. MCP output SHALL expose only a count.
 - **AC-10:** WHEN two devices sync, THE SYSTEM SHALL keep an answer together with
   the request change it made. IF the devices gave one reply to different requests,
-  THEN both changes SHALL be undone and the user SHALL be asked again. An undone
-  answer SHALL stay undone when an outdated device syncs later, and every sync
-  order SHALL give the same result.
+  THEN the user SHALL be asked again, and each change SHALL be undone unless that
+  request changed again afterwards. An undone answer SHALL stay undone when an
+  outdated device syncs later.
 
 ## Failure Boundaries
 
@@ -116,7 +123,19 @@ pr: ""
   help desks. The reference is random and is only sent to the broker.
 - The one-way id covers the `Message-ID`, sender, date, subject, thread headers,
   and quoted references. The rest of the text is left out, because a later change
-  to how text is extracted would make handled replies look new.
+  to how text is extracted would make handled replies look new. Two emails that
+  differ only in their text therefore count as one.
+- Requests from before reply records only have the last reply's `Message-ID`. If a
+  broker uses that id again before the first new record, the second email counts as
+  handled. The other choice could count one refusal twice after an upgrade.
+- Opening a confirmation link keeps the request's date. Device sync uses that date
+  to pick the newer copy and to find the reply to undo.
+- Once the handled emails are gone from the mailbox, only dates show what is newer.
+  A reply first seen then counts as new if it has no date, and as old if its date is
+  earlier than the last handled reply. A broker's wrong date can therefore hide a reply.
+- Sync keeps one whole copy of a request. A reply that only changed the other copy
+  still counts as handled, so its change is lost. Applying it again was tried and
+  removed: it could overwrite a final notice the user had already sent.
 - Decisions about a reply are kept, never overwritten. A replaced or conflicting one
   is marked as such, so a device that syncs late cannot bring it back.
 - Undoing an answer also clears the ticket number and confirmation link on that copy
@@ -135,13 +154,14 @@ pr: ""
 | Criterion | Test File | Independent / Live Oracle |
 | --- | --- | --- |
 | AC-1 | `packages/core/src/email/reply-attribution.test.ts` | Issue table replayed through the real sync and classifier |
-| AC-1 | `packages/core/src/email/imap-transport.test.ts` | Thread search against a local IMAP server, also when it is refused |
+| AC-1 | `packages/core/src/email/reply-attribution.test.ts` | Random replies and checks, compared with a mailbox that holds only one person's replies |
+| AC-1 | `packages/core/src/email/imap-transport.test.ts` | Thread search against a local IMAP server, also when it is refused or another search is full |
 | AC-2 | `packages/core/src/email/reply-attribution.test.ts` | One-request and several-request pair |
 | AC-3 | `packages/core/src/email/reply-attribution.test.ts` | Every request compared before and after |
 | AC-4 | `packages/core/src/email/reply-attribution.test.ts` | Look-alike domain and address cases |
 | AC-5 | `packages/core/src/email/reply-attribution.test.ts` | Second sync after the first request closes, is replaced, or is removed |
 | AC-5 | `packages/core/src/email/reply-sync-callers.test.ts` | Vault writes counted, and refused outside the lock |
-| AC-5 | `apps/web/src/reply-attribution-routes.test.ts` | Answer saved while the worker is fetching |
+| AC-5 | `apps/web/src/reply-attribution-routes.test.ts` | Answer saved while the worker is fetching, and a request sent while the route is fetching |
 | AC-6 | `apps/web/src/reply-attribution-routes.test.ts` | Same two-member vault through the worker and the route |
 | AC-6 | `packages/core/src/email/reply-sync-callers.test.ts` | Same two-member vault through the scheduler and MCP |
 | AC-7 | `apps/web/src/reply-attribution-routes.test.ts` | Vault read back after each choice, failed save, and overlapping save |
@@ -151,3 +171,4 @@ pr: ""
 | AC-9 | `apps/web/src/reply-attribution-routes.test.ts` | Saved record searched for reply text and addresses |
 | AC-9 | `packages/core/src/email/reply-sync-callers.test.ts` | Exact MCP output compared |
 | AC-10 | `packages/core/src/email/reply-attribution.test.ts` | Real vault merge of two and three devices, in every order and repeated |
+| AC-10 | `apps/web/src/reply-attribution-routes.test.ts` | Link opened through the real route, then merged with a second device in both orders |

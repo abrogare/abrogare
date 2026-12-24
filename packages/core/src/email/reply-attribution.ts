@@ -71,13 +71,15 @@ export function buildReplyAttributionContext(
  */
 export function replyReviewId(reply: FetchedImapReply): string {
   const quoted = reply.text.toLowerCase().match(REFERENCE_PATTERN) ?? [];
+  // Long headers are wrapped in transit, so only the words in them count, not the spacing.
+  const header = (value = "") => value.replace(/\s+/g, " ").trim();
   const identity = [
     reply.messageId ? ["message-id", reply.messageId] : ["text", reply.text],
-    reply.from,
-    reply.date ?? "",
-    reply.subject,
-    reply.inReplyTo ?? "",
-    reply.references ?? "",
+    header(reply.from),
+    header(reply.date),
+    header(reply.subject),
+    header(reply.inReplyTo),
+    header(reply.references),
     [...new Set(quoted)].sort(),
   ];
   return `reply-${createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 32)}`;

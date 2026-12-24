@@ -19,6 +19,7 @@ import {
   replyReviewId,
   replySenderDomain,
   replyTimeMs,
+  type KnownEmailRequest,
   type ReplyAttributionContext,
   wasAppliedBeforeRecords,
 } from "./reply-attribution.js";
@@ -212,6 +213,8 @@ export interface SyncBrokerRepliesOutput {
   newRepliesCount: number;
   /** Replies about this request that have no saved record yet, including ones that change nothing. */
   newlyMatched: ReplyDescription[];
+  /** The requests these replies were compared with. `saveReplySync()` drops the result if one was added since. */
+  comparedRequests: readonly KnownEmailRequest[];
   /** The reply behind `updatedRequest`, if one was applied. */
   appliedReplyId?: string;
   /** New replies that could be about this request or another one. The user has to choose. */
@@ -330,6 +333,7 @@ export async function syncBrokerRepliesViaImap(
     signal: input.signal,
   });
 
+  const comparedRequests = attribution.requests;
   const { fetched, unclearReplies } = selectRepliesForRequest(candidates, { ...input, attribution });
   const unseen = repliesAfterLastHandled(fetched, input.existingRequest, attribution.reviews);
   const recordedIds = new Set(attribution.reviews.map((review) => review.id));
@@ -347,6 +351,7 @@ export async function syncBrokerRepliesViaImap(
         fetchedCount: fetched.length,
         newRepliesCount: 0,
         newlyMatched,
+        comparedRequests,
         unclearReplies,
         assignment: chosen === -1 ? "not_found" : "recorded",
         updatedRequest: input.existingRequest,
@@ -359,6 +364,7 @@ export async function syncBrokerRepliesViaImap(
       fetchedCount: fetched.length,
       newRepliesCount: 0,
       newlyMatched,
+      comparedRequests,
       unclearReplies,
       latestMessageId: fetched[0]?.messageId,
       latestDate: fetched[0]?.date,
@@ -379,7 +385,12 @@ export async function syncBrokerRepliesViaImap(
       ? input.existingRequest.state
       : classification.category;
 
-  const nowIso = (input.now ?? new Date()).toISOString();
+  const now = input.now ?? new Date();
+  const nowIso = now.toISOString();
+  // Device sync keeps the newest copy, so a change must be newer than what it changes, even on a slow clock.
+  const updatedAt = new Date(
+    Math.max(now.getTime(), Date.parse(input.existingRequest.lastUpdatedAt) + 1),
+  ).toISOString();
   let updatedRequest: BrokerEmailRequest = {
     ...input.existingRequest,
     state: nextState,
@@ -387,7 +398,7 @@ export async function syncBrokerRepliesViaImap(
     refusalCount:
       input.existingRequest.refusalCount + (classification.isRefusalOrPushback ? 1 : 0),
     ...(newest.messageId ? { lastReplyMessageId: newest.messageId } : {}),
-    lastUpdatedAt: nowIso,
+    lastUpdatedAt: updatedAt,
   };
 
   let confirmationLinks: EvaluatedConfirmationLink[] | undefined;
@@ -413,13 +424,11 @@ export async function syncBrokerRepliesViaImap(
               state: updatedRequest.state === "click_link" ? "received" : updatedRequest.state,
               confirmationLinkStatus: "confirmed",
               confirmationLinkVerifiedAt: nowIso,
-              lastUpdatedAt: nowIso,
             };
           } else {
             updatedRequest = {
               ...updatedRequest,
               confirmationLinkStatus: clickRes.finalDomainTrusted ? "failed" : "blocked",
-              lastUpdatedAt: nowIso,
             };
           }
         }
@@ -429,7 +438,6 @@ export async function syncBrokerRepliesViaImap(
         updatedRequest = {
           ...withoutPending,
           confirmationLinkStatus: "blocked",
-          lastUpdatedAt: nowIso,
         };
       }
     }
@@ -439,6 +447,7 @@ export async function syncBrokerRepliesViaImap(
     fetchedCount: fetched.length,
     newRepliesCount: input.assignReplyId ? 1 : unseen.length,
     newlyMatched,
+    comparedRequests,
     appliedReplyId: replyReviewId(newest),
     unclearReplies,
     ...(input.assignReplyId ? { assignment: "applied" as const } : {}),
