@@ -1,6 +1,11 @@
 import type { TierBBrokerDisclosures } from "../brokers/catalog-schema.js";
 import type { BrokerEmailRequest, EmailRequestState, Household, PersonRecord } from "../people/types.js";
-import { resolveJurisdiction, type JurisdictionInfo } from "./jurisdictions.js";
+import {
+  getJurisdiction,
+  isUnitedStates,
+  resolveJurisdiction,
+  type JurisdictionInfo,
+} from "./jurisdictions.js";
 
 /**
  * First-class CalPrivacy / CPPA, CCPA/CPRA, and California Delete Act
@@ -41,12 +46,36 @@ export function isCaliforniaResident(
 ): boolean {
   const primary = addresses?.[0];
   if (!primary) return false;
-  const country = primary.country?.trim().toUpperCase();
-  if (country && country !== "US" && country !== "USA" && country !== "UNITED STATES") {
-    return false;
-  }
+  const country = primary.country?.trim();
+  if (country && !isUnitedStates(country)) return false;
   const state = primary.state?.trim().toUpperCase();
   return state === "CA" || state === "CALIFORNIA";
+}
+
+/**
+ * California deletion law covers only current residents, so an old California
+ * listing gets the general US terms when the member now lives elsewhere.
+ */
+export function limitCaliforniaToResidents(
+  inferred: JurisdictionInfo,
+  memberAddresses?: ReadonlyArray<{ state?: string; country?: string }>,
+): JurisdictionInfo {
+  if (inferred.id !== "us-ca" || isCaliforniaResident(memberAddresses)) return inferred;
+  return getJurisdiction("us-general")!;
+}
+
+/**
+ * A follow-up keeps the law its request was sent under. Returns undefined, so
+ * the law is inferred again, when that was California law and the member has
+ * since moved away.
+ */
+export function followUpJurisdictionId(
+  request: Pick<BrokerEmailRequest, "jurisdictionId">,
+  memberAddresses?: ReadonlyArray<{ state?: string; country?: string }>,
+): string | undefined {
+  const recorded = request.jurisdictionId ? getJurisdiction(request.jurisdictionId) : undefined;
+  if (recorded?.id === "us-ca" && !isCaliforniaResident(memberAddresses)) return undefined;
+  return recorded?.id;
 }
 
 /**

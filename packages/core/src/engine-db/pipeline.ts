@@ -610,6 +610,7 @@ export interface AutonomousJobDeps {
     body: string;
     recipient: string;
     messageId?: string;
+    slaDueAt?: string;
   }>;
   /** Syncs IMAP replies and returns newly classified inbound messages. */
   executeImapSync?: (
@@ -994,6 +995,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
       deps.db.transitionBrokerStage(person.id, adapter.brokerId, {
         stage: kind === "final_notice" ? "escalated" : "awaiting_broker_response",
         optOutChannel: "email",
+        ...(sent.slaDueAt ? { slaDueAt: sent.slaDueAt } : {}),
         eventType: kind === "final_notice" ? "escalated" : "follow_up_sent",
         summaryCode: kind === "final_notice" ? "FINAL_NOTICE_SENT" : "FOLLOW_UP_1_SENT",
         at: sentIso,

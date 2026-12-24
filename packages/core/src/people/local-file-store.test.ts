@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdtemp, open, readdir, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { LocalEncryptedFileStore } from "./local-file-store.js";
 import type { PersonRecord } from "./types.js";
 
@@ -125,6 +126,20 @@ describe("LocalEncryptedFileStore", () => {
     expect(files).toEqual(["household.enc.json"]);
     const loaded = await store.load();
     expect(loaded.people[0].firstName).toBe("Updated");
+  });
+
+  it("saves while another reader briefly holds the vault open", async () => {
+    const store = new LocalEncryptedFileStore(filePath, "test-passphrase");
+    await store.save({ people: [], relationships: [] });
+
+    // Windows refuses to replace a file that anything else has open.
+    const reader = await open(filePath, "r");
+    const saving = store.save({ people: [personA], relationships: [] });
+    const release = setTimeout(500).then(() => reader.close());
+    await Promise.all([saving, release]);
+
+    expect((await store.load()).people).toHaveLength(1);
+    expect(await readdir(dir)).toEqual(["household.enc.json"]);
   });
 
   it("aborts before rename when AbortSignal fires, preserving previous ciphertext with zero leftover .tmp files", async () => {

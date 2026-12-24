@@ -49,6 +49,8 @@ import {
   computeStatutoryDeadlines,
   getActiveDropCycleDays,
   isCaliforniaResident,
+  followUpJurisdictionId,
+  limitCaliforniaToResidents,
   generateAuthorizedAgentPermissionLetter,
   buildRegulatorComplaintPacket,
   summarizeHouseholdCompliance,
@@ -58,6 +60,7 @@ import {
   type FollowUpEmailKind,
   MatchThresholdError,
   NonPublicBrokerAcknowledgementError,
+  CaliforniaResidencyRequiredError,
   classifyBrokerReply,
   MAX_REPLY_CHARS,
   MATCH_CONFIDENCE_THRESHOLD,
@@ -98,8 +101,10 @@ import {
   standardizeUsAddressOffline,
   verifyAddressWithCensus,
   scoreCandidate,
+  scoredCandidateToPendingMatch,
   personToPiiProfile,
   type BrokerEmailRequest,
+  type EmailLetterDraft,
   type BrokerThrottleSettingsPatch,
   type SchedulerSettingsPatch,
   type EmailRequestState,
@@ -358,6 +363,56 @@ function formatZodError(err: { issues: Array<{ path?: unknown[]; message?: strin
       return `${path}${issue.message ?? "Invalid input"}`;
     })
     .join("; ");
+}
+
+const EMAIL_REFERENCE_PATTERN = /^req-[0-9a-f]{8}$/;
+const EMAIL_REFERENCE_ERROR =
+  "referenceId must match req- followed by eight lowercase hexadecimal characters.";
+const OUTDATED_LETTER_ERROR =
+  "This letter is out of date because the request changed after you previewed it. Generate it again before sending.";
+
+/** Replies are matched by reference, so two requests must never share one. */
+function isEmailReferenceUsed(household: Household, reference: string): boolean {
+  return household.people.some((person) =>
+    Object.values(person.brokerRunHistory).some((entry) => entry.emailRequest?.ref === reference),
+  );
+}
+
+/**
+ * The request an initial letter continues, while the broker still has time to answer it.
+ * After that the letter starts a new request. Keeping the old dates would make it overdue at once.
+ */
+function openEmailRequest(
+  existing: BrokerEmailRequest | undefined,
+  nowMs: number,
+): BrokerEmailRequest | undefined {
+  if (!existing || existing.state === "done_claimed" || existing.state === "no_record") return undefined;
+  return Date.parse(existing.dueAt) > nowMs ? existing : undefined;
+}
+
+/** The listing details stored with a request, trimmed to what the vault accepts. */
+function observedTargetFrom(match: MatchScoreResult): BrokerEmailRequest["observedTarget"] {
+  const listing = scoredCandidateToPendingMatch(match);
+  if (!listing) return undefined;
+  const { candidateId, profileUrl, observedName, observedCity, observedState } = listing;
+  return { candidateId, profileUrl, observedName, observedCity, observedState };
+}
+
+/** The law and due date to store after a send, matching the letter that went out. */
+function sentLawRecord(
+  draft: Pick<EmailLetterDraft, "jurisdictionId" | "responseDeadlineDays">,
+  sentAt: string,
+  existing?: BrokerEmailRequest,
+): { jurisdictionId: string; dueAt: string } {
+  const { jurisdictionId } = draft;
+  if (existing?.jurisdictionId && getJurisdiction(existing.jurisdictionId)?.id === jurisdictionId) {
+    return { jurisdictionId, dueAt: existing.dueAt };
+  }
+  const requestedAt = Date.parse(existing?.sentAt ?? sentAt);
+  return {
+    jurisdictionId,
+    dueAt: new Date(requestedAt + draft.responseDeadlineDays * 86_400_000).toISOString(),
+  };
 }
 
 async function defaultWithBrowserPage<T>(
@@ -848,6 +903,10 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             adapter.brokerId,
           );
           const pii = personToPiiProfile(person, household);
+          const priorRequest = openEmailRequest(
+            person.brokerRunHistory?.[adapter.brokerId]?.emailRequest,
+            now(),
+          );
           const scoredMatch = scoreCandidate(candidate, pii, {
             brokerId: adapter.brokerId,
             dismissedCandidates: person.dismissedCandidates,
@@ -859,6 +918,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             complianceEmail: target.complianceEmail,
             person: pii,
             match: scoredMatch,
+            referenceId: priorRequest?.ref,
             allowedProfileHosts: target.allowedProfileHosts,
             authorizationRole: person.authorizationRole,
             writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -870,25 +930,26 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             brokerId: adapter.brokerId,
             transport: runtimeMail,
             household,
+            existingRequest: priorRequest,
             replyAlias,
             now: new Date(now()),
             sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail,
           });
-          const dueAt = new Date(
-            Date.parse(sent.sentAt) + draft.responseDeadlineDays * 86_400_000,
-          ).toISOString();
+          const law = sentLawRecord(draft, sent.sentAt, priorRequest);
           await withStoreWriteLock(() =>
             saveBrokerEmailRequest(ctx.store, person.id, adapter.brokerId, {
               ref: draft.referenceId,
               state: "sent",
-              sentAt: sent.sentAt,
-              dueAt,
-              refusalCount: 0,
+              sentAt: priorRequest?.sentAt ?? sent.sentAt,
+              brokerTicketId: priorRequest?.brokerTicketId,
+              refusalCount: priorRequest?.refusalCount ?? 0,
               lastUpdatedAt: sent.sentAt,
               transport: "smtp",
               messageId: sent.messageId,
               replyAlias: sent.replyAlias,
-              jurisdictionId: draft.jurisdictionId,
+              lastReplyMessageId: priorRequest?.lastReplyMessageId,
+              ...law,
+              observedTarget: observedTargetFrom(scoredMatch),
             }),
           );
           return {
@@ -897,7 +958,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             body: draft.body,
             recipient: draft.to,
             messageId: sent.messageId,
-            slaDueAt: dueAt,
+            slaDueAt: law.dueAt,
           };
         },
         executeEmailFollowUp: async (person, household, adapter, kind) => {
@@ -950,6 +1011,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             observedName: existing.observedTarget?.observedName,
             observedCity: existing.observedTarget?.observedCity,
             observedState: existing.observedTarget?.observedState,
+            jurisdictionId: followUpJurisdictionId(existing, person.addresses),
             allowedProfileHosts: target.allowedProfileHosts,
             authorizationRole: person.authorizationRole,
             writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -965,9 +1027,11 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             now: new Date(now()),
             sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail,
           });
+          const law = sentLawRecord(draft, sent.sentAt, existing);
           await withStoreWriteLock(() =>
             saveBrokerEmailRequest(ctx.store, person.id, adapter.brokerId, {
               ...existing,
+              ...law,
               state: kind === "final_notice" ? "final_notice_sent" : existing.state,
               lastUpdatedAt: sent.sentAt,
               messageId: sent.messageId,
@@ -979,6 +1043,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             body: draft.body,
             recipient: draft.to,
             messageId: sent.messageId,
+            slaDueAt: law.dueAt,
           };
         },
         executeImapSync: async (household) => {
@@ -4347,6 +4412,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       return c.json({ error: "This person needs an email address for broker replies." }, 400);
     }
 
+    let normalizedJurisdictionId: string | undefined;
     if (body.jurisdictionId !== undefined) {
       const explicit =
         typeof body.jurisdictionId === "string" ? getJurisdiction(body.jurisdictionId) : undefined;
@@ -4361,7 +4427,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           400,
         );
       }
-      if (body.jurisdictionId === "us-ca" && !isCaliforniaResident(person.addresses)) {
+      if (explicit.id === "us-ca" && !isCaliforniaResident(person.addresses)) {
         return c.json(
           {
             error:
@@ -4370,11 +4436,13 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           400,
         );
       }
+      normalizedJurisdictionId = explicit.id;
     }
 
     const allowedProfileHosts = target.allowedProfileHosts;
 
     const existing = person.brokerRunHistory[brokerId]?.emailRequest;
+    const priorRequest = kind === "initial" ? openEmailRequest(existing, now()) : existing;
     const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
     // Preserve any stored per-broker reply alias even if SMTP was later disabled,
     // and fail closed when configured alias generation fails rather than silently
@@ -4424,8 +4492,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             complianceEmail: target.complianceEmail,
             person: personToPiiProfile(person, household),
             match,
-            jurisdictionId: typeof body.jurisdictionId === "string" ? body.jurisdictionId : undefined,
-            referenceId: existing?.ref,
+            jurisdictionId: normalizedJurisdictionId,
+            referenceId: priorRequest?.ref,
             allowedProfileHosts,
             authorizationRole: person.authorizationRole,
             writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -4441,8 +4509,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             person: personToPiiProfile(person, household),
             acknowledgeNonPublicBroker: body.acknowledgeNonPublicBroker === true,
             cppaBrokerId: target.tierBEntry?.cppaBrokerId,
-            jurisdictionId: typeof body.jurisdictionId === "string" ? body.jurisdictionId : undefined,
-            referenceId: existing?.ref,
+            jurisdictionId: normalizedJurisdictionId,
+            referenceId: priorRequest?.ref,
             authorizationRole: person.authorizationRole,
             writtenPermissionOnFile: person.writtenPermissionOnFile,
             replyToEmail: replyAlias,
@@ -4461,23 +4529,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           const latestConfirmed = (await resolveScoredCandidatesForBroker(ctx, person, household, brokerId)).find(
             (candidate) => !candidate.dismissed && candidate.score >= MATCH_CONFIDENCE_THRESHOLD,
           );
-          if (latestConfirmed) {
-            boundTarget = {
-              candidateId: latestConfirmed.candidate.candidateId,
-              ...(latestConfirmed.candidate.profileUrl
-                ? { profileUrl: latestConfirmed.candidate.profileUrl }
-                : {}),
-              ...(latestConfirmed.candidate.observedName
-                ? { observedName: latestConfirmed.candidate.observedName }
-                : {}),
-              ...(latestConfirmed.candidate.observedCity
-                ? { observedCity: latestConfirmed.candidate.observedCity }
-                : {}),
-              ...(latestConfirmed.candidate.observedState
-                ? { observedState: latestConfirmed.candidate.observedState }
-                : {}),
-            };
-          }
+          if (latestConfirmed) boundTarget = observedTargetFrom(latestConfirmed);
         }
         const profileUrl = target.tier === "tier_a" ? boundTarget?.profileUrl : undefined;
         draft = draftFollowUpEmail({
@@ -4495,7 +4547,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           observedName: boundTarget?.observedName,
           observedCity: boundTarget?.observedCity,
           observedState: boundTarget?.observedState,
-          jurisdictionId: typeof body.jurisdictionId === "string" ? body.jurisdictionId : undefined,
+          jurisdictionId: normalizedJurisdictionId ?? followUpJurisdictionId(existing, person.addresses),
           allowedProfileHosts,
           authorizationRole: person.authorizationRole,
           writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -4505,7 +4557,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     } catch (err) {
       if (
         err instanceof MatchThresholdError ||
-        err instanceof NonPublicBrokerAcknowledgementError
+        err instanceof NonPublicBrokerAcknowledgementError ||
+        err instanceof CaliforniaResidencyRequiredError
       ) {
         return c.json({ error: err.message }, 400);
       }
@@ -4554,14 +4607,17 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     const personId = c.req.param("id");
 
     if (action === "mark_sent") {
-      if (typeof body.referenceId !== "string" || !/^req-[0-9a-f]{8}$/.test(body.referenceId)) {
-        return c.json({ error: "referenceId must match req- followed by eight lowercase hexadecimal characters." }, 400);
+      if (typeof body.referenceId !== "string" || !EMAIL_REFERENCE_PATTERN.test(body.referenceId)) {
+        return c.json({ error: EMAIL_REFERENCE_ERROR }, 400);
       }
       if (body.responseDeadlineDays !== undefined) {
         if (typeof body.responseDeadlineDays !== "number" || !Number.isInteger(body.responseDeadlineDays) || body.responseDeadlineDays < 1 || body.responseDeadlineDays > 120) {
           return c.json({ error: "responseDeadlineDays must be an integer from 1 to 120." }, 400);
         }
       }
+    }
+
+    if (action === "mark_sent" || action === "mark_final_notice_sent") {
       if (body.jurisdictionId !== undefined) {
         const explicit =
           typeof body.jurisdictionId === "string" ? getJurisdiction(body.jurisdictionId) : undefined;
@@ -4613,32 +4669,23 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         };
 
         if (action === "mark_sent") {
+          // The same reference means another letter about the request already on record.
+          const followUp = existing?.ref === body.referenceId ? existing : undefined;
+          if (!followUp && isEmailReferenceUsed(household, body.referenceId as string)) {
+            return c.json({ error: OUTDATED_LETTER_ERROR }, 409);
+          }
+          const listingId = typeof body.candidateId === "string" ? body.candidateId.trim() : "";
           const matchedCandidate =
-            target.tier === "tier_a"
-              ? (await resolveScoredCandidatesForBroker(ctx, person, household, brokerId, true)).find((candidate) =>
-                  typeof body.candidateId === "string" && body.candidateId.trim().length > 0
-                    ? candidate.candidate.candidateId === body.candidateId.trim() &&
-                      !candidate.dismissed &&
-                      candidate.score >= MATCH_CONFIDENCE_THRESHOLD
-                    : !candidate.dismissed && candidate.score >= MATCH_CONFIDENCE_THRESHOLD,
+            target.tier === "tier_a" && (listingId || !followUp?.observedTarget)
+              ? (await resolveScoredCandidatesForBroker(ctx, person, household, brokerId, true)).find(
+                  (candidate) =>
+                    (!listingId || candidate.candidate.candidateId === listingId) &&
+                    !candidate.dismissed &&
+                    candidate.score >= MATCH_CONFIDENCE_THRESHOLD,
                 )
               : undefined;
           const observedTarget = matchedCandidate
-            ? {
-                candidateId: matchedCandidate.candidate.candidateId,
-                ...(matchedCandidate.candidate.profileUrl
-                  ? { profileUrl: matchedCandidate.candidate.profileUrl }
-                  : {}),
-                ...(matchedCandidate.candidate.observedName
-                  ? { observedName: matchedCandidate.candidate.observedName }
-                  : {}),
-                ...(matchedCandidate.candidate.observedCity
-                  ? { observedCity: matchedCandidate.candidate.observedCity }
-                  : {}),
-                ...(matchedCandidate.candidate.observedState
-                  ? { observedState: matchedCandidate.candidate.observedState }
-                  : {}),
-              }
+            ? observedTargetFrom(matchedCandidate)
             : existing?.observedTarget;
           const jurisdictionAddresses =
             target.tier === "tier_a"
@@ -4646,24 +4693,25 @@ export function buildServer(options: WebServerOptions = {}): Hono {
                 ? [{ state: observedTarget.observedState }]
                 : []
               : person.addresses;
-          const resolvedJurisdiction = resolveJurisdiction(
-            typeof body.jurisdictionId === "string" ? body.jurisdictionId : undefined,
-            jurisdictionAddresses,
-          );
+          const resolvedJurisdiction =
+            typeof body.jurisdictionId === "string"
+              ? resolveJurisdiction(body.jurisdictionId, jurisdictionAddresses)
+              : limitCaliforniaToResidents(
+                  resolveJurisdiction(undefined, jurisdictionAddresses),
+                  person.addresses,
+                );
           const responseDeadlineDays =
             typeof body.responseDeadlineDays === "number"
               ? body.responseDeadlineDays
               : resolvedJurisdiction.responseDeadlineDays;
-          const dueAt = new Date(Date.now() + responseDeadlineDays * 86_400_000).toISOString();
           const emailRequest: BrokerEmailRequest = {
+            ...followUp,
             ref: body.referenceId as string,
             state: "sent",
-            sentAt: now,
-            dueAt,
-            brokerTicketId: existing?.brokerTicketId,
-            refusalCount: existing?.refusalCount ?? 0,
+            sentAt: followUp?.sentAt ?? now,
+            ...sentLawRecord({ jurisdictionId: resolvedJurisdiction.id, responseDeadlineDays }, now, followUp),
+            refusalCount: followUp?.refusalCount ?? 0,
             lastUpdatedAt: now,
-            jurisdictionId: resolvedJurisdiction.id,
             ...(observedTarget ? { observedTarget } : {}),
           };
           await saveBrokerEmailRequest(ctx.store, person.id, brokerId, emailRequest);
@@ -4678,16 +4726,16 @@ export function buildServer(options: WebServerOptions = {}): Hono {
                   personId: person.id,
                   brokerId,
                   direction: "outbound",
-                  kind: "initial",
+                  kind: followUp ? "follow_up" : "initial",
                   referenceId: emailRequest.ref,
-                  createdAt: emailRequest.sentAt,
+                  createdAt: now,
                 });
                 engineDb.transitionBrokerStage(person.id, brokerId, {
                   stage: "awaiting_broker_response",
                   slaDueAt: emailRequest.dueAt,
                   optOutChannel: "email",
-                  at: emailRequest.sentAt,
-                  eventType: "email_sent",
+                  at: now,
+                  eventType: followUp ? "follow_up_sent" : "email_sent",
                   summaryCode: "MANUAL_EMAIL_MARKED_SENT",
                 });
               },
@@ -4706,10 +4754,41 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         const emailRequest: BrokerEmailRequest = {
           ...existing,
           state: "final_notice_sent",
+          ...(typeof body.jurisdictionId === "string"
+            ? { jurisdictionId: getJurisdiction(body.jurisdictionId)!.id }
+            : {}),
           dueAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
           lastUpdatedAt: now,
         };
         await saveBrokerEmailRequest(ctx.store, person.id, brokerId, emailRequest);
+        try {
+          const freshHousehold = await ctx.store.load();
+          await withEngineDb(
+            ctx,
+            freshHousehold,
+            (engineDb) => {
+              engineDb.recordEmailMessage({
+                personId: person.id,
+                brokerId,
+                direction: "outbound",
+                kind: "final_notice",
+                referenceId: emailRequest.ref,
+                createdAt: now,
+              });
+              engineDb.transitionBrokerStage(person.id, brokerId, {
+                stage: "escalated",
+                slaDueAt: emailRequest.dueAt,
+                optOutChannel: "email",
+                at: now,
+                eventType: "follow_up_sent",
+                summaryCode: "MANUAL_FINAL_NOTICE_MARKED_SENT",
+              });
+            },
+            { insideStoreWriteLock: true },
+          );
+        } catch {
+          // Non-fatal: vault emailRequest already persisted.
+        }
         await record("submitted", { method: "email", emailState: "final_notice_sent", ref: existing.ref });
         return c.json({ emailRequest });
       }
@@ -4812,6 +4891,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
       const person = household.people.find((entry) => entry.id === personId);
       if (!person) return c.json({ error: "Person not found." }, 404);
+      let normalizedJurisdictionId: string | undefined;
       if (body.jurisdictionId !== undefined) {
         const explicit =
           typeof body.jurisdictionId === "string" ? getJurisdiction(body.jurisdictionId) : undefined;
@@ -4826,15 +4906,16 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             400,
           );
         }
-      }
-      if (body.jurisdictionId === "us-ca" && !isCaliforniaResident(person.addresses)) {
-        return c.json(
-          {
-            error:
-              "California CCPA / Delete Act requests require a current California residential address on the member's profile.",
-          },
-          400,
-        );
+        if (explicit.id === "us-ca" && !isCaliforniaResident(person.addresses)) {
+          return c.json(
+            {
+              error:
+                "California CCPA / Delete Act requests require a current California residential address on the member's profile.",
+            },
+            400,
+          );
+        }
+        normalizedJurisdictionId = explicit.id;
       }
 
       const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
@@ -4847,6 +4928,23 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
       const allowedProfileHosts = target.allowedProfileHosts;
       const existing = person.brokerRunHistory[brokerId]?.emailRequest;
+      const priorRequest = kind === "initial" ? openEmailRequest(existing, now()) : existing;
+      const previewReference = body.referenceId;
+      if (
+        previewReference !== undefined &&
+        (typeof previewReference !== "string" || !EMAIL_REFERENCE_PATTERN.test(previewReference))
+      ) {
+        return c.json({ error: EMAIL_REFERENCE_ERROR }, 400);
+      }
+      // The worker may have sent a letter, or the deadline may have passed, since the preview.
+      if (
+        previewReference !== undefined &&
+        (priorRequest
+          ? previewReference !== priorRequest.ref
+          : isEmailReferenceUsed(household, previewReference))
+      ) {
+        return c.json({ error: OUTDATED_LETTER_ERROR }, 409);
+      }
       let replyAlias: string;
       try {
         replyAlias =
@@ -4881,13 +4979,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
                 400,
               );
             }
-            boundObservedTarget = {
-              candidateId: match.candidate.candidateId,
-              ...(match.candidate.profileUrl ? { profileUrl: match.candidate.profileUrl } : {}),
-              ...(match.candidate.observedName ? { observedName: match.candidate.observedName } : {}),
-              ...(match.candidate.observedCity ? { observedCity: match.candidate.observedCity } : {}),
-              ...(match.candidate.observedState ? { observedState: match.candidate.observedState } : {}),
-            };
+            boundObservedTarget = observedTargetFrom(match);
             draft = draftRemovalEmail({
               brokerId,
               brokerName: target.brokerName,
@@ -4895,8 +4987,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               complianceEmail: target.complianceEmail,
               person: personToPiiProfile(person, household),
               match,
-              jurisdictionId: typeof body.jurisdictionId === "string" ? body.jurisdictionId : undefined,
-              referenceId: existing?.ref,
+              jurisdictionId: normalizedJurisdictionId,
+              referenceId: priorRequest?.ref ?? previewReference,
               allowedProfileHosts,
               authorizationRole: person.authorizationRole,
               writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -4912,8 +5004,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               person: personToPiiProfile(person, household),
               acknowledgeNonPublicBroker: body.acknowledgeNonPublicBroker === true,
               cppaBrokerId: target.tierBEntry?.cppaBrokerId,
-              jurisdictionId: typeof body.jurisdictionId === "string" ? body.jurisdictionId : undefined,
-              referenceId: existing?.ref,
+              jurisdictionId: normalizedJurisdictionId,
+              referenceId: priorRequest?.ref ?? previewReference,
               authorizationRole: person.authorizationRole,
               writtenPermissionOnFile: person.writtenPermissionOnFile,
               replyToEmail: replyAlias,
@@ -4932,23 +5024,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             ).find(
               (candidate) => !candidate.dismissed && candidate.score >= MATCH_CONFIDENCE_THRESHOLD,
             );
-            if (latestConfirmed) {
-              boundObservedTarget = {
-                candidateId: latestConfirmed.candidate.candidateId,
-                ...(latestConfirmed.candidate.profileUrl
-                  ? { profileUrl: latestConfirmed.candidate.profileUrl }
-                  : {}),
-                ...(latestConfirmed.candidate.observedName
-                  ? { observedName: latestConfirmed.candidate.observedName }
-                  : {}),
-                ...(latestConfirmed.candidate.observedCity
-                  ? { observedCity: latestConfirmed.candidate.observedCity }
-                  : {}),
-                ...(latestConfirmed.candidate.observedState
-                  ? { observedState: latestConfirmed.candidate.observedState }
-                  : {}),
-              };
-            }
+            if (latestConfirmed) boundObservedTarget = observedTargetFrom(latestConfirmed);
           }
           draft = draftFollowUpEmail({
             kind: kind as FollowUpEmailKind,
@@ -4965,7 +5041,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             observedName: boundObservedTarget?.observedName,
             observedCity: boundObservedTarget?.observedCity,
             observedState: boundObservedTarget?.observedState,
-            jurisdictionId: typeof body.jurisdictionId === "string" ? body.jurisdictionId : undefined,
+            jurisdictionId: normalizedJurisdictionId ?? followUpJurisdictionId(existing, person.addresses),
             allowedProfileHosts,
             authorizationRole: person.authorizationRole,
             writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -4975,7 +5051,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       } catch (err) {
         if (
           err instanceof MatchThresholdError ||
-          err instanceof NonPublicBrokerAcknowledgementError
+          err instanceof NonPublicBrokerAcknowledgementError ||
+          err instanceof CaliforniaResidencyRequiredError
         ) {
           return c.json({ error: err.message }, 400);
         }
@@ -4988,14 +5065,14 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           brokerId,
           transport: runtimeMail,
           household,
-          existingRequest: existing,
+          existingRequest: priorRequest,
           replyAlias,
           now: new Date(now()),
           sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail,
         });
 
         const nowIso = sent.sentAt;
-        const dueAt = existing?.dueAt ?? new Date(Date.parse(nowIso) + draft.responseDeadlineDays * 86_400_000).toISOString();
+        const law = sentLawRecord(draft, nowIso, priorRequest);
         const nextState: EmailRequestState =
           kind === "final_notice"
             ? "final_notice_sent"
@@ -5006,20 +5083,29 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         const emailRequest: BrokerEmailRequest = {
           ref: draft.referenceId,
           state: nextState,
-          sentAt: existing?.sentAt ?? nowIso,
-          dueAt,
-          ...(existing?.brokerTicketId ? { brokerTicketId: existing.brokerTicketId } : {}),
-          refusalCount: existing?.refusalCount ?? 0,
+          sentAt: priorRequest?.sentAt ?? nowIso,
+          ...law,
+          ...(priorRequest?.brokerTicketId ? { brokerTicketId: priorRequest.brokerTicketId } : {}),
+          refusalCount: priorRequest?.refusalCount ?? 0,
           lastUpdatedAt: nowIso,
           transport: "smtp",
           messageId: sent.messageId,
           replyAlias: sent.replyAlias,
-          ...(existing?.lastReplyMessageId ? { lastReplyMessageId: existing.lastReplyMessageId } : {}),
-          jurisdictionId: existing?.jurisdictionId ?? draft.jurisdictionId,
+          ...(priorRequest?.lastReplyMessageId ? { lastReplyMessageId: priorRequest.lastReplyMessageId } : {}),
           ...(boundObservedTarget ? { observedTarget: boundObservedTarget } : {}),
         };
 
-        await saveBrokerEmailRequest(ctx.store, person.id, brokerId, emailRequest);
+        try {
+          await saveBrokerEmailRequest(ctx.store, person.id, brokerId, emailRequest);
+        } catch {
+          return c.json(
+            {
+              error:
+                "The email was sent, but it could not be saved to your vault. Do not send it again. Mark it as sent instead.",
+            },
+            500,
+          );
+        }
         try {
           const freshHousehold = await ctx.store.load();
           await withEngineDb(
@@ -5042,7 +5128,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               });
               engineDb.transitionBrokerStage(person.id, brokerId, {
                 stage: kind === "final_notice" ? "escalated" : "awaiting_broker_response",
-                slaDueAt: dueAt,
+                slaDueAt: law.dueAt,
                 optOutChannel: "email",
                 at: nowIso,
                 eventType: kind === "initial" ? "email_sent" : "follow_up_sent",

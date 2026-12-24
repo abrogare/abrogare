@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LocalEncryptedFileStore,
   loadBundledTierBCatalog,
@@ -347,4 +347,201 @@ describe("Spec 007 (AC-6, AC-8): First-class CPPA & California Delete Act Web AP
   it("verifies updatePersonDropTracking is exported cleanly through @abrogare/core", () => {
     expect(typeof updatePersonDropTracking).toBe("function");
   });
+
+  it("Spec 028 (AC-2, AC-3): rejects us-ca, US-CA, and ' us-ca' on email-draft and email-send for non-CA members without sending, while allowing eligible CA residents", async () => {
+    const sendSmtpEmailFn = vi.fn().mockResolvedValue({
+      messageId: "<req-ca-test@example.com>",
+      acceptedAt: "2026-12-22T12:00:00.000Z",
+      serverResponse: "250 OK",
+    });
+
+    const app = buildServer({
+      sendSmtpEmailFn,
+      now: () => Date.parse("2026-12-22T12:00:00.000Z"),
+      onRegisterCleanup: (fn) => {
+        cleanup = fn;
+      },
+    });
+
+    const unlockRes = await app.request("/api/unlock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ passphrase: SYNTHETIC_PASS, confirmPassphrase: SYNTHETIC_PASS }),
+    });
+    expect(unlockRes.status).toBe(200);
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: extractCookie(unlockRes),
+      Origin: "http://127.0.0.1:4173",
+    };
+
+    // Configure SMTP transport so email-send would genuinely transmit if the residency guard were bypassed
+    const settingsRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        emailTransport: {
+          smtpHost: "smtp.purelymail.com",
+          smtpPort: 465,
+          smtpSecurity: "tls",
+          username: "optout@example.com",
+          fromAddress: "optout@example.com",
+          password: "vault-pw",
+          aliasStrategy: "symbolic_subaddress",
+          maxEmailsPerDay: 5,
+        },
+      }),
+    });
+    expect(settingsRes.status).toBe(200);
+
+    const waAddRes = await app.request("/api/people", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        firstName: "Sam",
+        lastName: "Rain",
+        emails: ["sam@example.com"],
+        addresses: [{ street: "10 Pine St", city: "Seattle", state: "WA", zip: "98101", country: "US" }],
+      }),
+    });
+    expect(waAddRes.status).toBe(201);
+    const waPerson = (await waAddRes.json()) as { id: string };
+
+    const caAddRes = await app.request("/api/people", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        firstName: "Jane",
+        lastName: "Doe",
+        emails: ["jane@example.com"],
+        addresses: [{ street: "100 Capitol Mall", city: "Sacramento", state: "CA", zip: "95814", country: "US" }],
+      }),
+    });
+    expect(caAddRes.status).toBe(201);
+    const caPerson = (await caAddRes.json()) as { id: string };
+
+    const sensitiveBroker = loadBundledTierBCatalog().entries.find(
+      (entry) =>
+        Boolean(entry.complianceEmail) &&
+        Object.values(entry.disclosures).some((flag) => flag === true),
+    );
+    expect(sensitiveBroker).toBeDefined();
+    if (!sensitiveBroker) return;
+
+    // AC-2: Non-California member rejected on both email-draft and email-send for all us-ca variants
+    for (const variant of ["us-ca", "US-CA", " us-ca"]) {
+      const draftRes = await app.request(
+        `/api/people/${waPerson.id}/brokers/${sensitiveBroker.id}/email-draft`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            kind: "initial",
+            jurisdictionId: variant,
+            acknowledgeNonPublicBroker: true,
+          }),
+        },
+      );
+      expect(draftRes.status).toBe(400);
+      const draftJson = (await draftRes.json()) as { error?: string; draft?: unknown };
+      expect(draftJson.draft).toBeUndefined();
+      expect(draftJson.error).toMatch(/California/i);
+
+      const sendRes = await app.request(
+        `/api/people/${waPerson.id}/brokers/${sensitiveBroker.id}/email-send`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            kind: "initial",
+            jurisdictionId: variant,
+            acknowledgeNonPublicBroker: true,
+          }),
+        },
+      );
+      expect(sendRes.status).toBe(400);
+      const sendJson = (await sendRes.json()) as { error?: string; sent?: unknown; draft?: unknown };
+      expect(sendJson.sent).toBeUndefined();
+      expect(sendJson.draft).toBeUndefined();
+      expect(sendJson.error).toMatch(/California/i);
+    }
+
+    expect(sendSmtpEmailFn).not.toHaveBeenCalled();
+    const store = new LocalEncryptedFileStore(storePath, SYNTHETIC_PASS);
+    const afterReject = await store.load();
+    const waStored = afterReject.people.find((p) => p.id === waPerson.id);
+    expect(waStored?.brokerRunHistory[sensitiveBroker.id]?.emailRequest).toBeUndefined();
+
+    // AC-3: Eligible California resident gets canonical "us-ca" and intended CCPA / Delete Act + § 1798.121 clauses
+    for (const variant of ["us-ca", "US-CA", " us-ca"]) {
+      const caDraftRes = await app.request(
+        `/api/people/${caPerson.id}/brokers/${sensitiveBroker.id}/email-draft`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            kind: "initial",
+            jurisdictionId: variant,
+            acknowledgeNonPublicBroker: true,
+          }),
+        },
+      );
+      expect(caDraftRes.status).toBe(200);
+      const caDraftJson = (await caDraftRes.json()) as {
+        draft: { jurisdictionId: string; body: string; sensitivePiCategoriesInvoked: string[] };
+      };
+      expect(caDraftJson.draft.jurisdictionId).toBe("us-ca");
+      expect(caDraftJson.draft.body).toMatch(/1798\.99\.80/);
+      expect(caDraftJson.draft.body).toMatch(/1798\.121/);
+      expect(caDraftJson.draft.sensitivePiCategoriesInvoked.length).toBeGreaterThan(0);
+    }
+
+    const caSendRes = await app.request(
+      `/api/people/${caPerson.id}/brokers/${sensitiveBroker.id}/email-send`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          kind: "initial",
+          jurisdictionId: "US-CA",
+          acknowledgeNonPublicBroker: true,
+        }),
+      },
+    );
+    expect(caSendRes.status).toBe(200);
+    expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
+    const afterSend = await store.load();
+    const caStored = afterSend.people.find((p) => p.id === caPerson.id);
+    expect(caStored?.brokerRunHistory[sensitiveBroker.id]?.emailRequest?.jurisdictionId).toBe("us-ca");
+
+    // A California resident who picks the general US letter gets it, not the inferred California one
+    const otherBroker = loadBundledTierBCatalog().entries.find(
+      (entry) => Boolean(entry.complianceEmail) && entry.id !== sensitiveBroker.id,
+    );
+    expect(otherBroker).toBeDefined();
+    if (!otherBroker) return;
+    const generalChoice = JSON.stringify({
+      kind: "initial",
+      jurisdictionId: "us-general",
+      acknowledgeNonPublicBroker: true,
+    });
+    const generalDraftRes = await app.request(
+      `/api/people/${caPerson.id}/brokers/${otherBroker.id}/email-draft`,
+      { method: "POST", headers, body: generalChoice },
+    );
+    expect(generalDraftRes.status).toBe(200);
+    const generalDraft = (await generalDraftRes.json()) as { draft: { jurisdictionId: string } };
+    expect(generalDraft.draft.jurisdictionId).toBe("us-general");
+
+    const generalSendRes = await app.request(
+      `/api/people/${caPerson.id}/brokers/${otherBroker.id}/email-send`,
+      { method: "POST", headers, body: generalChoice },
+    );
+    expect(generalSendRes.status).toBe(200);
+    const afterGeneral = await store.load();
+    expect(
+      afterGeneral.people.find((p) => p.id === caPerson.id)?.brokerRunHistory[otherBroker.id]?.emailRequest
+        ?.jurisdictionId,
+    ).toBe("us-general");
+  }, 20_000);
 });

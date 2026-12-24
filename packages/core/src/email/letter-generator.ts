@@ -14,8 +14,12 @@ import {
 import type { TierBBrokerDisclosures } from "../brokers/catalog-schema.js";
 import type { PiiField, PiiProfile } from "../pii.js";
 import type { AuthorizationRole } from "../people/types.js";
-import { resolveJurisdiction } from "./jurisdictions.js";
-import { extractSensitivePiCategories, isCaliforniaResident } from "./cppa-compliance.js";
+import { getJurisdiction, resolveJurisdiction, type JurisdictionInfo } from "./jurisdictions.js";
+import {
+  extractSensitivePiCategories,
+  isCaliforniaResident,
+  limitCaliforniaToResidents,
+} from "./cppa-compliance.js";
 
 export const MAX_MAILTO_URL_LENGTH = 1800;
 
@@ -40,6 +44,30 @@ export class NonPublicBrokerAcknowledgementError extends Error {
     );
     this.name = "NonPublicBrokerAcknowledgementError";
   }
+}
+
+export class CaliforniaResidencyRequiredError extends Error {
+  constructor() {
+    super(
+      "California CCPA / Delete Act requests require a current California residential address on the member's profile.",
+    );
+    this.name = "CaliforniaResidencyRequiredError";
+  }
+}
+
+function resolveLetterJurisdiction(
+  jurisdictionId: string | undefined,
+  inferenceAddresses: ReadonlyArray<{ state?: string; country?: string }>,
+  memberAddresses: ReadonlyArray<{ state?: string; country?: string }>,
+): JurisdictionInfo {
+  const explicit = jurisdictionId ? getJurisdiction(jurisdictionId) : undefined;
+  if (explicit?.id === "us-ca" && !isCaliforniaResident(memberAddresses)) {
+    throw new CaliforniaResidencyRequiredError();
+  }
+  return limitCaliforniaToResidents(
+    resolveJurisdiction(explicit?.id, inferenceAddresses),
+    memberAddresses,
+  );
 }
 
 export interface DraftRegistryDeletionEmailInput {
@@ -348,6 +376,7 @@ function authorizationFraming(
   person: PiiProfile,
   role: AuthorizationRole | undefined,
   writtenPermissionOnFile: boolean | undefined,
+  jurisdictionId: string,
   displayNameOverride?: string,
   allowVaultNameFallback = true,
 ): {
@@ -370,8 +399,9 @@ function authorizationFraming(
   if (role === "authorized_adult") {
     const subjectRef = name || "the individual referenced in the listing below";
     const followUpRef = name || "the individual referenced below";
+    const permissionRule = jurisdictionId === "us-ca" ? " under applicable law, such as 11 CCR § 7063" : "";
     const permissionClause = writtenPermissionOnFile
-      ? " with signed written permission on file (available upon request under applicable law, such as 11 CCR § 7063)"
+      ? ` with signed written permission on file (available upon request${permissionRule})`
       : " with their permission (direct confirmation or signed permission can be provided upon request)";
     return {
       initialClause: `as an authorized agent on behalf of ${subjectRef}${permissionClause}, `,
@@ -464,13 +494,16 @@ export function draftRemovalEmail(input: DraftRemovalEmailInput): EmailLetterDra
   // Anti-enrichment (Spec 011): when caller did not explicitly choose a
   // jurisdiction, infer ONLY from the broker's observedState — never from
   // vault person.addresses[0].state, which would disclose a user's current
-  // state of residence via the cited state privacy statute.
+  // state of residence via the cited state privacy statute. The one exception:
+  // a California listing cites California law only for a current resident
+  // (Spec 028 AC-4), because nobody else can claim it.
   const observedAddressesForJurisdiction = input.match.candidate.observedState?.trim()
     ? [{ state: input.match.candidate.observedState.trim(), country: "US" }]
     : [{ country: "US" }];
-  const jurisdiction = resolveJurisdiction(
+  const jurisdiction = resolveLetterJurisdiction(
     input.jurisdictionId,
     observedAddressesForJurisdiction,
+    input.person.addresses,
   );
   // Never blindly trust caller-supplied `match.matchedName` at the drafting boundary:
   // only treat a former/maiden name as verified when it is (a) a stored non-primary variant on
@@ -514,6 +547,7 @@ export function draftRemovalEmail(input: DraftRemovalEmailInput): EmailLetterDra
     input.person,
     input.authorizationRole,
     input.writtenPermissionOnFile,
+    jurisdiction.id,
     target.displayName,
     false,
   );
@@ -599,7 +633,11 @@ export function draftRegistryDeletionEmail(
     input.referenceId === undefined
       ? generateReferenceId()
       : validateReferenceId(input.referenceId);
-  const jurisdiction = resolveJurisdiction(input.jurisdictionId, input.person.addresses);
+  const jurisdiction = resolveLetterJurisdiction(
+    input.jurisdictionId,
+    input.person.addresses,
+    input.person.addresses,
+  );
   const includedFormerNames =
     input.includeFormerNames === true
       ? (input.person.formerNames ?? [])
@@ -620,6 +658,7 @@ export function draftRegistryDeletionEmail(
     input.person,
     input.authorizationRole,
     input.writtenPermissionOnFile,
+    jurisdiction.id,
   );
   const sensitivePi = buildSensitivePiClause(jurisdiction.id, input.person, input.brokerDisclosures);
   const subject = `Data Deletion and Do-Not-Sell/Share Request [${referenceId}]`;
@@ -668,7 +707,11 @@ export function draftFollowUpEmail(input: DraftFollowUpEmailInput): EmailLetterD
       ? [{ state: input.observedState.trim(), country: "US" }]
       : [{ country: "US" }]
     : input.person.addresses;
-  const jurisdiction = resolveJurisdiction(input.jurisdictionId, jurisdictionAddresses);
+  const jurisdiction = resolveLetterJurisdiction(
+    input.jurisdictionId,
+    jurisdictionAddresses,
+    input.person.addresses,
+  );
 
   let disclosure: {
     fieldsIncluded: PiiField[];
@@ -720,6 +763,7 @@ export function draftFollowUpEmail(input: DraftFollowUpEmailInput): EmailLetterD
     input.person,
     input.authorizationRole,
     input.writtenPermissionOnFile,
+    jurisdiction.id,
     observedTarget?.displayName,
     !isTierA,
   );

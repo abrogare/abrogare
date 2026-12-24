@@ -1,15 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { BrokerAdapter } from "@abrogare/core";
+import { LocalEncryptedFileStore, type BrokerAdapter } from "@abrogare/core";
 import { buildServer as rawBuildServer } from "./server.js";
 import { withCookieJar } from "./test-cookie-jar.js";
 
 const buildServer: typeof rawBuildServer = (options) => withCookieJar(rawBuildServer(options));
 const ORIGIN = "http://127.0.0.1:4173";
 
-function buildMockBroker(): BrokerAdapter {
+// Every vault load and save derives a key, so these tests can pass 5 seconds on a busy machine.
+vi.setConfig({ testTimeout: 20_000 });
+
+const SEATTLE_LISTING = {
+  candidateId: "cand-1",
+  observedName: "Jane Doe",
+  observedCity: "Seattle",
+  observedState: "WA",
+  profileUrl: "https://www.spokeo.com/Jane-Doe/Washington/Seattle/p123",
+};
+
+function buildMockBroker(listing = SEATTLE_LISTING): BrokerAdapter {
   return {
     brokerId: "spokeo",
     brokerName: "Spokeo",
@@ -23,15 +34,7 @@ function buildMockBroker(): BrokerAdapter {
     searchFields: ["firstName", "lastName", "addresses"],
     requiredFields: ["firstName", "lastName", "emails", "addresses"],
     async search() {
-      return [
-        {
-          candidateId: "cand-1",
-          observedName: "Jane Doe",
-          observedCity: "Seattle",
-          observedState: "WA",
-          profileUrl: "https://www.spokeo.com/Jane-Doe/Washington/Seattle/p123",
-        },
-      ];
+      return [listing];
     },
     async optOut() {
       return {
@@ -80,7 +83,7 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
     });
   }
 
-  async function unlockAndSeed(app: ReturnType<typeof buildServer>) {
+  async function unlockAndSeed(app: ReturnType<typeof buildServer>, pastAddresses: object[] = []) {
     const unlockRes = await authed(app, "/api/unlock", {
       method: "POST",
       body: JSON.stringify({ passphrase: "test-pass", confirmPassphrase: "test-pass" }),
@@ -94,13 +97,314 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
         lastName: "Doe",
         emails: ["jane@example.com"],
         phones: [],
-        addresses: [{ street: "100 Main St", city: "Seattle", state: "WA", zip: "98101", country: "US" }],
+        addresses: [
+          { street: "100 Main St", city: "Seattle", state: "WA", zip: "98101", country: "US" },
+          ...pastAddresses,
+        ],
       }),
     });
     expect(personRes.status).toBe(201);
     const created = (await personRes.json()) as { id: string };
     return created.id;
   }
+
+  const CALIFORNIA_LAW = /California Consumer|Delete Act|Cal\. Civ\. Code|CCR/;
+
+  /** A Washington member whose only listing is an old California address. */
+  async function setupOldCaliforniaListing() {
+    const sendSmtpEmailFn = vi.fn().mockResolvedValue({
+      messageId: "<req-old-ca@example.com>",
+      acceptedAt: "2026-12-15T12:00:00.000Z",
+      serverResponse: "250 OK",
+    });
+    const oldListing = {
+      candidateId: "cand-1",
+      observedName: "Jane Doe",
+      observedCity: "Fresno",
+      observedState: "CA",
+      profileUrl: "https://www.spokeo.com/Jane-Doe/California/Fresno/p123",
+    };
+    const app = buildServer({
+      getAdapter: (id) => (id === "spokeo" ? buildMockBroker(oldListing) : undefined),
+      withBrowserPage: async (fn) => fn({} as never),
+      sendSmtpEmailFn,
+      now: () => Date.parse("2026-12-15T12:00:00.000Z"),
+    });
+    const personId = await unlockAndSeed(app, [
+      { street: "9 Old Rd", city: "Fresno", state: "CA", zip: "93701", country: "US" },
+    ]);
+    await authed(app, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        emailTransport: {
+          smtpHost: "smtp.example.com",
+          smtpPort: 465,
+          smtpSecurity: "tls",
+          username: "optout@example.com",
+          fromAddress: "optout@example.com",
+          password: "vault-pw",
+          aliasStrategy: "symbolic_subaddress",
+          maxEmailsPerDay: 5,
+        },
+      }),
+    });
+    const runRes = await authed(app, `/api/people/${personId}/runs`, {
+      method: "POST",
+      body: JSON.stringify({ brokerIds: ["spokeo"], mode: "search-only" }),
+    });
+    const { jobId } = (await runRes.json()) as { jobId: string };
+    await vi.waitFor(
+      async () => {
+        const job = (await (await authed(app, `/api/runs/${jobId}`)).json()) as { status: string };
+        expect(job.status).toBe("completed");
+      },
+      { timeout: 10_000 },
+    );
+    const post = async (route: string, body: object) => {
+      const res = await authed(app, `/api/people/${personId}/brokers/spokeo/${route}`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(200);
+      return res;
+    };
+    const storedRequest = async () => {
+      const household = await new LocalEncryptedFileStore(storePath, "test-pass").load();
+      return household.people[0]?.brokerRunHistory.spokeo?.emailRequest;
+    };
+    const dashboardDueAt = async () => {
+      const res = await authed(app, `/api/people/${personId}/dashboard`);
+      const rows = (await res.json()) as Array<{ brokerId: string; slaDueAt: string | null }>;
+      return rows.find((row) => row.brokerId === "spokeo")?.slaDueAt;
+    };
+    return { app, personId, sendSmtpEmailFn, post, storedRequest, dashboardDueAt };
+  }
+
+  it("Spec 028 AC-5: an old California listing is drafted, sent, and recorded under general US terms", async () => {
+    const { sendSmtpEmailFn, post, storedRequest } = await setupOldCaliforniaListing();
+    const draftRes = await post("email-draft", { kind: "initial", candidateId: "cand-1" });
+    const { draft } = (await draftRes.json()) as { draft: { jurisdictionId: string; body: string } };
+    expect(draft.jurisdictionId).toBe("us-general");
+    expect(draft.body).not.toMatch(CALIFORNIA_LAW);
+
+    await post("email-send", {
+      kind: "initial",
+      candidateId: "cand-1",
+      jurisdictionId: draft.jurisdictionId,
+    });
+    expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(sendSmtpEmailFn.mock.calls)).not.toMatch(CALIFORNIA_LAW);
+    expect((await storedRequest())?.jurisdictionId).toBe("us-general");
+  });
+
+  it.each([
+    ["email-send", { kind: "initial", candidateId: "cand-1" }],
+    ["email-status", { action: "mark_sent", referenceId: "req-0a1b2c3d", candidateId: "cand-1" }],
+  ])("Spec 028 AC-5: %s records general US terms when no law is chosen", async (route, body) => {
+    const { post, storedRequest } = await setupOldCaliforniaListing();
+    await post(route, body);
+    expect((await storedRequest())?.jurisdictionId).toBe("us-general");
+  });
+
+  it.each([
+    ["a reminder with no law chosen", { kind: "overdue_reminder" }],
+    ["a resend under general US terms", { kind: "initial", candidateId: "cand-1", jurisdictionId: "us-general" }],
+  ])("Spec 028 AC-6: %s moves a request stored under California law to general US terms", async (_name, body) => {
+    const { sendSmtpEmailFn, post, storedRequest } = await setupOldCaliforniaListing();
+    await post("email-status", {
+      action: "mark_sent",
+      referenceId: "req-0a1b2c3d",
+      candidateId: "cand-1",
+      jurisdictionId: "us-ca",
+    });
+    expect((await storedRequest())?.jurisdictionId).toBe("us-ca");
+
+    await post("email-send", body);
+    expect(JSON.stringify(sendSmtpEmailFn.mock.calls)).not.toMatch(CALIFORNIA_LAW);
+    const stored = await storedRequest();
+    expect(stored?.jurisdictionId).toBe("us-general");
+    expect(Date.parse(stored!.dueAt) - Date.parse(stored!.sentAt)).toBe(30 * 86_400_000);
+  });
+
+  it("Spec 028 AC-6: a follow-up with no law chosen keeps the law its request was sent under", async () => {
+    const { sendSmtpEmailFn, post, storedRequest } = await setupOldCaliforniaListing();
+    await post("email-status", {
+      action: "mark_sent",
+      referenceId: "req-0a1b2c3d",
+      candidateId: "cand-1",
+      jurisdictionId: "us-or",
+    });
+    const original = await storedRequest();
+
+    const draftRes = await post("email-draft", { kind: "overdue_reminder" });
+    const { draft } = (await draftRes.json()) as { draft: { jurisdictionId: string } };
+    expect(draft.jurisdictionId).toBe("us-or");
+
+    await post("email-send", { kind: "overdue_reminder" });
+    expect(JSON.stringify(sendSmtpEmailFn.mock.calls)).toContain("Oregon Consumer Privacy Act");
+    expect(await storedRequest()).toMatchObject({ jurisdictionId: "us-or", dueAt: original!.dueAt });
+  });
+
+  it("Spec 028 AC-6: marking a final notice sent by hand records the law that notice used", async () => {
+    const { post, storedRequest, dashboardDueAt } = await setupOldCaliforniaListing();
+    await post("email-status", {
+      action: "mark_sent",
+      referenceId: "req-0a1b2c3d",
+      candidateId: "cand-1",
+      jurisdictionId: "us-ca",
+    });
+    const draftRes = await post("email-draft", { kind: "final_notice" });
+    const { draft } = (await draftRes.json()) as { draft: { jurisdictionId: string } };
+    expect(draft.jurisdictionId).toBe("us-general");
+
+    await post("email-status", {
+      action: "mark_final_notice_sent",
+      jurisdictionId: ` ${draft.jurisdictionId.toUpperCase()}`,
+    });
+    const stored = await storedRequest();
+    expect(stored).toMatchObject({ state: "final_notice_sent", jurisdictionId: "us-general" });
+    // The scheduler reads the same date, so a stale one would queue a second final notice.
+    expect(await dashboardDueAt()).toBe(stored!.dueAt);
+  });
+
+  it("Spec 028 AC-6: marking a reminder sent by hand keeps the request's original dates and listing", async () => {
+    const { post, storedRequest } = await setupOldCaliforniaListing();
+    await post("email-send", { kind: "initial", candidateId: "cand-1" });
+    const original = await storedRequest();
+    expect(original?.sentAt).toBe("2026-12-15T12:00:00.000Z");
+
+    const draftRes = await post("email-draft", { kind: "overdue_reminder" });
+    const { draft } = (await draftRes.json()) as { draft: { referenceId: string; jurisdictionId: string } };
+    await post("email-status", {
+      action: "mark_sent",
+      referenceId: draft.referenceId,
+      jurisdictionId: draft.jurisdictionId,
+    });
+    const { ref, sentAt, dueAt, observedTarget } = original!;
+    expect(await storedRequest()).toMatchObject({ ref, sentAt, dueAt, observedTarget });
+
+    // A new reference is a new request, with its own deadline.
+    await post("email-status", { action: "mark_sent", referenceId: "req-99999999", candidateId: "cand-1" });
+    expect(Date.parse((await storedRequest())!.dueAt)).toBeGreaterThan(Date.parse(dueAt));
+  });
+
+  it.each([
+    ["its deadline has passed", { dueAt: "2026-12-14T00:00:00.000Z" }],
+    ["the broker said it was done", { state: "done_claimed" }],
+  ])("Spec 028 AC-6: an initial letter starts a new request once %s", async (_reason, ended) => {
+    const { post, storedRequest } = await setupOldCaliforniaListing();
+    await post("email-send", { kind: "initial", candidateId: "cand-1" });
+    const store = new LocalEncryptedFileStore(storePath, "test-pass");
+    const endRequest = async () => {
+      const household = await store.load();
+      const request = household.people[0]!.brokerRunHistory.spokeo!.emailRequest!;
+      Object.assign(request, { sentAt: "2026-11-01T00:00:00.000Z", refusalCount: 1 }, ended);
+      await store.save(household);
+      return request.ref;
+    };
+
+    // Kept dates would make the new letter overdue at once and queue a final notice.
+    const firstRef = await endRequest();
+    await post("email-send", { kind: "initial", candidateId: "cand-1" });
+    const resent = (await storedRequest())!;
+    expect(resent).toMatchObject({ state: "sent", sentAt: "2026-12-15T12:00:00.000Z", refusalCount: 0 });
+    expect(resent.ref).not.toBe(firstRef);
+    expect(Date.parse(resent.dueAt)).toBeGreaterThan(Date.parse(resent.sentAt));
+
+    const secondRef = await endRequest();
+    const draftRes = await post("email-draft", { kind: "initial", candidateId: "cand-1" });
+    expect(((await draftRes.json()) as { draft: { referenceId: string } }).draft.referenceId).not.toBe(secondRef);
+  });
+
+  it.each([
+    ["another letter was sent first", {}],
+    ["its request's deadline passed", { dueAt: "2026-12-14T00:00:00.000Z" }],
+    ["its reference belongs to another broker", { movedTo: "whitepages" }],
+  ])("Spec 028 AC-7: a preview is refused, not sent, once %s", async (reason, change) => {
+    const { app, personId, sendSmtpEmailFn, post, storedRequest } = await setupOldCaliforniaListing();
+    const letter = { kind: "initial", candidateId: "cand-1" };
+    const preview = async () => {
+      const res = await post("email-draft", letter);
+      return ((await res.json()) as { draft: { referenceId: string } }).draft.referenceId;
+    };
+    let previewRef = await preview();
+    await post("email-send", letter);
+    if (reason !== "another letter was sent first") {
+      previewRef = await preview();
+      const store = new LocalEncryptedFileStore(storePath, "test-pass");
+      const household = await store.load();
+      const history = household.people[0]!.brokerRunHistory;
+      if ("movedTo" in change) {
+        history[change.movedTo!] = history.spokeo!;
+        delete history.spokeo;
+      } else {
+        Object.assign(history.spokeo!.emailRequest!, change);
+      }
+      await store.save(household);
+    }
+    const before = await storedRequest();
+
+    for (const [route, body] of [
+      ["email-send", { ...letter, referenceId: previewRef }],
+      ...("movedTo" in change
+        ? [["email-status", { action: "mark_sent", candidateId: "cand-1", referenceId: previewRef }] as const]
+        : []),
+    ] as const) {
+      const res = await authed(app, `/api/people/${personId}/brokers/spokeo/${route}`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      expect(res.status, route).toBe(409);
+      expect(((await res.json()) as { error: string }).error).toMatch(/out of date/);
+    }
+    expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
+    expect(await storedRequest()).toEqual(before);
+  });
+
+  it("Spec 028 AC-7: a malformed preview reference is refused, not replaced", async () => {
+    const { app, personId, sendSmtpEmailFn } = await setupOldCaliforniaListing();
+    const res = await authed(app, `/api/people/${personId}/brokers/spokeo/email-send`, {
+      method: "POST",
+      body: JSON.stringify({ kind: "initial", candidateId: "cand-1", referenceId: "req-nope" }),
+    });
+    expect(res.status).toBe(400);
+    expect(sendSmtpEmailFn).not.toHaveBeenCalled();
+  });
+
+  it("Spec 028 AC-6: an older spelling of the same law keeps the due date", async () => {
+    const { post, storedRequest } = await setupOldCaliforniaListing();
+    await post("email-send", { kind: "initial", candidateId: "cand-1", jurisdictionId: "us-or" });
+    const store = new LocalEncryptedFileStore(storePath, "test-pass");
+    const household = await store.load();
+    const request = household.people[0]!.brokerRunHistory.spokeo!.emailRequest!;
+    Object.assign(request, { jurisdictionId: " US-OR ", dueAt: "2027-02-01T00:00:00.000Z" });
+    await store.save(household);
+
+    await post("email-send", { kind: "overdue_reminder" });
+    expect(await storedRequest()).toMatchObject({
+      jurisdictionId: "us-or",
+      dueAt: "2027-02-01T00:00:00.000Z",
+    });
+  });
+
+  it("says a letter was sent when the vault cannot be saved afterwards, so it is not sent twice", async () => {
+    const { app, personId, sendSmtpEmailFn } = await setupOldCaliforniaListing();
+    sendSmtpEmailFn.mockImplementationOnce(async () => {
+      rmSync(storePath);
+      mkdirSync(storePath);
+      return {
+        messageId: "<unsaved@example.com>",
+        acceptedAt: "2026-12-15T12:00:00.000Z",
+        serverResponse: "250 OK",
+      };
+    });
+    const res = await authed(app, `/api/people/${personId}/brokers/spokeo/email-send`, {
+      method: "POST",
+      body: JSON.stringify({ kind: "initial", candidateId: "cand-1" }),
+    });
+    expect(res.status).toBe(500);
+    expect(((await res.json()) as { error: string }).error).toMatch(/was sent.*Do not send it again/);
+  });
 
   it("masks SMTP/IMAP passwords in GET/PUT /api/settings and tests via /api/settings/test-email", async () => {
     const testSmtpFn = vi.fn().mockResolvedValue({ ok: true as const, host: "smtp.purelymail.com", port: 465 });

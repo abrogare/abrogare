@@ -495,7 +495,9 @@ code and CI — not just prose — across five layers:
    and web-form `optOut()` inputs construct outbound identity purely from
    `SearchCandidate` broker-observed fields plus a branded `BrokerReplyContact`
    — never reading vault `person.addresses[0]`, never inferring current state of
-   residence into default legal statutes when `jurisdictionId` is omitted, and
+   residence into default legal statutes when `jurisdictionId` is omitted
+   (except that a California listing cites California law only for a current
+   California resident, and gets general US terms otherwise; Spec 028), and
    never substituting current legal names over stale, misspelled, maiden, or
    nameless listings.
 2. **Two-pass runtime boundary guard (`assertAntiEnrichmentBoundary()`):** Scans
