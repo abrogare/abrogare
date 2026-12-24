@@ -56,7 +56,8 @@ ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
     ONNXRUNTIME_NODE_INSTALL=skip \
     NODE_OPTIONS="--max-old-space-size=1024"
 
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json .npmrc ./
+COPY vendor ./vendor
 COPY packages/core/package.json ./packages/core/
 COPY apps/web/package.json ./apps/web/
 
