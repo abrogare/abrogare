@@ -6,7 +6,7 @@ import {
   extractPlainTextFromEmailBody,
   fetchBrokerRepliesViaImap,
   formatImapSearchDate,
-  matchReplyToRequest,
+  isPossibleReply,
   testImapConnection,
 } from "./imap-transport.js";
 
@@ -178,9 +178,9 @@ describe("imap-transport", () => {
     expect(ok).toEqual({ ok: true, host: "127.0.0.1", port, mailbox: "INBOX" });
   });
 
-  it("matchReplyToRequest rejects unrelated inbox messages", () => {
+  it("isPossibleReply rejects unrelated inbox messages", () => {
     expect(
-      matchReplyToRequest(
+      isPossibleReply(
         {
           seq: 1,
           from: "alerts@bank.example",
@@ -195,6 +195,21 @@ describe("imap-transport", () => {
         },
       ),
     ).toBe(false);
+  });
+
+  it("Spec 030 AC-1: isPossibleReply keeps a reply whose thread headers alone hold the reference", () => {
+    const reply = {
+      seq: 1,
+      from: "no-reply@vendor.example",
+      to: "optout@example.com",
+      subject: "Your request",
+      text: "Done.",
+    };
+    // The saved Message-ID is the follow-up's. This reply answers the first letter.
+    const query = { referenceId: "req-a1b2c3d4", sentMessageId: "<req-a1b2c3d4.0002@example.com>", brokerDomain: "spokeo.com" };
+    expect(isPossibleReply({ ...reply, inReplyTo: "<req-a1b2c3d4.0001@example.com>" }, query)).toBe(true);
+    expect(isPossibleReply({ ...reply, references: "<req-a1b2c3d4.0001@example.com>" }, query)).toBe(true);
+    expect(isPossibleReply({ ...reply, inReplyTo: "<req-99999999.0001@example.com>" }, query)).toBe(false);
   });
 
   it("strips malformed script/style end tags and avoids double-unescaping HTML entities", () => {

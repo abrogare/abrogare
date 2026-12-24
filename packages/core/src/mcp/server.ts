@@ -6,7 +6,7 @@ import {
   getBrokerAdapter,
   listBrokerIds,
 } from "../brokers/registry.js";
-import { resolveActiveTierBCatalog } from "../brokers/catalog.js";
+import { resolveActiveTierBCatalog, resolveBrokerTarget } from "../brokers/catalog.js";
 import { isBrokerExcluded } from "../people/catalog-commands.js";
 import { runRemoval } from "../brokers/engine.js";
 import { BrokerThrottler } from "../brokers/throttler.js";
@@ -37,6 +37,7 @@ import {
   type FetchBwsSecretOptions,
 } from "../email/bws-secret.js";
 import { syncBrokerRepliesViaImap } from "../email/email-service.js";
+import { buildReplyAttributionContext } from "../email/reply-attribution.js";
 import { readAppEnv } from "../env.js";
 import { JsonlRunLogger, sanitizeErrorText } from "../logging/run-logger.js";
 import {
@@ -46,6 +47,7 @@ import {
   type EmailTransportSettingsPatch,
 } from "../people/settings.js";
 import { saveBrokerEmailRequest } from "../people/person-commands.js";
+import { recordPendingReplyReviews } from "../people/reply-review-commands.js";
 import { MATCH_CONFIDENCE_THRESHOLD } from "../brokers/matching.js";
 import type { PeopleStore } from "../people/store.js";
 import type { Household, PersonRecord } from "../people/types.js";
@@ -896,7 +898,7 @@ export function createAbrogareMcpServer(deps: AbrogareMcpDeps): McpServer {
     {
       title: "Sync Broker Email Replies via IMAP",
       description:
-        "Polls configured IMAPS inbox for replies to previously tracked deletion requests, classifies their status, and returns strictly non-PII state transitions keyed by opaque personKey, brokerId, and request ref.",
+        "Polls configured IMAPS inbox for replies to previously tracked deletion requests, classifies their status, and returns strictly non-PII state transitions keyed by opaque personKey, brokerId, and request ref. Replies that could be about more than one request change nothing and are only counted, because the user has to choose in Abrogare.",
       inputSchema: z
         .object({
           personKey: z
@@ -935,9 +937,14 @@ export function createAbrogareMcpServer(deps: AbrogareMcpDeps): McpServer {
       const personMap = buildOpaquePersonMap(household);
       const fetchFn = deps.fetchImapRepliesFn ?? fetchBrokerRepliesViaImap;
       const logger = new JsonlRunLogger(ctx.logPath);
+      const attribution = buildReplyAttributionContext(
+        household,
+        (id) => resolveBrokerTarget(id, household, resolveAdapter)?.complianceEmail,
+      );
 
       let checkedRequests = 0;
       let updatedCount = 0;
+      let unclearRepliesCount = 0;
       const updates: Array<{
         personKey: string;
         brokerId: string;
@@ -964,10 +971,14 @@ export function createAbrogareMcpServer(deps: AbrogareMcpDeps): McpServer {
           const synced = await syncBrokerRepliesViaImap({
             transport: mailRuntime,
             brokerComplianceEmail: adapter.complianceEmail,
+            personId: person.id,
+            brokerId: entryBrokerId,
             existingRequest: existing,
+            attribution,
             now,
             fetchFn,
           });
+          unclearRepliesCount += await recordPendingReplyReviews(ctx.store, synced.unclearReplies);
 
           if (synced.newRepliesCount > 0 && synced.classification) {
             updatedCount += 1;
@@ -1007,6 +1018,7 @@ export function createAbrogareMcpServer(deps: AbrogareMcpDeps): McpServer {
           syncedAt: now.toISOString(),
           checkedRequests,
           updatedCount,
+          unclearRepliesCount,
           updates,
         },
         household,

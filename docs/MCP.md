@@ -27,7 +27,7 @@ Abrogare enforces a hard two-tier boundary for AI integrations (Spec `004`):
 | `abrogare_get_progress_digest` | No (`vault_locked`) | Returns strictly zero-PII household progress metrics (totals, removal counts, active follow-ups). |
 | `abrogare_get_audit_log` | Yes (with log path) | Reads recent entries from the non-PII `.runs.jsonl` audit log using opaque person keys (redacting any `custom-*` broker slug to `"custom_broker"`). |
 | `abrogare_run_due_checks` | No (`vault_locked`) | Runs search-only (`dryRun: true`) due checks and returns candidate counts + confidence bands only. |
-| `abrogare_sync_email_replies` | No (`vault_locked`) | Polls configured IMAPS inbox and returns non-PII request state transitions keyed by `personKey`, `brokerId`, and `ref`. |
+| `abrogare_sync_email_replies` | No (`vault_locked`) | Polls configured IMAPS inbox and returns non-PII request state transitions keyed by `personKey`, `brokerId`, and `ref`. A reply that could be about more than one request changes nothing and is only counted in `unclearRepliesCount`. The user chooses the request in Abrogare. |
 
 ## Opt-In Setup Tool (`ABROGARE_MCP_ALLOW_SETUP=1`, Reference-Only Credentials)
 

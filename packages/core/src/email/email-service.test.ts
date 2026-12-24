@@ -54,6 +54,15 @@ const SAMPLE_TRANSPORT: ResolvedEmailTransportConfig = {
   maxEmailsPerDay: 2,
 };
 
+/** A household where this is the only request, so every reply that fits is about it. */
+function onlyRequest(request: BrokerEmailRequest) {
+  const owner = { personId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", brokerId: "spokeo" };
+  return {
+    ...owner,
+    attribution: { requests: [{ ...owner, request, complianceEmail: "privacy@spokeo.com" }], reviews: [] },
+  };
+}
+
 describe("email-service", () => {
   it("routes outbound mail with per-broker alias, Message-ID, and follow-up threading", async () => {
     const draft = draftRemovalEmail({
@@ -214,6 +223,7 @@ describe("email-service", () => {
       transport: SAMPLE_TRANSPORT,
       brokerComplianceEmail: "privacy@spokeo.com",
       existingRequest: existing,
+      ...onlyRequest(existing),
       fetchFn,
     });
 
@@ -229,6 +239,7 @@ describe("email-service", () => {
       transport: SAMPLE_TRANSPORT,
       brokerComplianceEmail: "privacy@spokeo.com",
       existingRequest: first.updatedRequest,
+      ...onlyRequest(first.updatedRequest),
       fetchFn,
     });
 
@@ -302,6 +313,7 @@ describe("email-service", () => {
       transport: SAMPLE_TRANSPORT,
       brokerComplianceEmail: "privacy@spokeo.com",
       existingRequest: existing,
+      ...onlyRequest(existing),
       confirmationLinkPolicy: policy,
       autoConfirm: { enabled: false, clickFn },
       fetchFn,
@@ -319,6 +331,7 @@ describe("email-service", () => {
       transport: SAMPLE_TRANSPORT,
       brokerComplianceEmail: "privacy@spokeo.com",
       existingRequest: existing,
+      ...onlyRequest(existing),
       confirmationLinkPolicy: policy,
       fetchFn: vi.fn().mockResolvedValue([
         {
@@ -346,6 +359,7 @@ describe("email-service", () => {
       transport: SAMPLE_TRANSPORT,
       brokerComplianceEmail: "privacy@spokeo.com",
       existingRequest: existing,
+      ...onlyRequest(existing),
       confirmationLinkPolicy: policy,
       autoConfirm: { enabled: true, clickFn: okClick },
       now: new Date("2026-12-18T15:00:00.000Z"),
@@ -368,6 +382,7 @@ describe("email-service", () => {
       transport: SAMPLE_TRANSPORT,
       brokerComplianceEmail: "privacy@spokeo.com",
       existingRequest: existing,
+      ...onlyRequest(existing),
       confirmationLinkPolicy: policy,
       autoConfirm: { enabled: true, clickFn: blockedClick },
       fetchFn,

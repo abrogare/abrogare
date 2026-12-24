@@ -3,6 +3,7 @@ import { resolveBrokerTarget } from "../brokers/catalog.js";
 import type { BrokerThrottler } from "../brokers/throttler.js";
 import type { BrokerAdapter } from "../brokers/types.js";
 import { syncBrokerRepliesViaImap } from "../email/email-service.js";
+import { buildReplyAttributionContext } from "../email/reply-attribution.js";
 import type { FetchedImapReply, ImapReplyQuery, ImapTransportConfig } from "../email/imap-transport.js";
 import { JsonlRunLogger } from "../logging/run-logger.js";
 import { clickVerifiedConfirmationLink, type ConfirmationLinkTrustPolicy, type ConfirmLinkClickResult } from "../verification/confirmation-link.js";
@@ -14,6 +15,7 @@ import {
   resolveEmailTransportRuntimeConfig,
   type EffectiveSchedulerSettings,
 } from "../people/settings.js";
+import { recordPendingReplyReviews } from "../people/reply-review-commands.js";
 import type { PeopleStore } from "../people/store.js";
 import { runScheduledChecks } from "./run-scheduled.js";
 import { DEFAULT_RECHECK_INTERVAL_DAYS } from "./scheduler.js";
@@ -437,6 +439,10 @@ export class InAppScheduler {
           const allAdapters = this.options.resolveAdapters([]);
           const resolveAdapterById = (id: string) =>
             allAdapters.find((a) => a.brokerId === id);
+          const attribution = buildReplyAttributionContext(
+            latestHousehold,
+            (id) => resolveBrokerTarget(id, latestHousehold, resolveAdapterById)?.complianceEmail,
+          );
 
           for (const person of latestHousehold.people) {
             if (isCancelled() || !this.config.syncImapReplies) {
@@ -508,7 +514,10 @@ export class InAppScheduler {
                   syncBrokerRepliesViaImap({
                     transport: runtimeTransport,
                     brokerComplianceEmail: target.complianceEmail,
+                    personId: person.id,
+                    brokerId,
                     existingRequest,
+                    attribution,
                     now: nowFn(),
                     signal: controller.signal,
                     confirmationLinkPolicy,
@@ -545,6 +554,16 @@ export class InAppScheduler {
                     imapCheckedRequests,
                     imapUpdatedCount,
                   });
+                }
+
+                if (synced.unclearReplies.length > 0) {
+                  const persistQuestions = async () => {
+                    if (isCancelled()) return;
+                    await recordPendingReplyReviews(ctx.store, synced.unclearReplies);
+                  };
+                  await (this.options.serializeSave
+                    ? this.options.serializeSave(persistQuestions)
+                    : persistQuestions());
                 }
 
                 if (synced.newRepliesCount > 0) {

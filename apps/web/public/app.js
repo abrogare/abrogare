@@ -2021,6 +2021,9 @@ async function syncBrokerRepliesFromImap() {
       activeEmailClassification = result.classification;
       showToast(`Found and classified ${result.newRepliesCount} new broker repl${result.newRepliesCount === 1 ? "y" : "ies"} via IMAP.`);
       await refreshDashboard();
+    } else if (result.unclearRepliesCount > 0) {
+      showToast(UNCLEAR_REPLY_MESSAGE);
+      await refreshDashboard();
     } else if (result.fetchedCount > 0) {
       showToast("No unseen broker replies since last IMAP check.");
     } else {
@@ -5429,6 +5432,73 @@ async function handleNeedsYouAction(item) {
   }
 }
 
+const NO_MATCHING_REQUEST = "none";
+const UNCLEAR_REPLY_MESSAGE =
+  "A reply could be about more than one request. Choose the right one on the Dashboard.";
+
+/** Lets the user say which request a reply is about. Nothing changes until they save. */
+function buildReplyChoice(item) {
+  const choices = Array.isArray(item.replyChoices) ? item.replyChoices : [];
+  const select = document.createElement("select");
+  select.className = "needs-you-reply-select";
+  select.setAttribute("aria-label", "Which request is this reply about?");
+  const addOption = (value, label) => {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    select.appendChild(option);
+  };
+  addOption("", "Choose a request");
+  choices.forEach((choice, index) => {
+    const sentOn = String(choice.sentAt || "").slice(0, 10);
+    addOption(String(index), `${choice.personName}, ${choice.brokerName} (sent ${sentOn})`);
+  });
+  addOption(NO_MATCHING_REQUEST, "None of these");
+
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "btn btn-primary btn-sm";
+  saveBtn.textContent = item.ctaLabel || "Save Answer";
+  saveBtn.disabled = true;
+  select.addEventListener("change", () => {
+    saveBtn.disabled = select.value === "";
+  });
+  saveBtn.addEventListener("click", async () => {
+    const answer = select.value;
+    if (answer === "") return;
+    saveBtn.disabled = true;
+    select.disabled = true;
+    try {
+      await saveReplyAnswer(item.replyId, answer === NO_MATCHING_REQUEST ? null : choices[Number(answer)]);
+      await refreshOverview();
+    } catch (err) {
+      showToast(err.message, "danger");
+    } finally {
+      select.disabled = false;
+      saveBtn.disabled = select.value === "";
+    }
+  });
+  return [select, saveBtn];
+}
+
+async function saveReplyAnswer(replyId, choice) {
+  if (!choice) {
+    await api(`/api/reply-reviews/${encodeURIComponent(replyId)}/dismiss`, { method: "POST" });
+    showToast("Saved. No request was changed.");
+    return;
+  }
+  const result = await api(
+    `/api/people/${encodeURIComponent(choice.personId)}/brokers/${encodeURIComponent(choice.brokerId)}/email-sync`,
+    { method: "POST", body: JSON.stringify({ assignReplyId: replyId }) },
+  );
+  const request = `${choice.personName}'s ${choice.brokerName} request`;
+  showToast(
+    result.assignment === "applied"
+      ? `Reply added to ${request}.`
+      : `Saved. ${request} already has a newer status, so it did not change.`,
+  );
+}
+
 function renderNeedsYouList() {
   if (!needsYouList || !needsYouEmpty) return;
   const allItems = Array.isArray(cachedDashboard?.needsYou) ? cachedDashboard.needsYou : [];
@@ -5465,15 +5535,18 @@ function renderNeedsYouList() {
     titleEl.textContent = item.title;
     head.appendChild(titleEl);
 
-    const personPill = document.createElement("span");
-    personPill.className = "badge badge-xs badge-muted";
-    personPill.textContent = item.personName;
-    head.appendChild(personPill);
+    // A name beside "Which request is this reply about?" would suggest an answer.
+    if (item.actionKind !== "assign_reply") {
+      const personPill = document.createElement("span");
+      personPill.className = "badge badge-xs badge-muted";
+      personPill.textContent = item.personName;
+      head.appendChild(personPill);
 
-    const brokerPill = document.createElement("span");
-    brokerPill.className = "badge badge-xs badge-sky";
-    brokerPill.textContent = item.brokerName;
-    head.appendChild(brokerPill);
+      const brokerPill = document.createElement("span");
+      brokerPill.className = "badge badge-xs badge-sky";
+      brokerPill.textContent = item.brokerName;
+      head.appendChild(brokerPill);
+    }
 
     if (item.overdueDays) {
       const overduePill = document.createElement("span");
@@ -5490,6 +5563,13 @@ function renderNeedsYouList() {
 
     const actions = document.createElement("div");
     actions.className = "needs-you-actions";
+    if (item.actionKind === "assign_reply") {
+      row.classList.add("needs-you-reply");
+      actions.append(...buildReplyChoice(item));
+      row.append(main, actions);
+      needsYouList.appendChild(row);
+      continue;
+    }
     const ctaBtn = document.createElement("button");
     ctaBtn.type = "button";
     ctaBtn.className =

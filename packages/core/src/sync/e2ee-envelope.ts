@@ -5,6 +5,7 @@ import {
   type EncryptedEnvelope,
   type ScryptKdfParams,
 } from "../people/crypto.js";
+import { mergeReplyReviews } from "../people/reply-review-commands.js";
 import {
   HouseholdSchema,
   type BrokerExclusion,
@@ -330,6 +331,7 @@ export function mergeHouseholds(local: Household, remote: Household): Household 
     settings: local.settings ?? remote.settings,
     customBrokers: customMap.size > 0 ? [...customMap.values()] : undefined,
     excludedBrokers: exclusionMap.size > 0 ? [...exclusionMap.values()] : undefined,
+    replyReviews: mergeReplyReviews(local.replyReviews, remote.replyReviews),
     tierBCatalogOverride: local.tierBCatalogOverride ?? remote.tierBCatalogOverride,
     privacyShieldProgress: Object.keys(shieldMap).length > 0 ? shieldMap : undefined,
     lastBackupAt,

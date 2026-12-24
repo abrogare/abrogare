@@ -465,6 +465,31 @@ export const BrokerExclusionSchema = z.object({
 
 export type BrokerExclusion = z.infer<typeof BrokerExclusionSchema>;
 
+export const ReplyReviewCandidateSchema = z.object({
+  personId: z.string().uuid(),
+  brokerId: z.string().min(1).max(80),
+  ref: z.string().regex(/^req-[0-9a-f]{8}$/),
+});
+
+export type ReplyReviewCandidate = z.infer<typeof ReplyReviewCandidateSchema>;
+
+/**
+ * A broker reply that could be about more than one request, and the user's
+ * answer. Holds no message text, subject, or address.
+ */
+export const ReplyReviewSchema = z.object({
+  id: z.string().regex(/^reply-[0-9a-f]{32}$/),
+  status: z.enum(["pending", "assigned", "dismissed"]),
+  candidates: z.array(ReplyReviewCandidateSchema).min(1),
+  assignedRef: z.string().regex(/^req-[0-9a-f]{8}$/).optional(),
+  senderDomain: z.string().max(253).optional(),
+  receivedAt: z.string().datetime().optional(),
+  createdAt: z.string().datetime(),
+  resolvedAt: z.string().datetime().optional(),
+});
+
+export type ReplyReview = z.infer<typeof ReplyReviewSchema>;
+
 export const PrivacyShieldEntrySchema = z.object({
   completedAt: z.string().datetime(),
   notes: z.string().trim().max(240).optional(),
@@ -480,6 +505,7 @@ export const HouseholdSchema = z
     settings: HouseholdSettingsSchema.optional(),
     customBrokers: z.array(CustomBrokerSchema).optional(),
     excludedBrokers: z.array(BrokerExclusionSchema).optional(),
+    replyReviews: z.array(ReplyReviewSchema).optional(),
     tierBCatalogOverride: TierBCatalogSnapshotSchema.optional(),
     privacyShieldProgress: z.record(z.string(), PrivacyShieldEntrySchema).optional(),
     lastBackupAt: z.string().datetime().optional(),

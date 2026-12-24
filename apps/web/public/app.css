@@ -2326,6 +2326,22 @@ input:focus, textarea:focus, select:focus {
   flex-shrink: 0;
 }
 
+.needs-you-item.needs-you-reply {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.needs-you-reply .needs-you-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.needs-you-reply-select {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+
 .overview-lower-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -64,6 +64,10 @@ import {
   classifyBrokerReply,
   MAX_REPLY_CHARS,
   MATCH_CONFIDENCE_THRESHOLD,
+  answerReplyReview,
+  buildReplyAttributionContext,
+  recordPendingReplyReviews,
+  ReplyReviewNotPendingError,
   saveBrokerEmailRequest,
   dismissCandidate,
   restoreDismissedCandidate,
@@ -109,6 +113,7 @@ import {
   type SchedulerSettingsPatch,
   type EmailRequestState,
   type Household,
+  type ReplyReview,
   type HouseholdSettings,
   type HouseholdSettingsPatch,
   type PersonRecord,
@@ -371,6 +376,12 @@ const EMAIL_REFERENCE_ERROR =
 const OUTDATED_LETTER_ERROR =
   "This letter is out of date because the request changed after you previewed it. Generate it again before sending.";
 
+const REPLY_REVIEW_ID_ERROR = "The reply id is not valid.";
+
+function isReplyReviewId(value: unknown): value is string {
+  return typeof value === "string" && /^reply-[0-9a-f]{32}$/.test(value);
+}
+
 /** Replies are matched by reference, so two requests must never share one. */
 function isEmailReferenceUsed(household: Household, reference: string): boolean {
   return household.people.some((person) =>
@@ -494,6 +505,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
   let lastActivityAt: number | null = null;
   const runJobs = new Map<string, RunJobRecord>();
   const emailStatusQueues = new Map<string, Promise<unknown>>();
+  const replyAnswersInFlight = new Set<string>();
   let storeWriteQueue: Promise<unknown> = Promise.resolve();
   let activeRunId: string | null = null;
   let activeRunController: AbortController | null = null;
@@ -1061,6 +1073,10 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             confirmationUrl?: string;
             receivedAt?: string;
           }> = [];
+          const attribution = buildReplyAttributionContext(
+            household,
+            (id) => resolveBrokerTarget(id, household)?.complianceEmail,
+          );
           for (const person of household.people) {
             for (const [brokerId, entry] of Object.entries(person.brokerRunHistory ?? {})) {
               const existing = entry.emailRequest;
@@ -1071,11 +1087,17 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               const synced = await syncBrokerRepliesViaImap({
                 transport: runtimeMail,
                 brokerComplianceEmail: target.complianceEmail,
+                personId: person.id,
+                brokerId,
                 existingRequest: existing,
+                attribution,
                 now: new Date(now()),
                 confirmationLinkPolicy,
                 fetchFn: options.fetchImapRepliesFn ?? fetchBrokerRepliesViaImap,
               });
+              if (synced.unclearReplies.length > 0) {
+                await withStoreWriteLock(() => recordPendingReplyReviews(ctx.store, synced.unclearReplies));
+              }
               if (synced.newRepliesCount > 0 && synced.classification) {
                 await withStoreWriteLock(() =>
                   saveBrokerEmailRequest(ctx.store, person.id, brokerId, synced.updatedRequest),
@@ -1241,6 +1263,17 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     });
     emailStatusQueues.set(key, cleanup);
     return run;
+  }
+
+  /** Lets one answer per reply through at a time, so two clicks cannot apply it to two requests. */
+  async function answerOnce<T>(replyId: string, answer: () => Promise<T>, refuse: () => T): Promise<T> {
+    if (replyAnswersInFlight.has(replyId)) return refuse();
+    replyAnswersInFlight.add(replyId);
+    try {
+      return await answer();
+    } finally {
+      replyAnswersInFlight.delete(replyId);
+    }
   }
 
   const createBwsStore =
@@ -5189,8 +5222,17 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
     const personId = c.req.param("id");
     const brokerId = c.req.param("brokerId");
+    const body = (await c.req.json().catch(() => ({}))) as { assignReplyId?: unknown } | null;
+    const assignReplyId = body?.assignReplyId;
+    if (assignReplyId !== undefined && !isReplyReviewId(assignReplyId)) {
+      return c.json({ error: REPLY_REVIEW_ID_ERROR }, 400);
+    }
 
-    return serializeEmailStatus(`${personId}:${brokerId}`, async () => {
+    // The store lock is taken only after the per-request queue is released, because
+    // other email routes take those two in the opposite order.
+    let unclearReplies: ReplyReview[] = [];
+    let assignedRef: string | undefined;
+    const syncReplies = () => serializeEmailStatus(`${personId}:${brokerId}`, async () => {
       const household = await ctx.store.load();
       const target = resolveBrokerTarget(brokerId, household, resolveAdapter);
       if (!target) return c.json({ error: "Broker not found." }, 404);
@@ -5207,6 +5249,21 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       const existing = person.brokerRunHistory[brokerId]?.emailRequest;
       if (!existing) {
         return c.json({ error: "No sent email request exists for this broker yet." }, 400);
+      }
+      if (assignReplyId) {
+        const review = household.replyReviews?.find((entry) => entry.id === assignReplyId);
+        if (review?.status !== "pending") {
+          return c.json({ error: new ReplyReviewNotPendingError().message }, 409);
+        }
+        const isPossible = review.candidates.some(
+          (entry) => entry.personId === personId && entry.brokerId === brokerId && entry.ref === existing.ref,
+        );
+        if (!isPossible) {
+          return c.json(
+            { error: "This reply cannot be about that request. Refresh to see the current choices." },
+            409,
+          );
+        }
       }
 
       const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
@@ -5225,7 +5282,14 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         const synced = await syncBrokerRepliesViaImap({
           transport: runtimeMail,
           brokerComplianceEmail: target.complianceEmail,
+          personId: person.id,
+          brokerId,
           existingRequest: existing,
+          attribution: buildReplyAttributionContext(
+            household,
+            (id) => resolveBrokerTarget(id, household, resolveAdapter)?.complianceEmail,
+          ),
+          ...(assignReplyId ? { assignReplyId } : {}),
           now: new Date(now()),
           confirmationLinkPolicy,
           ...(autoConfirmEnabled && confirmationLinkPolicy
@@ -5247,6 +5311,17 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             : {}),
           fetchFn: options.fetchImapRepliesFn ?? fetchBrokerRepliesViaImap,
         });
+
+        unclearReplies = synced.unclearReplies;
+        if (synced.assignment === "not_found") {
+          return c.json(
+            {
+              error:
+                "Abrogare could not find that email in your mailbox, so nothing changed. If it was moved or deleted, move it back and try again, or choose \"None of these\".",
+            },
+            404,
+          );
+        }
 
         if (synced.newRepliesCount > 0 && synced.classification) {
           await saveBrokerEmailRequest(ctx.store, person.id, brokerId, synced.updatedRequest);
@@ -5326,9 +5401,12 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           }
         }
 
+        if (synced.assignment) assignedRef = existing.ref;
         return c.json({
           fetchedCount: synced.fetchedCount,
           newRepliesCount: synced.newRepliesCount,
+          unclearRepliesCount: synced.unclearReplies.length,
+          assignment: synced.assignment ?? null,
           latestDate: synced.latestDate ?? null,
           classification: synced.classification ?? null,
           confirmationLinks: synced.confirmationLinks ?? [],
@@ -5339,6 +5417,53 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
       }
     });
+
+    const syncAndSaveQuestions = async () => {
+      const response = await syncReplies();
+      try {
+        if (unclearReplies.length > 0) {
+          await withStoreWriteLock(() => recordPendingReplyReviews(ctx.store, unclearReplies));
+        }
+        if (assignReplyId && assignedRef) {
+          const answer = { assignedRef };
+          await withStoreWriteLock(() => answerReplyReview(ctx.store, assignReplyId, answer, new Date(now())));
+        }
+      } catch {
+        const error = assignedRef
+          ? "The reply was saved to that request, but the question could not be closed. Choose the same request again."
+          : "A reply needs your answer, but the question could not be saved. Sync again.";
+        return c.json({ error }, 500);
+      }
+      return response;
+    };
+    if (!assignReplyId) return syncAndSaveQuestions();
+    return answerOnce(assignReplyId, syncAndSaveQuestions, () =>
+      c.json({ error: new ReplyReviewNotPendingError().message }, 409),
+    );
+  });
+
+  app.post("/api/reply-reviews/:replyId/dismiss", async (c) => {
+    const ctx = resolveHouseholdContext();
+    if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
+    const replyId = c.req.param("replyId");
+    if (!isReplyReviewId(replyId)) return c.json({ error: REPLY_REVIEW_ID_ERROR }, 400);
+
+    const alreadyAnswered = () => c.json({ error: new ReplyReviewNotPendingError().message }, 409);
+    return answerOnce(
+      replyId,
+      async () => {
+        try {
+          await withStoreWriteLock(() =>
+            answerReplyReview(ctx.store, replyId, "dismissed", new Date(now())),
+          );
+        } catch (err) {
+          if (err instanceof ReplyReviewNotPendingError) return alreadyAnswered();
+          throw err;
+        }
+        return c.json({ dismissed: true });
+      },
+      alreadyAnswered,
+    );
   });
 
   async function resolveScoredCandidatesForBroker(

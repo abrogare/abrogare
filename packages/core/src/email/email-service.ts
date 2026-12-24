@@ -2,6 +2,7 @@ import type {
   BrokerEmailRequest,
   EmailRequestState,
   Household,
+  ReplyReview,
 } from "../people/types.js";
 import {
   buildBrokerAliasAddress,
@@ -11,6 +12,15 @@ import {
   type SmtpSecurityMode,
 } from "./aliases.js";
 import type { EmailLetterDraft } from "./letter-generator.js";
+import {
+  attributeReply,
+  brokerSpecificAlias,
+  isEmailRequestDone,
+  replyReviewId,
+  replySenderDomain,
+  replyTimeMs,
+  type ReplyAttributionContext,
+} from "./reply-attribution.js";
 import {
   classifyBrokerReply,
   type ReplyClassification,
@@ -163,7 +173,13 @@ export async function sendRemovalEmailViaTransport(
 export interface SyncBrokerRepliesInput {
   transport: ResolvedEmailTransportConfig;
   brokerComplianceEmail: string;
+  personId: string;
+  brokerId: string;
   existingRequest: BrokerEmailRequest;
+  /** Every request in the household, so a reply about another one is never applied to this one. */
+  attribution: ReplyAttributionContext;
+  /** The user's choice: apply only this reply, and apply it to this request. */
+  assignReplyId?: string;
   now?: Date;
   signal?: AbortSignal;
   /** Optional broker trust policy for extracting domain-bound confirmation links from IMAP replies. */
@@ -177,8 +193,16 @@ export interface SyncBrokerRepliesInput {
 }
 
 export interface SyncBrokerRepliesOutput {
+  /** Replies found that are about this request. */
   fetchedCount: number;
   newRepliesCount: number;
+  /** New replies that could be about this request or another one. The user has to choose. */
+  unclearReplies: ReplyReview[];
+  /**
+   * What happened to `assignReplyId`: applied, recorded without a state change
+   * (the request is done or has a newer reply), or no longer in the mailbox.
+   */
+  assignment?: "applied" | "recorded" | "not_found";
   latestMessageId?: string;
   latestDate?: string;
   latestSubject?: string;
@@ -190,9 +214,44 @@ export interface SyncBrokerRepliesOutput {
   autoConfirmResult?: ConfirmLinkClickResult;
 }
 
+/** Splits fetched mail into replies about this request and replies the user has to assign. */
+function selectRepliesForRequest(
+  candidates: readonly FetchedImapReply[],
+  input: SyncBrokerRepliesInput,
+): { fetched: FetchedImapReply[]; unclearReplies: ReplyReview[] } {
+  const isThisRequest = (entry: { personId: string; brokerId: string }) =>
+    entry.personId === input.personId && entry.brokerId === input.brokerId;
+  const fetched: FetchedImapReply[] = [];
+  const unclearReplies: ReplyReview[] = [];
+
+  for (const reply of candidates) {
+    const id = replyReviewId(reply);
+    if (id === input.assignReplyId) {
+      fetched.push(reply);
+      continue;
+    }
+    const result = attributeReply(reply, input.attribution);
+    if (result.kind === "request" && isThisRequest(result.request)) {
+      fetched.push(reply);
+    } else if (result.kind === "unclear" && result.candidates.some(isThisRequest)) {
+      const senderDomain = replySenderDomain(reply);
+      const receivedMs = replyTimeMs(reply);
+      unclearReplies.push({
+        id,
+        status: "pending",
+        candidates: result.candidates,
+        ...(senderDomain ? { senderDomain } : {}),
+        ...(receivedMs !== undefined ? { receivedAt: new Date(receivedMs).toISOString() } : {}),
+        createdAt: (input.now ?? new Date()).toISOString(),
+      });
+    }
+  }
+  return { fetched, unclearReplies };
+}
+
 /**
- * Polls IMAPS read-only for replies matching an existing broker email request,
- * deduplicates already-classified messages via `lastReplyMessageId`, and runs
+ * Polls IMAPS read-only for replies about an existing broker email request,
+ * leaves replies about any other request alone, deduplicates already-classified messages via `lastReplyMessageId`, and runs
  * the newest unseen reply through `classifyBrokerReply()`.
  */
 export async function syncBrokerRepliesViaImap(
@@ -208,8 +267,9 @@ export async function syncBrokerRepliesViaImap(
     : new Date(Date.now() - 60 * 86_400_000);
 
   const fetcher = input.fetchFn ?? fetchBrokerRepliesViaImap;
-  const fetched = await fetcher(input.transport.imap, {
-    replyAlias: input.existingRequest.replyAlias,
+  const candidates = await fetcher(input.transport.imap, {
+    // Searching for the shared mailbox address would return the whole inbox.
+    replyAlias: brokerSpecificAlias(input.existingRequest, input.brokerId, input.attribution.requests),
     referenceId: input.existingRequest.ref,
     sentMessageId: input.existingRequest.messageId,
     brokerDomain: extractEmailDomain(input.brokerComplianceEmail),
@@ -217,21 +277,44 @@ export async function syncBrokerRepliesViaImap(
     signal: input.signal,
   });
 
+  const { fetched, unclearReplies } = selectRepliesForRequest(candidates, input);
+
+  if (input.assignReplyId) {
+    const chosen = fetched.findIndex((msg) => replyReviewId(msg) === input.assignReplyId);
+    const appliesNow =
+      chosen === 0 &&
+      !isEmailRequestDone(input.existingRequest) &&
+      (!fetched[0]!.messageId || fetched[0]!.messageId !== input.existingRequest.lastReplyMessageId);
+    if (!appliesNow) {
+      return {
+        fetchedCount: fetched.length,
+        newRepliesCount: 0,
+        unclearReplies,
+        assignment: chosen === -1 ? "not_found" : "recorded",
+        updatedRequest: input.existingRequest,
+      };
+    }
+  }
+
   if (fetched.length === 0) {
     return {
       fetchedCount: 0,
       newRepliesCount: 0,
+      unclearReplies,
       updatedRequest: input.existingRequest,
     };
   }
 
-  const unseen = fetched.filter(
-    (msg) => !input.existingRequest.lastReplyMessageId || msg.messageId !== input.existingRequest.lastReplyMessageId,
-  );
+  const unseen = input.assignReplyId
+    ? fetched.slice(0, 1)
+    : fetched.filter(
+        (msg) => !input.existingRequest.lastReplyMessageId || msg.messageId !== input.existingRequest.lastReplyMessageId,
+      );
   if (unseen.length === 0) {
     return {
       fetchedCount: fetched.length,
       newRepliesCount: 0,
+      unclearReplies,
       latestMessageId: fetched[0]?.messageId,
       latestDate: fetched[0]?.date,
       latestSubject: fetched[0]?.subject,
@@ -310,6 +393,8 @@ export async function syncBrokerRepliesViaImap(
   return {
     fetchedCount: fetched.length,
     newRepliesCount: unseen.length,
+    unclearReplies,
+    ...(input.assignReplyId ? { assignment: "applied" as const } : {}),
     latestMessageId: newest.messageId,
     latestDate: newest.date,
     latestSubject: newest.subject,

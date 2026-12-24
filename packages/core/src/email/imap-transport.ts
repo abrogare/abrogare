@@ -192,15 +192,17 @@ export function extractPlainTextFromEmailBody(
 }
 
 /**
- * Checks whether a fetched IMAP message genuinely belongs to a tracked broker
- * removal request so unrelated inbox mail is never misclassified.
+ * Drops inbox mail that has nothing to do with this request. This sees only one
+ * request, so it cannot tell which request a reply is about. `attributeReply`
+ * decides that.
  */
-export function matchReplyToRequest(
+export function isPossibleReply(
   reply: FetchedImapReply,
   query: ImapReplyQuery,
 ): boolean {
   const refLower = query.referenceId.toLowerCase();
-  if (reply.subject.toLowerCase().includes(refLower) || reply.text.toLowerCase().includes(refLower)) {
+  const placesForReference = [reply.subject, reply.text, reply.inReplyTo, reply.references];
+  if (placesForReference.some((value) => value?.toLowerCase().includes(refLower))) {
     return true;
   }
 
@@ -590,7 +592,7 @@ export async function fetchBrokerRepliesViaImap(
         text: plainText,
       };
 
-      if (matchReplyToRequest(reply, query)) {
+      if (isPossibleReply(reply, query)) {
         replies.push(reply);
       }
     }

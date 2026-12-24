@@ -5,6 +5,7 @@ import {
   isCaliforniaResident,
 } from "../email/cppa-compliance.js";
 import { resolveJurisdiction } from "../email/jurisdictions.js";
+import { isEmailRequestDone } from "../email/reply-attribution.js";
 import { isBrokerExcluded } from "../people/catalog-commands.js";
 import type { EmailRequestState, Household, PersonRecord } from "../people/types.js";
 import { isDue } from "../scheduling/scheduler.js";
@@ -19,6 +20,7 @@ export type NeedsYouCategory =
   | "broker_pushback"
   | "match_review"
   | "manual_optout"
+  | "reply_assignment"
   | "ca_drop";
 
 export type NeedsYouActionKind =
@@ -26,7 +28,17 @@ export type NeedsYouActionKind =
   | "open_email_thread"
   | "review_match"
   | "open_broker"
+  | "assign_reply"
   | "open_ca_drop";
+
+/** One request a broker's reply could be about. */
+export interface ReplyChoice {
+  personId: string;
+  personName: string;
+  brokerId: string;
+  brokerName: string;
+  sentAt: string;
+}
 
 export interface NeedsYouItem {
   id: string;
@@ -45,6 +57,8 @@ export interface NeedsYouItem {
   overdueDays?: number;
   emailRef?: string;
   emailState?: EmailRequestState;
+  replyId?: string;
+  replyChoices?: ReplyChoice[];
 }
 
 export interface PipelineBreakdown {
@@ -185,6 +199,7 @@ export function buildHouseholdDashboard(
     broker_pushback: 0,
     match_review: 0,
     manual_optout: 0,
+    reply_assignment: 0,
     ca_drop: 0,
   };
   const needsYouBySeverity: Record<NeedsYouSeverity, number> = {
@@ -571,6 +586,47 @@ export function buildHouseholdDashboard(
       lastCheckedAt,
       dropStatus: person.dropTracking?.lastDropStatus ?? (person.dropTracking?.submittedAt ? "submitted" : null),
     });
+  }
+
+  for (const review of household.replyReviews ?? []) {
+    if (review.status !== "pending") continue;
+    const open = review.candidates.flatMap((candidate) => {
+      const person = household.people.find((entry) => entry.id === candidate.personId);
+      const request = person?.brokerRunHistory[candidate.brokerId]?.emailRequest;
+      return person && request?.ref === candidate.ref ? [{ person, brokerId: candidate.brokerId, request }] : [];
+    });
+    // Once every possible request is done, the answer changes nothing.
+    if (open.every(({ request }) => isEmailRequestDone(request))) continue;
+
+    const replyChoices = open.map(({ person, brokerId, request }) => ({
+      personId: person.id,
+      personName: formatPersonName(person),
+      brokerId,
+      brokerName: resolveBrokerDisplayName(household, brokerId),
+      sentAt: request.sentAt,
+    }));
+    const first = replyChoices[0]!;
+    const received = review.receivedAt ? ` sent on ${review.receivedAt.slice(0, 10)}` : "";
+    needsYou.push({
+      id: `reply_assignment:${review.id}`,
+      severity: "high",
+      category: "reply_assignment",
+      personId: first.personId,
+      personName: first.personName,
+      brokerId: first.brokerId,
+      brokerName: first.brokerName,
+      title: "Which request is this reply about?",
+      detail: `A reply from ${review.senderDomain ?? "a broker"}${received} could be about more than one request. Read it in your mail app, then choose the request. Nothing changes until you do.`,
+      ctaLabel: "Save Answer",
+      actionKind: "assign_reply",
+      ...(review.receivedAt ? { occurredAt: review.receivedAt } : {}),
+      replyId: review.id,
+      replyChoices,
+    });
+    needsYouByCategory.reply_assignment += 1;
+    needsYouBySeverity.high += 1;
+    const summary = peopleSummaries.find((entry) => entry.personId === first.personId);
+    if (summary) summary.needsYouCount += 1;
   }
 
   // Deterministic urgency sort: severity -> most overdue -> oldest event -> stable id

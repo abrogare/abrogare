@@ -66,6 +66,8 @@ export * from "./email/dns-check.js";
 export * from "./email/bws-secret.js";
 export * from "./email/smtp-transport.js";
 export * from "./email/imap-transport.js";
+export * from "./email/reply-attribution.js";
+export * from "./people/reply-review-commands.js";
 export * from "./email/email-service.js";
 export * from "./scheduling/scheduler.js";
 export * from "./scheduling/run-scheduled.js";

@@ -1,0 +1,120 @@
+---
+id: "030"
+title: "Apply a broker reply only to the request it is about"
+status: approved # draft | approved | implemented | superseded
+lane: full
+created: "2026-12-24"
+updated: "2026-12-24"
+pr: ""
+---
+
+# Bug Spec 030: Apply a broker reply only to the request it is about
+
+## Problem & Outcome
+
+- **Problem:** A broker's reply about one removal request can be counted for
+  another member's request, or for another broker's. A wrong "your data is
+  deleted" marks the request done, so Abrogare stops checking it for replies (#173).
+- **Outcome:** A reply updates only the request it is about. If that is unclear,
+  no request changes and the user is asked to choose.
+
+## Reproduction & Root Cause
+
+- **Fixture reproduction:** One reply quotes `req-aaaaaaaa` and says the data was
+  deleted. Syncing another member's request to the same broker marks it
+  `done_claimed`. With the `none` alias setting, so does another broker's request.
+- **Root cause (class of bug):** `matchReplyToRequest` sees one request at a time
+  and accepts any one of four signals. The reply address and the broker's domain
+  are shared between requests. All four sync callers inherit this: the background
+  worker, the in-app scheduler, the `email-sync` route, and the MCP reply sync.
+- **Why existing tests missed it:** Every reply test used one request, and fake
+  fetchers skip the matcher, which only ran inside the real IMAP fetch.
+
+## Definitions
+
+- **Known request:** any email request on record in the household, open or done.
+- **Names a request:** the reply quotes its reference (subject, text,
+  `In-Reply-To`, or `References`) or answers its last sent `Message-ID`.
+- **Fits a request:** the reply was sent while the request was open (one day of
+  clock tolerance each way), and it came to that request's broker-specific
+  address or from its broker's domain. If both signals find requests, only
+  requests with both fit; if none has both, all of them are possible.
+- **Broker-specific address:** a reply alias that carries the broker's tag. The
+  plain mailbox address (alias setting `none`) is not evidence, because
+  every message in the mailbox has it.
+
+## Non-Goals
+
+- Repairing requests that were wrongly marked done before this fix.
+- Changing how replies are classified, or the order replies are processed in.
+- Matching a reply to a request that was replaced before any sync saw the reply.
+- Changing when follow-up emails are sent. This fix sends no email.
+
+## Invariants Checked
+
+- [x] Privacy-minimization gate and fail-closed defaults preserved
+- [x] Zero real PII or secrets in repo, logs, error URLs, or CLI argv
+- [x] Layering and auth/TLS/Origin boundaries preserved
+
+## Acceptance Criteria
+
+- **AC-1:** WHEN a reply names exactly one known request, THE SYSTEM SHALL apply
+  it to that request only, and SHALL NOT change any other request.
+- **AC-2:** WHEN a reply names no request, quotes no unknown Abrogare reference,
+  and fits exactly one request, THE SYSTEM SHALL apply it to that request.
+- **AC-3:** IF a reply names several known requests, fits several, or quotes an
+  unknown Abrogare reference while fitting at least one, THEN THE SYSTEM SHALL NOT
+  change any request and SHALL save one pending question for the user.
+  No question is needed when every possible request is already done.
+- **AC-4:** THE SYSTEM SHALL NOT treat the shared mailbox address as evidence, and
+  SHALL compare whole addresses and domains. IF the broker's address is at a shared
+  mail provider, THEN only that exact sender address SHALL count.
+- **AC-5:** WHEN a reply was already applied to, assigned to, or left pending for
+  a request, THE SYSTEM SHALL NOT later apply it to a different request because
+  the first one closed or was removed.
+- **AC-6:** The background worker, in-app scheduler, `email-sync` route, and MCP
+  reply sync SHALL all use this rule with every known request in the household,
+  and the sync function SHALL NOT compile without that list.
+- **AC-7:** WHEN a question is pending, THE SYSTEM SHALL show it once under Needs
+  You with the possible requests and "None of these", without suggesting one. Choosing a request SHALL
+  apply the reply to it only. IF the email can no longer be found, or the request
+  was replaced, THEN no request SHALL change and the question SHALL stay.
+- **AC-8:** IF the chosen request is already done or has a newer reply, THEN THE
+  SYSTEM SHALL record the choice without changing the request's state.
+- **AC-9:** Saved questions SHALL hold only a one-way message id, internal request
+  ids, the sender's domain, and dates, all inside the encrypted vault. MCP output
+  SHALL expose only a count.
+
+## Failure Boundaries
+
+- IMAP failure or a vault save failure: no question is marked answered.
+- A missing or invalid `Date` header: every request the reply fits is possible.
+- A missing `Message-ID`: the id is a hash of the sender, date, subject, and text.
+
+## Decisions (safest option taken)
+
+- A reply that quotes several references is a question, even if the subject names one.
+- A done request still competes for replies dated before it closed. Otherwise the
+  same message would fall to the next open request.
+- With alias setting `none`, a reply from an unknown domain with no reference is
+  ignored. Asking would raise a question for every email in the user's inbox.
+
+## Open Questions
+
+- None.
+
+## Verification
+
+| Criterion | Test File | Independent / Live Oracle |
+| --- | --- | --- |
+| AC-1 | `packages/core/src/email/reply-attribution.test.ts` | Issue table replayed through the real sync and classifier |
+| AC-2 | `packages/core/src/email/reply-attribution.test.ts` | One-request and several-request pair |
+| AC-3 | `packages/core/src/email/reply-attribution.test.ts` | Every request compared before and after |
+| AC-4 | `packages/core/src/email/reply-attribution.test.ts` | Look-alike domain and address cases |
+| AC-5 | `packages/core/src/email/reply-attribution.test.ts` | Second sync after the first request closes |
+| AC-6 | `apps/web/src/reply-attribution-routes.test.ts` | Same two-member vault through the worker and the route |
+| AC-6 | `packages/core/src/email/reply-sync-callers.test.ts` | Same two-member vault through the scheduler and MCP |
+| AC-7 | `apps/web/src/reply-attribution-routes.test.ts` | Vault read back after each choice |
+| AC-7 | `apps/web/src/ui-e2e.test.ts` | Real Chromium at three widths, then the vault read back |
+| AC-8 | `packages/core/src/email/reply-attribution.test.ts` | Older reply chosen after a newer one |
+| AC-9 | `apps/web/src/reply-attribution-routes.test.ts` | Saved record searched for reply text and addresses |
