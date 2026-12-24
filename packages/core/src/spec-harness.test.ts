@@ -157,6 +157,7 @@ type SpecFile = { relPath: string; content: string };
 const RUNNING_MODIFIERS = new Set(["each", "for", "concurrent", "sequential"]);
 const NON_RUNNING_OPTIONS = new Set(["skip", "todo", "fails"]);
 const SETUP_HOOKS = new Set(["beforeAll", "beforeEach", "aroundAll", "aroundEach"]);
+const TEST_FUNCTIONS = new Set(["it", "test", "describe"]);
 const FIRST_SPEC_WITHOUT_EXCEPTIONS = 29;
 const VITEST_WORKSPACES = ["packages/core", "apps/web"];
 const VITEST_COLLECTED_PATH = new RegExp(
@@ -183,6 +184,23 @@ function isFunctionNode(node: AstNode | undefined): node is AstNode {
   return /^(?:ArrowFunctionExpression|FunctionExpression|FunctionDeclaration)$/.test(node?.type ?? "");
 }
 
+/** Like someNode, but stays out of nested functions, whose code runs elsewhere or not at all. */
+function someNodeInScope(value: unknown, matches: (node: AstNode) => boolean): boolean {
+  if (Array.isArray(value)) return value.some((item) => someNodeInScope(item, matches));
+  if (!isNode(value) || isFunctionNode(value)) return false;
+  return matches(value) || Object.values(value).some((child) => someNodeInScope(child, matches));
+}
+
+/** True when a statement can leave its block early, so a test after it may never be registered. */
+function mayLeaveBlock(value: unknown, insideLoop = false): boolean {
+  if (Array.isArray(value)) return value.some((item) => mayLeaveBlock(item, insideLoop));
+  if (!isNode(value) || isFunctionNode(value)) return false;
+  if (value.type === "ReturnStatement" || value.type === "ThrowStatement") return true;
+  if (value.type === "BreakStatement" || value.type === "ContinueStatement") return !insideLoop;
+  const inLoop = insideLoop || /^(?:For|While|DoWhile)/.test(value.type);
+  return Object.values(value).some((child) => mayLeaveBlock(child, inLoop));
+}
+
 function nameOf(node: unknown): string | undefined {
   if (!isNode(node)) return undefined;
   if (node.type === "Identifier") return node.name as string;
@@ -207,7 +225,15 @@ function titleText(node: AstNode | undefined): string {
 }
 
 function isEmptyArray(node: unknown): boolean {
-  return isNode(node) && node.type === "ArrayExpression" && (node.elements as unknown[]).length === 0;
+  if (!isNode(node)) return false;
+  if (/^TS(?:As|Satisfies)Expression$/.test(node.type)) return isEmptyArray(node.expression);
+  return node.type === "ArrayExpression" && (node.elements as unknown[]).length === 0;
+}
+
+/** The name a call chain starts from: `it` for `it.concurrent.only` and `it.each(table)`. */
+function baseName(node: unknown): string | undefined {
+  if (!isNode(node)) return undefined;
+  return node.type === "Identifier" ? (node.name as string) : baseName(node.object ?? node.callee ?? node.tag);
 }
 
 /** Resolves `it`, `it.each(table)`, `describe.concurrent`, ... or null when it is not a running test call. */
@@ -301,19 +327,23 @@ function readCitations(title: string, inheritedSpec: string | undefined): { spec
 function collectCitations(source: string): Set<string> {
   const found = new Set<string>();
   const program = parseAst(source, { lang: "ts" }) as unknown as AstNode;
-  // One focused test makes Vitest skip every other test in the file.
-  const isFocused = (node: AstNode): boolean =>
-    node.type === "MemberExpression" &&
-    nameOf(node.property) === "only" &&
-    /^(?:it|test|describe)$/.test(nameOf(node.object) ?? "");
-  if (someNode(program, isFocused)) return found;
   const bindings = collectBindings(program);
+  // A file that redefines a test function may register nothing under its name.
+  if ([...TEST_FUNCTIONS].some((name) => bindings.has(name))) return found;
   const deref = (node: AstNode | undefined): AstNode | undefined =>
     node?.type === "Identifier" ? (bindings.get(node.name as string) ?? undefined) : node;
 
-  const hookMaySkip = (statement: AstNode): boolean => {
-    const call = statement.type === "ExpressionStatement" ? statement.expression : undefined;
-    if (!isNode(call) || call.type !== "CallExpression" || !SETUP_HOOKS.has(nameOf(call.callee) ?? "")) return false;
+  // One focused test makes Vitest skip every other test in the file.
+  const isFocused = (node: AstNode): boolean => {
+    if (!TEST_FUNCTIONS.has(baseName(node) ?? "")) return false;
+    if (node.type === "MemberExpression") return nameOf(node.property) === "only";
+    const options = node.type === "CallExpression" ? deref(nodesIn(node.arguments)[1]) : undefined;
+    return options?.type === "ObjectExpression" && nodesIn(options.properties).some((prop) => nameOf(prop.key) === "only");
+  };
+  if (someNode(program, isFocused)) return found;
+
+  const isSkippingHook = (call: AstNode): boolean => {
+    if (call.type !== "CallExpression" || !SETUP_HOOKS.has(nameOf(call.callee) ?? "")) return false;
     const callback = deref(nodesIn(call.arguments)[0]);
     return !isFunctionNode(callback) || skipsItself(callback);
   };
@@ -340,10 +370,10 @@ function collectCitations(source: string): Set<string> {
     if (!isNode(node)) return;
     if (node.type === "Program" || node.type === "BlockStatement") {
       const statements = nodesIn(node.body);
-      if (statements.some(hookMaySkip)) return;
+      if (someNodeInScope(statements, isSkippingHook)) return;
       for (const statement of statements) {
-        if (statement.type === "ReturnStatement" || statement.type === "ThrowStatement") return;
         visit(statement, spec, inherited);
+        if (mayLeaveBlock(statement)) return;
       }
     } else if (node.type === "ExpressionStatement") {
       visit(node.expression, spec, inherited);
@@ -816,6 +846,8 @@ describe("spec-first SDD contract harness", () => {
       ["an option that turns skipping off", `it("Spec 024 AC-3: works", { skip: false }, () => {});`],
       ["named options", `const options = { timeout: 5_000 }; it("Spec 024 AC-3: works", options, () => {});`],
       ["a literal inside a template", "it(`Spec ${\"024\"} AC-3: works`, () => {});"],
+      ["a test after a loop that uses continue", `for (const k of ["a"]) { if (k) continue; } it("Spec 024 AC-3: works", () => {});`],
+      ["a test beside a describe whose hook skips", `describe("x", () => { beforeEach((ctx) => ctx.skip()); }); it("Spec 024 AC-3: works", () => {});`],
     ])("AC-1: accepts a running test cited through %s", (_name, source) => {
       expect(cites(source)).toBe(true);
     });
@@ -864,6 +896,14 @@ describe("spec-first SDD contract harness", () => {
       ["skipped by a later describe hook", `describe("Spec 024", () => { it("AC-3", () => {}); beforeEach((ctx) => ctx.skip()); });`],
       ["inside a describe skipped by option", `describe("Spec 024", { skip: true }, () => { it("AC-3: works", () => {}); });`],
       ["skipped because another test is focused", `it.only("other", () => {}); it("Spec 024 AC-3: works", () => {});`],
+      ["skipped because a concurrent test is focused", `it.concurrent.only("other", () => {}); it("Spec 024 AC-3: works", () => {});`],
+      ["skipped because another test is focused by option", `it("other", { only: true }, () => {}); it("Spec 024 AC-3: works", () => {});`],
+      ["skipped by a hook inside an if", `if (process.env.CI) { beforeEach((ctx) => ctx.skip()); } it("Spec 024 AC-3: works", () => {});`],
+      ["skipped by a hook inside a loop", `for (const k of ["a"]) { beforeEach((ctx) => ctx.skip(k)); } it("Spec 024 AC-3: works", () => {});`],
+      ["after a conditional return", `describe("Spec 024", () => { if (process.env.CI) return; it("AC-3: works", () => {}); });`],
+      ["after a conditional continue", "for (const k of ['a']) { if (k) continue; it(`Spec 024 AC-3: ${k}`, () => {}); }"],
+      ["in a loop over a typed empty array", "for (const k of [] as string[]) { it(`Spec 024 AC-3: ${k}`, () => {}); }"],
+      ["registered by a local function named it", `describe("Spec 024", () => { const it = test.skip; it("AC-3: works", () => {}); });`],
     ])("AC-2: rejects a citation that is %s", (_name, source) => {
       expect(cites(source)).toBe(false);
     });

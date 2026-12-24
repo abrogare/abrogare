@@ -32,7 +32,7 @@ pr: ""
 ## Acceptance Criteria
 
 - **AC-1:** WHEN a spec has `status: implemented`, THE SYSTEM SHALL require every test file mapped to `AC-N` to contain at least one running test whose full title (its `describe` titles plus its own) cites `Spec <id>` followed by `AC-N`. A `describe` title that lists several criteria SHALL set only the spec, so each of its tests must name its own criterion. A test that names its own criterion SHALL NOT also earn the one in its `describe` title.
-- **AC-2:** IF the only matching title belongs to a test that does not reliably run (deleted, commented out, `skip`, `todo`, or `fails` as a modifier or an option, `skipIf`, `runIf`, skipped by a setup hook or by another test's `only`, registered inside a condition or an uncalled function, inside a skipped `describe`, given an empty `each` table, or missing a callback), THEN THE SYSTEM SHALL fail and name the spec, criterion, and test file.
+- **AC-2:** IF the only matching title belongs to a test that does not reliably run (deleted, commented out, `skip`, `todo`, or `fails` as a modifier or an option, `skipIf`, `runIf`, skipped by a setup hook or by another test's `only`, registered inside a condition, after a conditional exit, or inside an uncalled function, inside a skipped `describe`, given an empty `each` table, or missing a callback), THEN THE SYSTEM SHALL fail and name the spec, criterion, and test file.
 - **AC-3:** IF a title cites `AC-N` for a different spec, cites `AC-N` with no spec, or has a dynamic part that could change either number, THEN THE SYSTEM SHALL NOT count it toward this spec's criterion.
 - **AC-4:** IF a mapped path is outside what Vitest collects (`src/**/*.test.ts` in `packages/core` and `apps/web`, excluding `node_modules`), THEN THE SYSTEM SHALL fail.
 - **AC-5:** WHERE a criterion older than this spec has no executable test, THE SYSTEM SHALL accept it only from a fixed exception list that gives a reason, and SHALL fail when an entry is stale or names Spec 029 or later.
@@ -43,8 +43,8 @@ pr: ""
 
 - **Pre-conditions:** Mapped test files are TypeScript that the bundled parser accepts.
 - **Post-conditions:** This spec replaces the citation rule in Spec 001 AC-7. The rest of Spec 001 still applies.
-- **Failure cases:** A file that does not parse fails the harness. Titles that are not literals, templates, or joined literals count as citing nothing. Aliased test functions (`const live = it`) are not recognized, so they count as absent. So do callbacks and options that the file does not define exactly once.
-- **Known limits:** A test that returns early at run time, has no assertions, uses an `each` table or loop that is empty but not written as `[]`, or is skipped by a helper still counts as running. A test with no criterion of its own earns the single one in its `describe` title, so review must check that such suites cover one criterion. When several tests cite one criterion, deleting one of them passes.
+- **Failure cases:** A file that does not parse fails the harness. Titles that are not literals, templates, or joined literals count as citing nothing. Aliased test functions (`const live = it`) are not recognized, so they count as absent. So do callbacks and options that the file does not define exactly once, and every test in a file that redefines `it`, `test`, or `describe`. Some unusual tests that do run are rejected too, such as one inside a `try` block.
+- **Known limits:** A test that returns early at run time, has no assertions, uses an `each` table or loop that is empty but not written as `[]`, or is skipped by a helper, an aliased hook, or a renamed test context still counts as running. A test with no criterion of its own earns the single one in its `describe` title, so review must check that such suites cover one criterion. When several tests cite one criterion, deleting one of them passes.
 
 ## Open Questions
 
