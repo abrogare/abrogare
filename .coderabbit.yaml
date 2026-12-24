@@ -41,14 +41,19 @@ reviews:
         Test data must be synthetic.
     - path: "packages/core/src/brokers/**"
       instructions: >-
-        Broker adapters must fail closed: a timeout, a CAPTCHA, or an unknown
-        page state maps to requires_manual_verification and never to
-        no_match_found. Adapters never solve or outsource CAPTCHAs.
+        Broker adapters must fail closed: a timeout or an unresolved challenge
+        (CAPTCHA, Turnstile, or an unknown page state) maps to
+        requires_manual_verification and never to no_match_found. Solving a
+        challenge is allowed only through a self-hosted, real-browser solver
+        (see THREAT_MODEL.md); flag any paid third-party CAPTCHA-solving service
+        or dependency.
     - path: "apps/web/src/**"
       instructions: >-
-        Check that every route enforces the vault lock state (423 while locked)
-        and same-origin rules, and that no response or log line leaks household
-        PII.
+        Check that every route touching household data, encrypted settings, or
+        live `?probe=1` checks requires an unlocked session (423 while locked),
+        as AGENTS.md specifies. The public health, unlock, and unlock-status
+        routes are intentional exceptions. Check same-origin rules, and that no
+        response or log line leaks household PII.
     - path: ".github/workflows/**"
       instructions: >-
         Workflows keep a top-level `permissions: {}`, actions pinned to full

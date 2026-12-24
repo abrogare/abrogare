@@ -92,8 +92,9 @@ Never substitute source-string checks for user-observable behavior.
    context window (or human reviewer) that inspects the diff against `AC-1..N`,
    the non-negotiable invariants, and actual command output — never trusting the
    authoring session's self-report.
-4. **Advisory third-party review (every PR):** CodeRabbit (`.coderabbit.yaml`)
-   posts an independent AI review, and SonarQube Cloud automatic analysis
+4. **Advisory third-party review (pull requests):** CodeRabbit (`.coderabbit.yaml`)
+   posts an independent AI review (it skips PRs that change only excluded
+   paths, such as lockfiles and captured fixtures), and SonarQube Cloud automatic analysis
    (`.sonarcloud.properties`) reports reliability, security, and maintainability
    issues on new code. Both are advisory: address or explicitly disposition
    their findings in the PR, but they never replace step 3, the computational
