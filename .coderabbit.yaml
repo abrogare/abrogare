@@ -1,0 +1,83 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit AI review (free for public repositories).
+# It advises only. Required gates stay in .github/workflows/ and `npm run verify`.
+language: en-US
+tone_instructions: >-
+  Be brief and concrete. Flag correctness, privacy, and security problems first.
+  Skip style nits that Rslint or TypeScript already enforce.
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  in_progress_fortune: false
+  review_status: true
+  collapse_walkthrough: true
+  sequence_diagrams: false
+  suggested_reviewers: false
+  auto_assign_reviewers: false
+  auto_apply_labels: false
+  slop_detection:
+    enabled: true
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+  path_filters:
+    # Captured, inert fixture HTML and vendored or generated files are not reviewable code.
+    - "!packages/core/src/brokers/__fixtures__/**"
+    - "!vendor/**"
+    - "!**/dist/**"
+    - "!package-lock.json"
+    - "!**/Cargo.lock"
+    - "!packages/core/data/master-broker-catalog.json"
+  path_instructions:
+    - path: "**/*"
+      instructions: >-
+        Abrogare's hard boundary is zero PII: flag any real person's name,
+        address, phone number, email address, people-search result URL, secret,
+        local path, or RFC1918 IP address in code, tests, fixtures, logs, or docs.
+        Test data must be synthetic.
+    - path: "packages/core/src/brokers/**"
+      instructions: >-
+        Broker adapters must fail closed: a timeout or an unresolved challenge
+        (CAPTCHA, Turnstile, or an unknown page state) maps to
+        requires_manual_verification and never to no_match_found. Solving a
+        challenge is allowed only through a self-hosted, real-browser solver
+        (see THREAT_MODEL.md); flag any paid third-party CAPTCHA-solving service
+        or dependency.
+    - path: "apps/web/src/**"
+      instructions: >-
+        Check that every route touching household data, encrypted settings, or
+        live `?probe=1` checks requires an unlocked session (423 while locked),
+        as AGENTS.md specifies. The public health, unlock, and unlock-status
+        routes are intentional exceptions. Check same-origin rules, and that no
+        response or log line leaks household PII.
+    - path: ".github/workflows/**"
+      instructions: >-
+        Workflows keep a top-level `permissions: {}`, actions pinned to full
+        40-character SHAs, and `persist-credentials: false` on checkout.
+  tools:
+    gitleaks:
+      enabled: true
+    presidio:
+      enabled: true
+    actionlint:
+      enabled: true
+    zizmor:
+      enabled: true
+    shellcheck:
+      enabled: true
+    markdownlint:
+      enabled: false
+    languagetool:
+      enabled: false
+chat:
+  auto_reply: true
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+      - "docs/AI_SDLC.md"
