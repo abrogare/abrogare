@@ -941,7 +941,7 @@ export function createAbrogareMcpServer(deps: AbrogareMcpDeps): McpServer {
       const attributionFor = (current: Household) =>
         buildReplyAttributionContext(
           current,
-          (id) => resolveBrokerTarget(id, current, resolveAdapter)?.complianceEmail,
+          (id, latest) => resolveBrokerTarget(id, latest, resolveAdapter)?.complianceEmail,
         );
       let attribution = attributionFor(household);
 

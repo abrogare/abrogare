@@ -114,7 +114,7 @@ describe("reply sync callers use reply attribution (Spec 030)", () => {
     };
   }
 
-  type Mailbox = FetchedImapReply[] | (() => FetchedImapReply[]);
+  type Mailbox = FetchedImapReply[] | (() => FetchedImapReply[] | Promise<FetchedImapReply[]>);
   const read = (mailbox: Mailbox) => (typeof mailbox === "function" ? mailbox() : mailbox);
 
   /** Fails on any vault write made outside the lock, and counts the writes. */
@@ -143,8 +143,11 @@ describe("reply sync callers use reply attribution (Spec 030)", () => {
 
   type SerializeSave = ReturnType<typeof lockedStore>["serializeSave"];
 
-  async function runScheduler(mailbox: Mailbox, serializeSave?: SerializeSave) {
+  type LinkClick = NonNullable<ConstructorParameters<typeof InAppScheduler>[0]["confirmLinkClickFn"]>;
+
+  async function runScheduler(mailbox: Mailbox, serializeSave?: SerializeSave, confirmLinkClickFn?: LinkClick) {
     const scheduler = new InAppScheduler({
+      ...(confirmLinkClickFn ? { confirmLinkClickFn } : {}),
       getContext: () => ({ store, logPath: join(dir, "runs.jsonl") }),
       isRunBusy: () => false,
       resolveAdapters: () => [SPOKEO],
@@ -227,6 +230,39 @@ describe("reply sync callers use reply attribution (Spec 030)", () => {
     await run([ABOUT_BLAKE], lock.serializeSave);
     expect(await saved()).toEqual({ states: ["sent", "done_claimed"], questions: [], applied: ["req-bbbbbbbb"] });
     expect(lock.writes()).toBe(1);
+  });
+
+  it("Spec 030 AC-5: the in-app scheduler opens a one-time link only after its reply is saved", async () => {
+    const household = await store.load();
+    household.settings!.emailTransport!.confirmLinksAutomatically = true;
+    await store.save(household);
+    const url = "https://www.spokeo.com/optout/confirm?token=synthetic";
+    const linkReply = reply({ subject: "Ref: req-bbbbbbbb", text: `Please click the link to confirm your removal request:\n${url}` });
+    const linkOf = async () => {
+      const { state, confirmationLinkStatus } = (await store.load()).people[1]!.brokerRunHistory.spokeo!.emailRequest!;
+      return [state, confirmationLinkStatus];
+    };
+    const opened: unknown[] = [];
+    const click: LinkClick = async (link) => {
+      opened.push([link, ...(await linkOf())]);
+      return { confirmed: true, finalUrl: link, finalDomainTrusted: true, reason: "Synthetic" };
+    };
+
+    // Alice's request is replaced while Blake's mailbox check runs, so that result is dropped.
+    let fetches = 0;
+    const replaceAlice = async () => {
+      if (++fetches !== 2) return [];
+      const current = await store.load();
+      current.people[0]!.brokerRunHistory.spokeo!.emailRequest!.ref = "req-cccccccc";
+      await store.save(current);
+      return [linkReply];
+    };
+    await runScheduler(replaceAlice, undefined, click);
+    expect([fetches, opened, await linkOf()]).toEqual([2, [], ["sent", undefined]]);
+
+    await runScheduler([linkReply], lockedStore().serializeSave, click);
+    expect(opened).toEqual([[url, "click_link", "pending"]]);
+    expect(await linkOf()).toEqual(["received", "confirmed"]);
   });
 
   it("Spec 030 AC-9: MCP output reports only how many replies are unclear", async () => {

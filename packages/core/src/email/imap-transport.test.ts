@@ -186,7 +186,8 @@ describe("imap-transport", () => {
         maxMessages: 5,
       },
     );
-    expect(replies.map((reply) => reply.seq)).toEqual([22, 21, 20, 19, 1]);
+    // The five newest from the full search, and everything the other two found.
+    expect(replies.map((reply) => reply.seq)).toEqual([22, 21, 20, 19, 18, 17, 1]);
   });
 
   it("Spec 030 AC-7: a chosen reply is found behind more newer mail than one check reads", async () => {
@@ -237,6 +238,7 @@ describe("imap-transport", () => {
       existingRequest,
       attribution: {
         requests: [{ ...target, request: existingRequest, complianceEmail: "privacy@spokeo.example" }],
+        resolveComplianceEmail: () => "privacy@spokeo.example",
         reviews: [
           {
             id: assignReplyId,

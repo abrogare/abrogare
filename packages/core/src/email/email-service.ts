@@ -19,7 +19,6 @@ import {
   replyReviewId,
   replySenderDomain,
   replyTimeMs,
-  type KnownEmailRequest,
   type ReplyAttributionContext,
   wasAppliedBeforeRecords,
 } from "./reply-attribution.js";
@@ -29,7 +28,6 @@ import {
 } from "./reply-classifier.js";
 import {
   extractConfirmationLinks,
-  type ConfirmLinkClickResult,
   type ConfirmationLinkTrustPolicy,
   type EvaluatedConfirmationLink,
 } from "../verification/confirmation-link.js";
@@ -186,11 +184,6 @@ export interface SyncBrokerRepliesInput {
   signal?: AbortSignal;
   /** Optional broker trust policy for extracting domain-bound confirmation links from IMAP replies. */
   confirmationLinkPolicy?: ConfirmationLinkTrustPolicy;
-  /** Optional explicit opt-in automatic link verifier (never clicks unless enabled === true). */
-  autoConfirm?: {
-    enabled: boolean;
-    clickFn: (url: string) => Promise<ConfirmLinkClickResult>;
-  };
   fetchFn?: (config: ImapTransportConfig, query: ImapReplyQuery) => Promise<FetchedImapReply[]>;
 }
 
@@ -213,8 +206,8 @@ export interface SyncBrokerRepliesOutput {
   newRepliesCount: number;
   /** Replies about this request that have no saved record yet, including ones that change nothing. */
   newlyMatched: ReplyDescription[];
-  /** The requests these replies were compared with. `saveReplySync()` drops the result if one was added since. */
-  comparedRequests: readonly KnownEmailRequest[];
+  /** What these replies were compared with. `saveReplySync()` checks that it still holds. */
+  attribution: ReplyAttributionContext;
   /** The reply behind `updatedRequest`, if one was applied. */
   appliedReplyId?: string;
   /** New replies that could be about this request or another one. The user has to choose. */
@@ -231,8 +224,6 @@ export interface SyncBrokerRepliesOutput {
   updatedRequest: BrokerEmailRequest;
   /** All extracted confirmation links inspected against confirmationLinkPolicy (safe and blocked). */
   confirmationLinks?: EvaluatedConfirmationLink[];
-  /** Result of opt-in automatic link verification, if invoked. */
-  autoConfirmResult?: ConfirmLinkClickResult;
 }
 
 /** Splits fetched mail into replies about this request and replies the user has to assign. */
@@ -333,7 +324,6 @@ export async function syncBrokerRepliesViaImap(
     signal: input.signal,
   });
 
-  const comparedRequests = attribution.requests;
   const { fetched, unclearReplies } = selectRepliesForRequest(candidates, { ...input, attribution });
   const unseen = repliesAfterLastHandled(fetched, input.existingRequest, attribution.reviews);
   const recordedIds = new Set(attribution.reviews.map((review) => review.id));
@@ -351,7 +341,7 @@ export async function syncBrokerRepliesViaImap(
         fetchedCount: fetched.length,
         newRepliesCount: 0,
         newlyMatched,
-        comparedRequests,
+        attribution,
         unclearReplies,
         assignment: chosen === -1 ? "not_found" : "recorded",
         updatedRequest: input.existingRequest,
@@ -364,7 +354,7 @@ export async function syncBrokerRepliesViaImap(
       fetchedCount: fetched.length,
       newRepliesCount: 0,
       newlyMatched,
-      comparedRequests,
+      attribution,
       unclearReplies,
       latestMessageId: fetched[0]?.messageId,
       latestDate: fetched[0]?.date,
@@ -386,7 +376,6 @@ export async function syncBrokerRepliesViaImap(
       : classification.category;
 
   const now = input.now ?? new Date();
-  const nowIso = now.toISOString();
   // Device sync keeps the newest copy, so a change must be newer than what it changes, even on a slow clock.
   const updatedAt = new Date(
     Math.max(now.getTime(), Date.parse(input.existingRequest.lastUpdatedAt) + 1),
@@ -402,7 +391,6 @@ export async function syncBrokerRepliesViaImap(
   };
 
   let confirmationLinks: EvaluatedConfirmationLink[] | undefined;
-  let autoConfirmResult: ConfirmLinkClickResult | undefined;
 
   if (input.confirmationLinkPolicy) {
     const inspected = extractConfirmationLinks(combinedReply, input.confirmationLinkPolicy);
@@ -415,23 +403,6 @@ export async function syncBrokerRepliesViaImap(
           pendingConfirmationUrl: safeLink.url,
           confirmationLinkStatus: "pending",
         };
-        if (input.autoConfirm?.enabled) {
-          const clickRes = await input.autoConfirm.clickFn(safeLink.url);
-          autoConfirmResult = clickRes;
-          if (clickRes.confirmed && clickRes.finalDomainTrusted) {
-            updatedRequest = {
-              ...updatedRequest,
-              state: updatedRequest.state === "click_link" ? "received" : updatedRequest.state,
-              confirmationLinkStatus: "confirmed",
-              confirmationLinkVerifiedAt: nowIso,
-            };
-          } else {
-            updatedRequest = {
-              ...updatedRequest,
-              confirmationLinkStatus: clickRes.finalDomainTrusted ? "failed" : "blocked",
-            };
-          }
-        }
       } else {
         const withoutPending = { ...updatedRequest };
         delete withoutPending.pendingConfirmationUrl;
@@ -447,7 +418,7 @@ export async function syncBrokerRepliesViaImap(
     fetchedCount: fetched.length,
     newRepliesCount: input.assignReplyId ? 1 : unseen.length,
     newlyMatched,
-    comparedRequests,
+    attribution,
     appliedReplyId: replyReviewId(newest),
     unclearReplies,
     ...(input.assignReplyId ? { assignment: "applied" as const } : {}),
@@ -457,7 +428,6 @@ export async function syncBrokerRepliesViaImap(
     classification,
     updatedRequest,
     ...(confirmationLinks ? { confirmationLinks } : {}),
-    ...(autoConfirmResult ? { autoConfirmResult } : {}),
   };
 }
 

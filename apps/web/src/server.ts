@@ -68,6 +68,7 @@ import {
   dismissReplyReview,
   ReplyRequestChangedError,
   ReplyReviewNotPendingError,
+  saveLinkResult,
   saveReplySync,
   type SaveReplySyncResult,
   saveBrokerEmailRequest,
@@ -1076,7 +1077,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           const attributionFor = (current: Household) =>
             buildReplyAttributionContext(
               current,
-              (id) => resolveBrokerTarget(id, current)?.complianceEmail,
+              (id, latest) => resolveBrokerTarget(id, latest)?.complianceEmail,
             );
           let attribution = attributionFor(household);
           for (const person of household.people) {
@@ -5265,9 +5266,6 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
       try {
         const confirmationLinkPolicy = buildBrokerConfirmationPolicy(brokerId, household) ?? undefined;
-        const autoConfirmEnabled = Boolean(
-          household.settings?.emailTransport?.confirmLinksAutomatically,
-        );
         const synced = await syncBrokerRepliesViaImap({
           transport: runtimeMail,
           brokerComplianceEmail: target.complianceEmail,
@@ -5276,32 +5274,18 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           existingRequest: existing,
           attribution: buildReplyAttributionContext(
             household,
-            (id) => resolveBrokerTarget(id, household, resolveAdapter)?.complianceEmail,
+            (id, latest) => resolveBrokerTarget(id, latest, resolveAdapter)?.complianceEmail,
           ),
           ...(assignReplyId ? { assignReplyId } : {}),
           now: new Date(now()),
           confirmationLinkPolicy,
-          ...(autoConfirmEnabled && confirmationLinkPolicy
-            ? {
-                autoConfirm: {
-                  enabled: true,
-                  clickFn: async (url) => {
-                    if (options.confirmLinkClickFn) {
-                      return options.confirmLinkClickFn(url, confirmationLinkPolicy);
-                    }
-                    return withBrowserPage((page) =>
-                      clickVerifiedConfirmationLink(page, url, confirmationLinkPolicy, {
-                        allowAutoConfirm: true,
-                      }),
-                    );
-                  },
-                },
-              }
-            : {}),
           fetchFn: options.fetchImapRepliesFn ?? fetchBrokerRepliesViaImap,
         });
 
-        return { existing, synced, tier: target.tier };
+        const autoConfirmPolicy = household.settings?.emailTransport?.confirmLinksAutomatically
+          ? confirmationLinkPolicy
+          : undefined;
+        return { existing, synced, tier: target.tier, autoConfirmPolicy };
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
       }
@@ -5311,8 +5295,10 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     // inside the queue could deadlock. The save checks that nothing changed in between.
     const found = await fetchReplies();
     if (found instanceof Response) return found;
-    const { existing, synced, tier } = found;
-    const { classification, updatedRequest } = synced;
+    const { existing, synced, tier, autoConfirmPolicy } = found;
+    const { classification } = synced;
+    let { updatedRequest } = synced;
+    let autoConfirmResult: ConfirmLinkClickResult | undefined;
 
     let saved: SaveReplySyncResult;
     try {
@@ -5342,6 +5328,24 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         },
         404,
       );
+    }
+
+    const link = synced.confirmationLinks?.find((entry) => entry.safeToVisit)?.url;
+    if (saved.requestSaved && autoConfirmPolicy && link) {
+      try {
+        const result = options.confirmLinkClickFn
+          ? await options.confirmLinkClickFn(link, autoConfirmPolicy)
+          : await withBrowserPage((page) =>
+              clickVerifiedConfirmationLink(page, link, autoConfirmPolicy, { allowAutoConfirm: true }),
+            );
+        autoConfirmResult = result;
+        const confirmed = await withStoreWriteLock(() =>
+          saveLinkResult(ctx.store, { personId, brokerId, url: link, result, now: new Date(now()) }),
+        );
+        if (confirmed) updatedRequest = confirmed;
+      } catch {
+        // The reply is saved and its link is still pending, so the user can open it.
+      }
     }
 
     if (saved.requestSaved && saved.household && classification) {
@@ -5421,7 +5425,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       latestDate: synced.latestDate ?? null,
       classification: classification ?? null,
       confirmationLinks: synced.confirmationLinks ?? [],
-      autoConfirmResult: synced.autoConfirmResult ?? null,
+      autoConfirmResult: autoConfirmResult ?? null,
       emailRequest: updatedRequest,
     });
   });

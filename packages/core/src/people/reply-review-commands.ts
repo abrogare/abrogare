@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { SyncBrokerRepliesOutput } from "../email/email-service.js";
-import { isEmailRequestDone, type KnownEmailRequest } from "../email/reply-attribution.js";
+import { haveRequestsChanged } from "../email/reply-attribution.js";
+import type { ConfirmLinkClickResult } from "../verification/confirmation-link.js";
 import { withBrokerEmailRequest } from "./person-commands.js";
 import type { PeopleStore } from "./store.js";
 import type { BrokerEmailRequest, Household, ReplyDecision, ReplyReview } from "./types.js";
@@ -109,28 +110,15 @@ function decide(review: ReplyReview, decision: ReplyDecision): ReplyReview {
   return withDecisions(review, [...replaced, decision]);
 }
 
-/** Whether a request was sent, replaced, or reopened since the replies were compared with `compared`. */
-function hasNewCandidate(household: Household, compared: readonly KnownEmailRequest[]): boolean {
-  const keyOf = (request: BrokerEmailRequest) =>
-    JSON.stringify([request.ref, request.sentAt, request.messageId, request.replyAlias, isEmailRequestDone(request)]);
-  const known = new Set(compared.map(({ request }) => keyOf(request)));
-  return household.people.some((person) =>
-    Object.values(person.brokerRunHistory).some(
-      ({ emailRequest }) =>
-        emailRequest !== undefined && !isEmailRequestDone(emailRequest) && !known.has(keyOf(emailRequest)),
-    ),
-  );
-}
-
 /**
  * Saves the result of one mailbox check in a single vault write: the changed
  * request, the record of which request each reply belongs to, and new questions.
  *
  * The mailbox check can take a while, so everything is compared with the current
  * vault first. A request or reply that changed in the meantime is left alone. If
- * another request was added, the replies could be about that one, so only the
- * user's own answer is saved and the next mailbox check decides again.
- * Run this inside the lock that guards the vault.
+ * another request changed in a way that affects matching, the replies could be
+ * about that one, so only the user's own answer is saved and the next mailbox
+ * check decides again. Run this inside the lock that guards the vault.
  */
 export async function saveReplySync(
   store: PeopleStore,
@@ -145,7 +133,7 @@ export async function saveReplySync(
   const household = await store.load();
   const reviews = new Map((household.replyReviews ?? []).map((review) => [review.id, review]));
   const current = household.people.find((person) => person.id === personId)?.brokerRunHistory[brokerId]?.emailRequest;
-  const isOutdated = hasNewCandidate(household, synced.comparedRequests);
+  const isOutdated = haveRequestsChanged(household, synced.attribution);
   const isUnchanged =
     isDeepStrictEqual(current, basedOn) &&
     (isAnswer || !isOutdated) &&
@@ -219,6 +207,43 @@ export async function saveReplySync(
   };
   await store.save(next);
   return { household: next, requestSaved, newQuestions };
+}
+
+export interface SaveLinkResultInput {
+  personId: string;
+  brokerId: string;
+  /** The link that was opened. */
+  url: string;
+  result: ConfirmLinkClickResult;
+  now?: Date;
+}
+
+/**
+ * Saves what happened when the confirmation link in a saved reply was opened. A
+ * link may work only once, so open it only after `saveReplySync()` saved the reply.
+ * Returns undefined if the request no longer has this link. Run this inside the
+ * lock that guards the vault.
+ */
+export async function saveLinkResult(
+  store: PeopleStore,
+  input: SaveLinkResultInput,
+): Promise<BrokerEmailRequest | undefined> {
+  const { personId, brokerId, url, result } = input;
+  const household = await store.load();
+  const current = household.people.find((person) => person.id === personId)?.brokerRunHistory[brokerId]?.emailRequest;
+  if (current?.pendingConfirmationUrl !== url) return undefined;
+
+  const updated: BrokerEmailRequest =
+    result.confirmed && result.finalDomainTrusted
+      ? {
+          ...current,
+          state: current.state === "click_link" ? "received" : current.state,
+          confirmationLinkStatus: "confirmed",
+          confirmationLinkVerifiedAt: (input.now ?? new Date()).toISOString(),
+        }
+      : { ...current, confirmationLinkStatus: result.finalDomainTrusted ? "failed" : "blocked" };
+  await store.save(withOnlyEmailRequest(household, personId, brokerId, updated));
+  return updated;
 }
 
 /** Records the user's answer that a reply is about none of the possible requests. */

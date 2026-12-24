@@ -33,6 +33,8 @@ export interface KnownEmailRequest {
 export interface ReplyAttributionContext {
   requests: readonly KnownEmailRequest[];
   reviews: readonly ReplyReview[];
+  /** Finds a broker's address in the given household, so an edited address is noticed before saving. */
+  resolveComplianceEmail: (brokerId: string, household: Household) => string | undefined;
   /** The user's own mailbox addresses. Any mail can be addressed to them. */
   ownAddresses?: readonly string[];
 }
@@ -46,7 +48,7 @@ export type ReplyAttribution =
 
 export function buildReplyAttributionContext(
   household: Household,
-  resolveComplianceEmail: (brokerId: string) => string | undefined,
+  resolveComplianceEmail: ReplyAttributionContext["resolveComplianceEmail"],
 ): ReplyAttributionContext {
   const requests: KnownEmailRequest[] = [];
   for (const person of household.people) {
@@ -56,11 +58,25 @@ export function buildReplyAttributionContext(
         personId: person.id,
         brokerId,
         request: entry.emailRequest,
-        complianceEmail: resolveComplianceEmail(brokerId),
+        complianceEmail: resolveComplianceEmail(brokerId, household),
       });
     }
   }
-  return { requests, reviews: household.replyReviews ?? [] };
+  return { requests, reviews: household.replyReviews ?? [], resolveComplianceEmail };
+}
+
+/** Everything about a request that decides which replies fit it. */
+function attributionKey({ personId, brokerId, request, complianceEmail }: KnownEmailRequest): string {
+  const { ref, sentAt, messageId, replyAlias, lastUpdatedAt } = request;
+  const closedAt = isEmailRequestDone(request) ? lastUpdatedAt : null;
+  return JSON.stringify([personId, brokerId, ref, sentAt, messageId, replyAlias, complianceEmail, closedAt]);
+}
+
+/** Whether a reply could now be about a request in a form it was not compared with. */
+export function haveRequestsChanged(household: Household, compared: ReplyAttributionContext): boolean {
+  const known = new Set(compared.requests.map(attributionKey));
+  const { requests } = buildReplyAttributionContext(household, compared.resolveComplianceEmail);
+  return requests.some((request) => !known.has(attributionKey(request)));
 }
 
 /**

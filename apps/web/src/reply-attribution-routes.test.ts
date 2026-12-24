@@ -109,7 +109,9 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
 
   type FetchReplies = NonNullable<NonNullable<Parameters<typeof buildServer>[0]>["fetchImapRepliesFn"]>;
 
-  async function start(options: { worker?: boolean; fetch?: FetchReplies } = {}) {
+  type LinkClick = NonNullable<NonNullable<Parameters<typeof buildServer>[0]>["confirmLinkClickFn"]>;
+
+  async function start(options: { worker?: boolean; fetch?: FetchReplies; click?: LinkClick } = {}) {
     const app = buildServer({
       enableBackgroundWorker: options.worker ?? false,
       backgroundWorkerPollIntervalMs: 250,
@@ -117,7 +119,7 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
       sendSmtpEmailFn: async () => {
         throw new Error("A reply sync must never send email.");
       },
-      confirmLinkClickFn: async (url) => ({
+      confirmLinkClickFn: options.click ?? (async (url) => ({
         attempted: true,
         confirmed: true,
         initialUrl: url,
@@ -125,7 +127,7 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
         finalDomainTrusted: true,
         httpStatus: 200,
         note: "Synthetic click",
-      }),
+      })),
       onRegisterCleanup: (fn) => cleanups.push(fn),
       mcp: { enabled: true, token: MCP_TOKEN },
     });
@@ -267,6 +269,41 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
 
     expect(await (await syncReplies(ALICE)).json()).toMatchObject({ newRepliesCount: 0, unclearRepliesCount: 1 });
     expect(await saved()).toEqual({ states: ["sent", "sent"], reviews: [["pending", undefined]] });
+  });
+
+  it("Spec 030 AC-5: a one-time link is opened once, and only after its reply is saved", async () => {
+    const initial = await store.load();
+    initial.settings!.emailTransport!.confirmLinksAutomatically = true;
+    delete initial.people[1]!.brokerRunHistory.spokeo;
+    await store.save(initial);
+    const url = "https://www.spokeo.com/optout/confirm?token=synthetic";
+    mailbox = [reply({ subject: "Ref: req-aaaaaaaa", text: `Please click the link to confirm your removal request:\n${url}` })];
+    const linkOf = async () => {
+      const request = (await store.load()).people[0]!.brokerRunHistory.spokeo!.emailRequest!;
+      return [request.state, request.confirmationLinkStatus];
+    };
+    const opened: unknown[] = [];
+    const fetching = checkpoint();
+    const { post, syncReplies } = await start({
+      fetch: async () => (await fetching.wait(), mailbox),
+      click: async (link) => {
+        opened.push([link, ...(await linkOf())]);
+        const confirmed = opened.length === 1;
+        return { confirmed, statusCode: confirmed ? 200 : 410, finalUrl: link, finalDomainTrusted: true, reason: "Synthetic" };
+      },
+    });
+
+    const check = syncReplies(ALICE);
+    await fetching.reached;
+    const sent = await post(`/api/people/${BLAKE}/brokers/spokeo/email-status`, { action: "mark_sent", referenceId: "req-bbbbbbbb" });
+    expect(sent.status).toBe(200);
+    fetching.release();
+    expect((await check).status).toBe(409);
+    expect(opened).toEqual([]);
+
+    expect((await syncReplies(ALICE)).status).toBe(200);
+    expect(opened).toEqual([[url, "click_link", "pending"]]);
+    expect(await linkOf()).toEqual(["received", "confirmed"]);
   });
 
   it("Spec 030 AC-7: a failed save changes nothing, so a retry cannot apply the reply twice", async () => {

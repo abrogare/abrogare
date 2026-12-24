@@ -15,7 +15,7 @@ import {
   resolveEmailTransportRuntimeConfig,
   type EffectiveSchedulerSettings,
 } from "../people/settings.js";
-import { saveReplySync } from "../people/reply-review-commands.js";
+import { saveLinkResult, saveReplySync } from "../people/reply-review-commands.js";
 import type { PeopleStore } from "../people/store.js";
 import type { Household } from "../people/types.js";
 import { runScheduledChecks } from "./run-scheduled.js";
@@ -443,7 +443,7 @@ export class InAppScheduler {
           const attributionFor = (current: Household) =>
             buildReplyAttributionContext(
               current,
-              (id) => resolveBrokerTarget(id, current, resolveAdapterById)?.complianceEmail,
+              (id, latest) => resolveBrokerTarget(id, latest, resolveAdapterById)?.complianceEmail,
             );
           let attribution = attributionFor(latestHousehold);
 
@@ -524,25 +524,6 @@ export class InAppScheduler {
                     now: nowFn(),
                     signal: controller.signal,
                     confirmationLinkPolicy,
-                    ...(autoConfirmEnabled
-                      ? {
-                          autoConfirm: {
-                            enabled: true,
-                            clickFn: async (url) => {
-                              if (this.options.confirmLinkClickFn) {
-                                return this.options.confirmLinkClickFn(url, confirmationLinkPolicy);
-                              }
-                              return this.options.withBrowserPage(
-                                (page) =>
-                                  clickVerifiedConfirmationLink(page, url, confirmationLinkPolicy, {
-                                    allowAutoConfirm: true,
-                                  }),
-                                controller.signal,
-                              );
-                            },
-                          },
-                        }
-                      : {}),
                     fetchFn: this.options.fetchImapRepliesFn,
                   }),
                   controller.signal,
@@ -576,6 +557,25 @@ export class InAppScheduler {
                   : persist());
                 if (saved?.household) attribution = attributionFor(saved.household);
                 if (saved?.requestSaved) imapUpdatedCount++;
+
+                const link = synced.confirmationLinks?.find((entry) => entry.safeToVisit)?.url;
+                if (saved?.requestSaved && autoConfirmEnabled && link) {
+                  const opening = this.options.confirmLinkClickFn
+                    ? this.options.confirmLinkClickFn(link, confirmationLinkPolicy)
+                    : this.options.withBrowserPage(
+                        (page) =>
+                          clickVerifiedConfirmationLink(page, link, confirmationLinkPolicy, {
+                            allowAutoConfirm: true,
+                          }),
+                        controller.signal,
+                      );
+                  const result = await raceWithAbort(opening, controller.signal);
+                  const persistLink = async () =>
+                    isCancelled()
+                      ? undefined
+                      : saveLinkResult(ctx.store, { personId: person.id, brokerId, url: link, result, now: nowFn() });
+                  await (this.options.serializeSave ? this.options.serializeSave(persistLink) : persistLink());
+                }
               } catch {
                 if (isCancelled()) {
                   return this.makeSummary(reason, startedAt, nowFn().toISOString(), "aborted", {

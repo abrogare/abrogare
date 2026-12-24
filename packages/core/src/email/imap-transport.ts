@@ -557,7 +557,8 @@ export async function fetchBrokerRepliesViaImap(
       searchClauses.push(dates);
     }
 
-    const found: number[][] = [];
+    // Each search has its own limit, so a full one cannot hide what another one found.
+    const candidateSeqs = new Set<number>();
     for (const clause of searchClauses) {
       if (query.signal?.aborted) {
         throw new ImapTransportError("IMAP reply sync aborted.");
@@ -570,16 +571,7 @@ export async function fetchBrokerRepliesViaImap(
         if (clause === threadSearch && err instanceof ImapCommandRejectedError) continue;
         throw err;
       }
-      found.push(parseSearchSequenceNumbers(res.raw));
-    }
-
-    // The searches take turns, newest first, so a full one cannot hide what another one found.
-    const candidateSeqs = new Set<number>();
-    const mostFound = Math.max(0, ...found.map((seqs) => seqs.length));
-    for (let turn = 0; turn < mostFound; turn += 1) {
-      for (const seqs of found) {
-        if (seqs[turn] !== undefined && candidateSeqs.size < maxMessages) candidateSeqs.add(seqs[turn]);
-      }
+      for (const seq of parseSearchSequenceNumbers(res.raw).slice(0, maxMessages)) candidateSeqs.add(seq);
     }
     const sortedSeqs = [...candidateSeqs].sort((a, b) => b - a);
 

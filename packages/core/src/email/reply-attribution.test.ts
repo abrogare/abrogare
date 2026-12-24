@@ -1,6 +1,6 @@
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import type { BrokerEmailRequest, Household, PersonRecord, ReplyDecision, ReplyReview } from "../people/types.js";
+import type { BrokerEmailRequest, Household, PersonRecord } from "../people/types.js";
 import { buildBrokerAliasAddress, type EmailAliasStrategy } from "./aliases.js";
 import { syncBrokerRepliesViaImap, type ResolvedEmailTransportConfig } from "./email-service.js";
 import type { FetchedImapReply } from "./imap-transport.js";
@@ -116,11 +116,15 @@ async function sync(
     existingRequest: requestOf(h, personId, brokerId),
     personId,
     brokerId,
-    attribution: buildReplyAttributionContext(h, (id) => COMPLIANCE_EMAIL[id]),
+    attribution: buildReplyAttributionContext(h, complianceEmailOf),
     now: options.now ?? NOW,
     fetchFn: async () => replies,
     ...(options.assignReplyId ? { assignReplyId: options.assignReplyId } : {}),
   });
+}
+
+function complianceEmailOf(brokerId: string, h: Household): string | undefined {
+  return h.customBrokers?.find((broker) => broker.id === brokerId)?.complianceEmail ?? COMPLIANCE_EMAIL[brokerId];
 }
 
 const OPEN_REQUESTS = [
@@ -177,7 +181,7 @@ describe("reply attribution (Spec 030)", () => {
   });
 
   function attribute(h: Household, message: FetchedImapReply) {
-    const result = attributeReply(message, buildReplyAttributionContext(h, (id) => COMPLIANCE_EMAIL[id]));
+    const result = attributeReply(message, buildReplyAttributionContext(h, complianceEmailOf));
     if (result.kind === "request") return result.request.request.ref;
     return result.kind === "unclear" ? result.candidates.map((c) => c.ref) : null;
   }
@@ -270,7 +274,7 @@ describe("reply attribution (Spec 030)", () => {
         personId: ALICE,
         brokerId: "spokeo",
         existingRequest: requestOf(h, ALICE, "spokeo"),
-        attribution: buildReplyAttributionContext(h, (id) => COMPLIANCE_EMAIL[id]),
+        attribution: buildReplyAttributionContext(h, complianceEmailOf),
         fetchFn: async (_config, query) => {
           queries.push(query.replyAlias);
           return [];
@@ -428,12 +432,16 @@ describe("reply attribution (Spec 030)", () => {
     expect(store.current()).toEqual(changed);
   });
 
+  const CLOSED = { state: "done_claimed", lastUpdatedAt: "2026-12-11T12:00:00.000Z" } as const;
+
   it.each([
-    ["was added", (h: Household) => setRequest(h, BLAKE, "spokeo", request("req-bbbbbbbb", "spokeo", "plus_subaddress"))],
-    ["was reopened", (h: Household) => setRequest(h, BLAKE, "spokeo", { state: "sent" })],
-  ])("Spec 030 AC-5: a result is dropped when another request it could be about %s during the mailbox check", async (change, apply) => {
+    ["was added", "sent", (h: Household) => setRequest(h, BLAKE, "spokeo", request("req-bbbbbbbb", "spokeo", "plus_subaddress"))],
+    ["was added and closed", "done_claimed", (h: Household) => setRequest(h, BLAKE, "spokeo", request("req-bbbbbbbb", "spokeo", "plus_subaddress", CLOSED))],
+    ["was reopened", "sent", (h: Household) => setRequest(h, BLAKE, "spokeo", { state: "sent" })],
+    ["was reopened and closed", "done_claimed", (h: Household) => setRequest(h, BLAKE, "spokeo", CLOSED)],
+  ])("Spec 030 AC-5: a result is dropped when another request it could be about %s during the mailbox check", async (change, blakeState, apply) => {
     const start = household();
-    if (change === "was added") start.people[1]!.brokerRunHistory = { spokeo: { lastStatus: "error" } };
+    if (change.startsWith("was added")) start.people[1]!.brokerRunHistory = { spokeo: { lastStatus: "error" } };
     else setRequest(start, BLAKE, "spokeo", { state: "done_claimed", lastUpdatedAt: "2026-12-02T12:00:00.000Z" });
     const store = memoryStore(start);
     const synced = await sync(start, ALICE, "spokeo", [reply()]);
@@ -448,7 +456,30 @@ describe("reply attribution (Spec 030)", () => {
 
     // The next check sees both requests, so it asks.
     await syncAndSave(store, ALICE, [reply()]);
-    expect(spokeoStates(store.current())).toEqual(["sent", "sent"]);
+    expect(spokeoStates(store.current())).toEqual(["sent", blakeState]);
+    expect(store.current().replyReviews!.map((review) => [review.status, review.candidates.length])).toEqual([["pending", 2]]);
+  });
+
+  it("Spec 030 AC-5: a result is dropped when another broker's address changed during the mailbox check", async () => {
+    const start = household("none");
+    start.people[1]!.brokerRunHistory = {
+      "custom-other": { lastStatus: "submitted", emailRequest: request("req-bbbbbbbb", "custom-other", "none") },
+    };
+    const saved = { createdAt: NOW.toISOString(), updatedAt: NOW.toISOString() };
+    start.customBrokers = [{ id: "custom-other", name: "Other Broker", complianceEmail: "desk@other.example", ...saved }];
+    const store = memoryStore(start);
+    const message = reply({ to: "optout@example.com" });
+    const synced = await sync(start, ALICE, "spokeo", [message]);
+    expect(synced.updatedRequest.state).toBe("done_claimed");
+
+    const changed = structuredClone(start);
+    changed.customBrokers![0]!.complianceEmail = "desk@spokeo.example";
+    await store.save(changed);
+    const input = { personId: ALICE, brokerId: "spokeo", basedOn: requestOf(start, ALICE, "spokeo"), synced, now: NOW };
+    expect((await saveReplySync(store, input)).requestSaved).toBe(false);
+    expect(store.current()).toEqual(changed);
+    await syncAndSave(store, ALICE, [message]);
+    expect(requestOf(store.current(), ALICE, "spokeo").state).toBe("sent");
     expect(store.current().replyReviews!.map((review) => [review.status, review.candidates.length])).toEqual([["pending", 2]]);
   });
 
