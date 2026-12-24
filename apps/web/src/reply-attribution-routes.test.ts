@@ -306,6 +306,31 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
     expect(await linkOf()).toEqual(["received", "confirmed"]);
   });
 
+  it("Spec 030 AC-5: opening a link by hand keeps a reply that was saved in the meantime", async () => {
+    const url = "https://www.spokeo.com/optout/confirm?token=synthetic";
+    mailbox = [reply({ subject: "Ref: req-aaaaaaaa", text: `Please click the link to confirm your removal request:\n${url}` })];
+    const opening = checkpoint();
+    const { post, syncReplies } = await start({
+      worker: true,
+      click: async (link) => {
+        await opening.wait();
+        return { confirmed: true, statusCode: 200, finalUrl: link, finalDomainTrusted: true, reason: "Synthetic" };
+      },
+    });
+    await syncReplies(ALICE);
+    const opened = post(`/api/people/${ALICE}/brokers/spokeo/confirm-link/execute`, {});
+    await opening.reached;
+
+    mailbox = [reply({ messageId: "<done@spokeo.example>", subject: "Ref: req-aaaaaaaa", date: "Fri, 11 Dec 2026 12:00:00 +0000" })];
+    await post("/api/engine/jobs", { personId: ALICE, brokerId: "spokeo", jobType: "imap_sync" });
+    await expect.poll(async () => (await saved()).states[0], { timeout: 20_000, interval: 100 }).toBe("done_claimed");
+
+    opening.release();
+    expect((await opened).status).toBe(200);
+    const request = (await store.load()).people[0]!.brokerRunHistory.spokeo!.emailRequest!;
+    expect([request.state, request.confirmationLinkStatus]).toEqual(["done_claimed", "confirmed"]);
+  });
+
   it("Spec 030 AC-7: a failed save changes nothing, so a retry cannot apply the reply twice", async () => {
     const { syncReplies } = await start();
     await syncReplies(ALICE);

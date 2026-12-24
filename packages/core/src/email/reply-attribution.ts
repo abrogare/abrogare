@@ -96,7 +96,8 @@ export function replyReviewId(reply: FetchedImapReply): string {
     header(reply.subject),
     header(reply.inReplyTo),
     header(reply.references),
-    [...new Set(quoted)].sort(),
+    // Not localeCompare(): the id must be the same in every language setting.
+    [...new Set(quoted)].sort((a, b) => (a < b ? -1 : 1)),
   ];
   return `reply-${createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 32)}`;
 }
@@ -119,8 +120,14 @@ export function wasAppliedBeforeRecords(
   );
 }
 
+/** An address header without quoted names and (comments). They can hold any text, so they do not count. */
+function withoutNamesAndComments(header: string): string {
+  return header.replace(/"(?:[^"\\]|\\.)*"|\((?:[^()\\]|\\.)*\)/g, " ");
+}
+
 function senderAddress(from: string): string | undefined {
-  const address = (/<([^<>]*)>\s*$/.exec(from)?.[1] ?? from).trim().toLowerCase();
+  const plain = withoutNamesAndComments(from);
+  const address = (/<([^<>]*)>\s*$/.exec(plain)?.[1] ?? plain).trim().toLowerCase();
   return isValidEmailAddress(address) ? address : undefined;
 }
 
@@ -200,11 +207,10 @@ function requestsNamedBy(
   };
 }
 
-/** The addresses a message was sent to. A display name can hold any text, so it does not count. */
+/** The addresses a message was sent to. */
 function recipientAddresses(to: string): Set<string> {
-  const withoutQuotedNames = to.toLowerCase().replace(/"[^"]*"/g, "");
   return new Set(
-    withoutQuotedNames
+    withoutNamesAndComments(to.toLowerCase())
       .split(/[,;]/)
       .map((entry) => (/<([^<>]*)>/.exec(entry)?.[1] ?? entry.slice(entry.lastIndexOf(":") + 1)).trim()),
   );

@@ -606,7 +606,6 @@ export function buildHouseholdDashboard(
       sentAt: request.sentAt,
     }));
     const first = replyChoices[0]!;
-    const received = review.receivedAt ? ` sent on ${review.receivedAt.slice(0, 10)}` : "";
     needsYou.push({
       id: `reply_assignment:${review.id}`,
       severity: "high",
@@ -616,7 +615,7 @@ export function buildHouseholdDashboard(
       brokerId: first.brokerId,
       brokerName: first.brokerName,
       title: "Which request is this reply about?",
-      detail: `A reply from ${review.senderDomain ?? "a broker"}${received} could be about more than one request. Read it in your mail app, then choose the request. Nothing changes until you do.`,
+      detail: `A reply from ${review.senderDomain ?? "a broker"} could be about more than one request. Read it in your mail app, then choose the request. Nothing changes until you do.`,
       ctaLabel: "Save Answer",
       actionKind: "assign_reply",
       ...(review.receivedAt ? { occurredAt: review.receivedAt } : {}),

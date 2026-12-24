@@ -212,6 +212,8 @@ export async function saveReplySync(
 export interface SaveLinkResultInput {
   personId: string;
   brokerId: string;
+  /** The request as it was when the link was opened. */
+  basedOn: BrokerEmailRequest;
   /** The link that was opened. */
   url: string;
   result: ConfirmLinkClickResult;
@@ -219,29 +221,39 @@ export interface SaveLinkResultInput {
 }
 
 /**
- * Saves what happened when the confirmation link in a saved reply was opened. A
- * link may work only once, so open it only after `saveReplySync()` saved the reply.
- * Returns undefined if the request no longer has this link. Run this inside the
+ * Saves what happened when a confirmation link was opened. A link may work only
+ * once, so open one automatically only after `saveReplySync()` saved its reply.
+ *
+ * Opening a link can take a while, so the result is added to the request as it is
+ * now, and a reply saved in the meantime is kept. `lastUpdatedAt` stays the same,
+ * because device sync uses it to find the reply that last changed the request.
+ * Returns undefined if the request or its link was replaced. Run this inside the
  * lock that guards the vault.
  */
 export async function saveLinkResult(
   store: PeopleStore,
   input: SaveLinkResultInput,
 ): Promise<BrokerEmailRequest | undefined> {
-  const { personId, brokerId, url, result } = input;
+  const { personId, brokerId, basedOn, url, result } = input;
   const household = await store.load();
   const current = household.people.find((person) => person.id === personId)?.brokerRunHistory[brokerId]?.emailRequest;
-  if (current?.pendingConfirmationUrl !== url) return undefined;
+  if (current?.ref !== basedOn.ref || current.pendingConfirmationUrl !== basedOn.pendingConfirmationUrl) {
+    return undefined;
+  }
 
-  const updated: BrokerEmailRequest =
-    result.confirmed && result.finalDomainTrusted
-      ? {
-          ...current,
-          state: current.state === "click_link" ? "received" : current.state,
-          confirmationLinkStatus: "confirmed",
-          confirmationLinkVerifiedAt: (input.now ?? new Date()).toISOString(),
-        }
-      : { ...current, confirmationLinkStatus: result.finalDomainTrusted ? "failed" : "blocked" };
+  const confirmed = result.confirmed && result.finalDomainTrusted;
+  // A link that works only once fails the second time, but it was still confirmed.
+  if (!confirmed && current.confirmationLinkStatus === "confirmed") return current;
+
+  const updated: BrokerEmailRequest = confirmed
+    ? {
+        ...current,
+        state: current.state === "click_link" ? "received" : current.state,
+        pendingConfirmationUrl: url,
+        confirmationLinkStatus: "confirmed",
+        confirmationLinkVerifiedAt: (input.now ?? new Date()).toISOString(),
+      }
+    : { ...current, confirmationLinkStatus: result.finalDomainTrusted === false ? "blocked" : "failed" };
   await store.save(withOnlyEmailRequest(household, personId, brokerId, updated));
   return updated;
 }

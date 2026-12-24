@@ -350,16 +350,18 @@ describe("email-service", () => {
     const { personId, brokerId } = onlyRequest(existing);
     const url = "https://www.spokeo.com/optout/confirm?token=safe123";
     const now = new Date("2026-12-18T15:00:00.000Z");
-    const openLink = async (result: ConfirmLinkClickResult, openedUrl = url) => {
-      const entry = { lastRunAt: existing.sentAt, lastStatus: "submitted" as const, emailRequest: pendingRes.updatedRequest };
+    const openLink = async (result: ConfirmLinkClickResult, changedMeanwhile: Partial<BrokerEmailRequest> = {}) => {
+      const basedOn = pendingRes.updatedRequest;
+      const entry = { lastRunAt: existing.sentAt, lastStatus: "submitted" as const, emailRequest: { ...basedOn, ...changedMeanwhile } };
       const people = [{ ...SAMPLE_HOUSEHOLD.people[0]!, id: personId, brokerRunHistory: { [brokerId]: entry } }];
       let vault: Household = { people, relationships: [] };
       const store: PeopleStore = { name: "memory", load: async () => vault, save: async (next) => void (vault = next) };
-      const returned = await saveLinkResult(store, { personId, brokerId, url: openedUrl, result, now });
+      const returned = await saveLinkResult(store, { personId, brokerId, basedOn, url, result, now });
       return { returned, saved: vault.people[0]!.brokerRunHistory[brokerId]!.emailRequest! };
     };
 
-    const confirmed = await openLink({ confirmed: true, statusCode: 200, finalUrl: `${url}&ok=1`, finalDomainTrusted: true, reason: "Confirmed." });
+    const success = { confirmed: true, statusCode: 200, finalUrl: `${url}&ok=1`, finalDomainTrusted: true, reason: "Confirmed." };
+    const confirmed = await openLink(success);
     expect(confirmed.saved).toEqual({
       ...pendingRes.updatedRequest,
       state: "received",
@@ -370,9 +372,22 @@ describe("email-service", () => {
 
     const redirected = { confirmed: false, statusCode: 200, finalUrl: "https://evil.example.invalid/phish", finalDomainTrusted: false, reason: "Redirected." };
     expect((await openLink(redirected)).saved).toEqual({ ...pendingRes.updatedRequest, confirmationLinkStatus: "blocked" });
+    expect((await openLink({ confirmed: false, reason: "Timed out." })).saved.confirmationLinkStatus).toBe("failed");
 
-    // 4. A newer reply replaced the link while it was open, so its result is not saved
-    const replaced = await openLink(redirected, "https://www.spokeo.com/optout/confirm?token=older");
-    expect(replaced).toEqual({ returned: undefined, saved: pendingRes.updatedRequest });
+    // 4. The request or its link was replaced while the link was open, so the result is not saved
+    for (const replacement of [{ pendingConfirmationUrl: "https://www.spokeo.com/optout/confirm?token=newer" }, { ref: "req-newer123" }]) {
+      const replaced = await openLink(success, replacement);
+      expect(replaced).toEqual({ returned: undefined, saved: { ...pendingRes.updatedRequest, ...replacement } });
+    }
+
+    // 5. A reply saved while the link was open is kept
+    expect((await openLink(success, { state: "done_claimed" })).saved).toMatchObject({
+      state: "done_claimed",
+      confirmationLinkStatus: "confirmed",
+    });
+
+    // 6. A one-time link fails the second time, and stays confirmed
+    const used = { confirmed: false, statusCode: 410, finalUrl: url, finalDomainTrusted: true, reason: "Gone." };
+    expect((await openLink(used, confirmed.saved)).saved).toEqual(confirmed.saved);
   });
 });

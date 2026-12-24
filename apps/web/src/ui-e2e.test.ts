@@ -708,24 +708,25 @@ describe("Spec 030: choosing which request a reply is about (real Chromium)", ()
       },
     },
   });
-  const reply = (day: number): FetchedImapReply => ({
-    seq: day,
-    messageId: `<reply-${day}@spokeo.example>`,
+  // Both replies were sent on the same day, so only the time tells them apart.
+  const reply = (hour: number): FetchedImapReply => ({
+    seq: hour,
+    messageId: `<reply-${hour}@spokeo.example>`,
     from: "privacy@spokeo.com",
     to: "optout+spokeo@example.com",
     subject: "Re: Data Deletion Request",
-    date: `${day} Dec 2026 12:00:00 +0000`,
+    date: `10 Dec 2026 ${hour}:00:00 +0000`,
     text: "We have deleted your listing from our database.",
   });
-  const question = (day: number) => ({
-    id: replyReviewId(reply(day)),
+  const question = (hour: number) => ({
+    id: replyReviewId(reply(hour)),
     status: "pending" as const,
     candidates: [
       { personId: ALICE, brokerId: "spokeo", ref: "req-aaaaaaaa" },
       { personId: BLAKE, brokerId: "spokeo", ref: "req-bbbbbbbb" },
     ],
     senderDomain: "spokeo.com",
-    receivedAt: `2026-12-${day}T12:00:00.000Z`,
+    receivedAt: `2026-12-10T${hour}:00:00.000Z`,
     createdAt: "2026-12-12T12:00:00.000Z",
   });
 
@@ -770,7 +771,7 @@ describe("Spec 030: choosing which request a reply is about (real Chromium)", ()
         executablePath: resolveE2eBrowserExecutable(),
         args: process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : [],
       });
-      const page = await browser.newPage();
+      const page = await browser.newPage({ locale: "en-US", timezoneId: "UTC" });
       const pageErrors: string[] = [];
       page.on("pageerror", (err) => pageErrors.push(err.message));
       await page.goto(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, { waitUntil: "domcontentloaded" });
@@ -793,8 +794,8 @@ describe("Spec 030: choosing which request a reply is about (real Chromium)", ()
         }
       }
 
-      const answer = async (day: number, option: string) => {
-        const row = rows.filter({ hasText: `2026-12-${day}` });
+      const answer = async (hour: number, option: string) => {
+        const row = rows.filter({ hasText: `Reply sent: 12/10/2026, ${hour}:00:00` });
         expect(await row.locator("button").isDisabled()).toBe(true);
         await row.locator("select").selectOption({ label: option });
         await row.locator("button").click();

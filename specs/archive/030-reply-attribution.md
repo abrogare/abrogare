@@ -74,7 +74,8 @@ pr: ""
   No question is needed when every possible request is already done.
 - **AC-4:** THE SYSTEM SHALL NOT treat the shared mailbox address as evidence, and
   SHALL compare whole addresses and domains. IF the broker's address is at a shared
-  mail provider, THEN only that exact sender address SHALL count.
+  mail provider, THEN only that exact sender address SHALL count. Names and comments
+  in an address header SHALL NOT count.
 - **AC-5:** WHEN a reply was already applied to, assigned to, or left pending for
   a request, THE SYSTEM SHALL NOT later apply it to a different request because
   the first one closed, was replaced, or was removed. The record SHALL be kept for
@@ -84,7 +85,9 @@ pr: ""
   replaced, reopened, or closed in that time, or its broker's address changed, THEN
   only the user's own answer SHALL be saved, and the next mailbox check SHALL decide
   again. A confirmation link SHALL be opened automatically only after its reply is
-  saved, because it may work only once.
+  saved, because it may work only once. The result of opening a link, also by hand,
+  SHALL be added to the request as it is then, and SHALL NOT replace a newer reply or
+  an earlier confirmation.
 - **AC-6:** The background worker, in-app scheduler, `email-sync` route, and MCP
   reply sync SHALL all use this rule with every known request in the household,
   including changes saved earlier in the same pass, and the sync function SHALL
@@ -163,7 +166,7 @@ pr: ""
 | AC-4 | `packages/core/src/email/reply-attribution.test.ts` | Look-alike domain and address cases |
 | AC-5 | `packages/core/src/email/reply-attribution.test.ts` | Second sync after the first request closes, is replaced, or is removed |
 | AC-5 | `packages/core/src/email/reply-sync-callers.test.ts` | Vault writes counted, and refused outside the lock. Saved request read back while its link is open |
-| AC-5 | `apps/web/src/reply-attribution-routes.test.ts` | Answer saved while the worker is fetching, and a request sent while the route is fetching, also with a one-time link |
+| AC-5 | `apps/web/src/reply-attribution-routes.test.ts` | Answer saved while the worker is fetching, and a request sent while the route is fetching, also with a one-time link. Reply saved by the worker while a link is opened by hand |
 | AC-6 | `apps/web/src/reply-attribution-routes.test.ts` | Same two-member vault through the worker and the route |
 | AC-6 | `packages/core/src/email/reply-sync-callers.test.ts` | Same two-member vault through the scheduler and MCP |
 | AC-7 | `apps/web/src/reply-attribution-routes.test.ts` | Vault read back after each choice, failed save, and overlapping save |

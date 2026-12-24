@@ -314,6 +314,21 @@ describe("reply attribution (Spec 030)", () => {
     expect(attribute(h, reply({ from, to: "Someone <x@example.com>, Me <optout+spokeo@example.com>" }))).toBe("req-aaaaaaaa");
   });
 
+  it("Spec 030 AC-4: a comment in an address header does not hide the address or count as one", () => {
+    const h = household();
+    h.people = [h.people[0]!];
+    const elsewhere = { to: "someone@example.com" };
+    for (const from of ["privacy@spokeo.example (Privacy Desk)", '"Desk (US)" <privacy@spokeo.example> (via help desk)']) {
+      expect(attribute(h, reply({ ...elsewhere, from })), from).toBe("req-aaaaaaaa");
+    }
+    for (const from of ["x@evil.example (privacy@spokeo.example)", "x@evil.example (<privacy@spokeo.example>)"]) {
+      expect(attribute(h, reply({ ...elsewhere, from })), from).toBeNull();
+    }
+    const from = "desk@vendor.example";
+    expect(attribute(h, reply({ from, to: "optout+spokeo@example.com (Requests, US)" }))).toBe("req-aaaaaaaa");
+    expect(attribute(h, reply({ from, to: "optout@example.com (Me, optout+spokeo@example.com, again)" }))).toBeNull();
+  });
+
   it("Spec 030 AC-4: look-alike addresses and domains do not count", () => {
     const h = household();
     h.people = [h.people[0]!];
@@ -508,6 +523,27 @@ describe("reply attribution (Spec 030)", () => {
     expect(spokeoStates(store.current())).toEqual(["done_claimed", "sent"]);
   });
 
+  it("Spec 030 AC-3: an unclear reply about done requests is asked about once one of them reopens", async () => {
+    const store = memoryStore(household());
+    const forAlice = reply({ messageId: "<a@spokeo.example>", subject: "Ref: req-aaaaaaaa" });
+    const forBlake = reply({ messageId: "<b@spokeo.example>", subject: "Ref: req-bbbbbbbb" });
+    await syncAndSave(store, ALICE, [forAlice]);
+    await syncAndSave(store, BLAKE, [forBlake, forAlice]);
+    expect(spokeoStates(store.current())).toEqual(["done_claimed", "done_claimed"]);
+
+    const refusal = reply({ messageId: "<no@spokeo.example>", subject: "Ref: req-aaaaaaaa", text: "We are unable to process your request and must decline it." });
+    const mail = [refusal, reply(), forBlake, forAlice];
+    const pending = () => store.current().replyReviews!.filter((review) => review.status === "pending").length;
+    await syncAndSave(store, ALICE, mail);
+    const reopened = store.current().people;
+    expect(requestOf(store.current(), ALICE, "spokeo").state).not.toBe("done_claimed");
+    expect(pending()).toBe(0);
+
+    await syncAndSave(store, ALICE, mail);
+    expect(store.current().people).toEqual(reopened);
+    expect(pending()).toBe(1);
+  });
+
   it("Spec 030 AC-1: other people's replies never change a request, in any order of mailbox checks", async () => {
     const texts = [reply().text, WANTS_ID, "We are unable to process your request and must decline it."];
     const message = fc.record({ ref: fc.constantFrom("req-aaaaaaaa", "req-bbbbbbbb", undefined), text: fc.constantFrom(...texts) });
@@ -524,8 +560,13 @@ describe("reply attribution (Spec 030)", () => {
             const visible = mail.slice(0, received).filter((_, n) => isVisible(messages[n]!.ref)).reverse();
             await syncAndSave(store, personId, visible);
             const saved = store.current();
+            // Repeating a check applies nothing twice. It may ask about a reply if the first one reopened a request.
             await syncAndSave(store, personId, visible);
-            expect(store.current()).toEqual(saved);
+            const repeated = store.current();
+            expect(repeated.people).toEqual(saved.people);
+            expect(repeated.replyReviews ?? []).toEqual(expect.arrayContaining(saved.replyReviews ?? []));
+            await syncAndSave(store, personId, visible);
+            expect(store.current()).toEqual(repeated);
           }
           return store.current();
         };

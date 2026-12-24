@@ -3690,15 +3690,22 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         );
       }
 
+      const saveResult = async (result: ConfirmLinkClickResult) =>
+        existingReq &&
+        withStoreWriteLock(() =>
+          saveLinkResult(ctx.store, {
+            personId,
+            brokerId,
+            basedOn: existingReq,
+            url: targetUrl,
+            result,
+            now: new Date(now()),
+          }),
+        );
+
       const preCheck = verifyConfirmationLinkSafety(targetUrl, policy);
       if (!preCheck.safeToVisit) {
-        if (existingReq) {
-          const blockedReq: BrokerEmailRequest = {
-            ...existingReq,
-            confirmationLinkStatus: "blocked",
-          };
-          await saveBrokerEmailRequest(ctx.store, person.id, brokerId, blockedReq);
-        }
+        await saveResult({ confirmed: false, finalDomainTrusted: false, reason: "Unsafe link" });
         return c.json(
           {
             confirmed: false,
@@ -3720,30 +3727,11 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         return c.json({ error: "Household store is locked or not configured." }, 423);
       }
 
-      // Opening a link keeps `lastUpdatedAt`: device sync uses it to find the reply that last changed the request.
-      let updatedRequest: BrokerEmailRequest | null = null;
-      if (existingReq) {
-        if (clickResult.confirmed && clickResult.finalDomainTrusted) {
-          updatedRequest = {
-            ...existingReq,
-            state: existingReq.state === "click_link" ? "received" : existingReq.state,
-            pendingConfirmationUrl: targetUrl,
-            confirmationLinkStatus: "confirmed",
-            confirmationLinkVerifiedAt: new Date(now()).toISOString(),
-          };
-        } else {
-          updatedRequest = {
-            ...existingReq,
-            confirmationLinkStatus: clickResult.finalDomainTrusted === false ? "blocked" : "failed",
-          };
-        }
-        await saveBrokerEmailRequest(ctx.store, person.id, brokerId, updatedRequest);
-      }
-
+      const updatedRequest = await saveResult(clickResult);
       return c.json({
         confirmed: clickResult.confirmed,
         result: clickResult,
-        emailRequest: updatedRequest,
+        emailRequest: updatedRequest ?? null,
       });
     });
   });
@@ -5340,7 +5328,14 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             );
         autoConfirmResult = result;
         const confirmed = await withStoreWriteLock(() =>
-          saveLinkResult(ctx.store, { personId, brokerId, url: link, result, now: new Date(now()) }),
+          saveLinkResult(ctx.store, {
+            personId,
+            brokerId,
+            basedOn: synced.updatedRequest,
+            url: link,
+            result,
+            now: new Date(now()),
+          }),
         );
         if (confirmed) updatedRequest = confirmed;
       } catch {

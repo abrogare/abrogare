@@ -573,7 +573,14 @@ export class InAppScheduler {
                   const persistLink = async () =>
                     isCancelled()
                       ? undefined
-                      : saveLinkResult(ctx.store, { personId: person.id, brokerId, url: link, result, now: nowFn() });
+                      : saveLinkResult(ctx.store, {
+                          personId: person.id,
+                          brokerId,
+                          basedOn: synced.updatedRequest,
+                          url: link,
+                          result,
+                          now: nowFn(),
+                        });
                   await (this.options.serializeSave ? this.options.serializeSave(persistLink) : persistLink());
                 }
               } catch {

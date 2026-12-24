@@ -5564,6 +5564,13 @@ function renderNeedsYouList() {
     const actions = document.createElement("div");
     actions.className = "needs-you-actions";
     if (item.actionKind === "assign_reply") {
+      // One broker can send several unclear replies on one day, so show the exact time.
+      if (item.occurredAt) {
+        const sentEl = document.createElement("div");
+        sentEl.className = "needs-you-detail";
+        sentEl.textContent = `Reply sent: ${new Date(item.occurredAt).toLocaleString()}`;
+        main.appendChild(sentEl);
+      }
       row.classList.add("needs-you-reply");
       actions.append(...buildReplyChoice(item));
       row.append(main, actions);
