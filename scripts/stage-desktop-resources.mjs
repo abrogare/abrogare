@@ -276,6 +276,9 @@ function stageAppResources({ nodeBinary, skipNpmInstall }) {
   // Copy compiled production artifacts and workspace manifests only (never source/tests/dev files).
   copyFileSync(join(REPO_ROOT, "package.json"), join(appDir, "package.json"));
   copyFileSync(join(REPO_ROOT, "package-lock.json"), join(appDir, "package-lock.json"));
+  // `npm ci` below installs vendor/domutils-compat from here; .npmrc makes it a real copy.
+  copyFileSync(join(REPO_ROOT, ".npmrc"), join(appDir, ".npmrc"));
+  cpSync(join(REPO_ROOT, "vendor"), join(appDir, "vendor"), { recursive: true });
   copyFileSync(
     join(REPO_ROOT, "packages", "core", "package.json"),
     join(appDir, "packages", "core", "package.json"),

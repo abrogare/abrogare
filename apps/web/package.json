@@ -20,7 +20,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@hono/node-server": "^2.1.12",
+    "@hono/node-server": "^2.1.13",
     "@abrogare/core": "*",
     "hono": "^5.0.3",
     "playwright": "1.66.1"
