@@ -202,9 +202,10 @@ describe("reply sync callers use reply attribution (Spec 030)", () => {
     const questions = [["req-aaaaaaaa", "req-bbbbbbbb"]];
     await run([reply()]);
     expect(await saved()).toEqual({ states: ["sent", "sent"], questions, applied: [] });
-    await run([ABOUT_BLAKE]);
+    await run([reply()]);
     expect((await saved()).states).toEqual(["sent", "sent"]);
-    await run([{ ...ABOUT_BLAKE, messageId: "<reply-2@spokeo.example>" }]);
+    // Same Message-ID as the open question, but a different email that names Blake's request.
+    await run([ABOUT_BLAKE]);
     expect(await saved()).toEqual({ states: ["sent", "done_claimed"], questions, applied: ["req-bbbbbbbb"] });
   });
 

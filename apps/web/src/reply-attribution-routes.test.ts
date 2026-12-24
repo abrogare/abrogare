@@ -297,7 +297,8 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
     const moved = await store.load();
     moved.customBrokers = [broker("desk@new-broker.example")];
     await store.save(moved);
-    expect(await (await post(path, { assignReplyId: REPLY_ID })).json()).toMatchObject({ assignment: "applied" });
+    const assignReplyId = replyReviewId(mailbox[0]!);
+    expect(await (await post(path, { assignReplyId })).json()).toMatchObject({ assignment: "applied" });
   });
 
   it("Spec 030 AC-7: an unclear reply is one question, and choosing a request changes only that one", async () => {

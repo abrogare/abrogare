@@ -59,7 +59,8 @@ pr: ""
 ## Acceptance Criteria
 
 - **AC-1:** WHEN a reply names exactly one known request, THE SYSTEM SHALL apply
-  it to that request only, and SHALL NOT change any other request.
+  it to that request only, and SHALL NOT change any other request. Different
+  emails that share a `Message-ID` SHALL count as separate replies.
 - **AC-2:** WHEN a reply names no request, quotes no unknown Abrogare reference,
   and fits exactly one request, THE SYSTEM SHALL apply it to that request.
 - **AC-3:** IF a reply names several known requests, fits several, or quotes an
@@ -91,13 +92,17 @@ pr: ""
   count, all inside the encrypted vault. MCP output SHALL expose only a count.
 - **AC-10:** WHEN two devices sync, THE SYSTEM SHALL keep an answer together with
   the request change it made. IF the devices gave one reply to different requests,
-  THEN both changes SHALL be undone and the user SHALL be asked again.
+  THEN both changes SHALL be undone and the user SHALL be asked again. An undone
+  answer SHALL stay undone when an outdated device syncs later, and every sync
+  order SHALL give the same result.
 
 ## Failure Boundaries
 
 - IMAP failure or a vault save failure: no question is marked answered.
+- A mail server that refuses the thread search: the other searches still count.
+  Any other refused search, or a lost connection, fails the whole check.
 - A missing or invalid `Date` header: every request the reply fits is possible.
-- A missing `Message-ID`: the id is a hash of the sender, date, subject, and text.
+- A missing `Message-ID`: the text takes its place in the one-way id.
 
 ## Decisions (safest option taken)
 
@@ -109,6 +114,15 @@ pr: ""
   reply from being applied to a new request.
 - A reference counts whoever sent the email, because brokers reply through outside
   help desks. The reference is random and is only sent to the broker.
+- The one-way id covers the `Message-ID`, sender, date, subject, thread headers,
+  and quoted references. The rest of the text is left out, because a later change
+  to how text is extracted would make handled replies look new.
+- Decisions about a reply are kept, never overwritten. A replaced or conflicting one
+  is marked as such, so a device that syncs late cannot bring it back.
+- Undoing an answer also clears the ticket number and confirmation link on that copy
+  of the request. The other device's untouched copy wins, so they only stay lost if
+  it had not yet synced the earlier reply that set them. Keeping them in the reply
+  record would let a confirmation link outlive a removed member.
 - With alias setting `none`, a reply from an unknown domain with no reference is
   ignored. Asking would raise a question for every email in the user's inbox.
 
@@ -121,7 +135,7 @@ pr: ""
 | Criterion | Test File | Independent / Live Oracle |
 | --- | --- | --- |
 | AC-1 | `packages/core/src/email/reply-attribution.test.ts` | Issue table replayed through the real sync and classifier |
-| AC-1 | `packages/core/src/email/imap-transport.test.ts` | Thread search against a local IMAP server |
+| AC-1 | `packages/core/src/email/imap-transport.test.ts` | Thread search against a local IMAP server, also when it is refused |
 | AC-2 | `packages/core/src/email/reply-attribution.test.ts` | One-request and several-request pair |
 | AC-3 | `packages/core/src/email/reply-attribution.test.ts` | Every request compared before and after |
 | AC-4 | `packages/core/src/email/reply-attribution.test.ts` | Look-alike domain and address cases |
@@ -136,4 +150,4 @@ pr: ""
 | AC-8 | `packages/core/src/email/reply-attribution.test.ts` | Older reply chosen after a newer one |
 | AC-9 | `apps/web/src/reply-attribution-routes.test.ts` | Saved record searched for reply text and addresses |
 | AC-9 | `packages/core/src/email/reply-sync-callers.test.ts` | Exact MCP output compared |
-| AC-10 | `packages/core/src/email/reply-attribution.test.ts` | Real vault merge, run in both directions |
+| AC-10 | `packages/core/src/email/reply-attribution.test.ts` | Real vault merge of two and three devices, in every order and repeated |

@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { SyncBrokerRepliesOutput } from "../email/email-service.js";
 import { withBrokerEmailRequest } from "./person-commands.js";
 import type { PeopleStore } from "./store.js";
-import type { BrokerEmailRequest, Household, ReplyReview } from "./types.js";
+import type { BrokerEmailRequest, Household, ReplyDecision, ReplyReview } from "./types.js";
 
 /** A mailbox check looks back one day before a request was sent. One more day covers time zones. */
 const MAIL_SEARCH_MARGIN_MS = 2 * 24 * 60 * 60 * 1000;
@@ -88,6 +88,27 @@ function withOnlyEmailRequest(
 }
 
 /**
+ * The record with these decisions, and the status that follows from them. Only
+ * the set of decisions counts, never their order, so devices always agree.
+ */
+function withDecisions(review: ReplyReview, decisions: ReplyDecision[]): ReplyReview {
+  const result: ReplyReview = { ...review, decisions };
+  delete result.assignedRef;
+  const current = decisions.filter((decision) => !decision.isReplaced);
+  const [ref, ...otherRefs] = new Set(current.flatMap((decision) => decision.ref ?? []));
+  if (current.length === 0 || otherRefs.length > 0) return { ...result, status: "pending" };
+  if (!ref) return { ...result, status: "dismissed" };
+  const isUserChoice = current.some((decision) => decision.kind === "assigned");
+  return { ...result, status: isUserChoice ? "assigned" : "applied", assignedRef: ref };
+}
+
+/** Records a decision in place of the ones this device already knows about. */
+function decide(review: ReplyReview, decision: ReplyDecision): ReplyReview {
+  const replaced = (review.decisions ?? []).map((earlier) => ({ ...earlier, isReplaced: true as const }));
+  return withDecisions(review, [...replaced, decision]);
+}
+
+/**
  * Saves the result of one mailbox check in a single vault write: the changed
  * request, the record of which request each reply belongs to, and new questions.
  *
@@ -132,13 +153,14 @@ export async function saveReplySync(
       throw new ReplyRequestChangedError();
     }
     requestSaved = synced.assignment === "applied";
-    put({
-      ...question,
-      status: "assigned",
-      assignedRef: basedOn.ref,
-      ...(requestSaved ? { before } : {}),
-      resolvedAt: requestSaved ? synced.updatedRequest.lastUpdatedAt : nowIso,
-    });
+    put(
+      decide(question, {
+        kind: "assigned",
+        ref: basedOn.ref,
+        decidedAt: requestSaved ? synced.updatedRequest.lastUpdatedAt : nowIso,
+        ...(requestSaved ? { before } : {}),
+      }),
+    );
   } else if (synced.appliedReplyId && isUnchanged) {
     requestSaved = !reviews.has(synced.appliedReplyId);
   }
@@ -147,15 +169,15 @@ export async function saveReplySync(
     for (const reply of synced.newlyMatched) {
       if (reviews.has(reply.id)) continue;
       const isApplied = requestSaved && reply.id === synced.appliedReplyId;
-      put({
-        ...reply,
-        status: "applied",
-        candidates: [candidate],
-        assignedRef: basedOn.ref,
-        ...(isApplied ? { before } : {}),
-        createdAt: nowIso,
-        resolvedAt: isApplied ? synced.updatedRequest.lastUpdatedAt : nowIso,
-      });
+      const review: ReplyReview = { ...reply, status: "pending", candidates: [candidate], createdAt: nowIso };
+      put(
+        decide(review, {
+          kind: "applied",
+          ref: basedOn.ref,
+          decidedAt: isApplied ? synced.updatedRequest.lastUpdatedAt : nowIso,
+          ...(isApplied ? { before } : {}),
+        }),
+      );
     }
   }
 
@@ -194,59 +216,73 @@ export async function dismissReplyReview(
   await store.save({
     ...household,
     replyReviews: reviews.map((review) =>
-      review.id === reviewId
-        ? { ...review, status: "dismissed" as const, resolvedAt: now.toISOString() }
-        : review,
+      review.id === reviewId ? decide(review, { kind: "dismissed", decidedAt: now.toISOString() }) : review,
     ),
   });
 }
 
-const MERGE_RANK = { pending: 0, dismissed: 1, applied: 2, assigned: 2 } as const;
+function mergeReview(a: ReplyReview, b: ReplyReview): ReplyReview {
+  const decisions = new Map<string, ReplyDecision>();
+  for (const decision of [...(a.decisions ?? []), ...(b.decisions ?? [])]) {
+    const key = `${decision.ref ?? "none"} ${decision.decidedAt}`;
+    if (!decisions.get(key)?.isReplaced) decisions.set(key, decision);
+  }
+  const candidates = new Map([...a.candidates, ...b.candidates].map((candidate) => [candidate.ref, candidate]));
+  const merged: ReplyReview = {
+    ...a,
+    candidates: [...candidates.values()],
+    createdAt: a.createdAt < b.createdAt ? a.createdAt : b.createdAt,
+  };
+  return withDecisions(merged, [...decisions.values()]);
+}
 
 /**
  * Joins two devices' reply records. An answer wins over an open question, and a
- * reply that changed a request wins over "None of these". If the devices gave one
- * reply to different requests, both changes are undone and the user is asked again.
+ * request wins over "None of these". If the devices gave one reply to different
+ * requests, it becomes a question again. The conflicting decisions stay on
+ * record, so a device that syncs late cannot bring one of them back.
  */
-export function mergeReplyReviews(household: Household, local: Household, remote: Household): Household {
-  const merged = new Map((local.replyReviews ?? []).map((review) => [review.id, review]));
-  const undone: ReplyReview[] = [];
-  for (const review of remote.replyReviews ?? []) {
+export function mergeReplyReviews(
+  local: readonly ReplyReview[] | undefined,
+  remote: readonly ReplyReview[] | undefined,
+): ReplyReview[] | undefined {
+  const merged = new Map((local ?? []).map((review) => [review.id, review]));
+  for (const review of remote ?? []) {
     const existing = merged.get(review.id);
-    if (existing?.assignedRef && review.assignedRef && existing.assignedRef !== review.assignedRef) {
-      undone.push(existing, review);
-      const candidates = new Map(
-        [...existing.candidates, ...review.candidates].map((candidate) => [candidate.ref, candidate]),
-      );
-      const { assignedRef: _ref, before: _before, resolvedAt: _resolvedAt, ...question } = existing;
-      merged.set(review.id, { ...question, status: "pending", candidates: [...candidates.values()] });
-    } else if (
-      !existing ||
-      MERGE_RANK[review.status] > MERGE_RANK[existing.status] ||
-      // Same answer on both devices: keep the one that matches the newer request.
-      (MERGE_RANK[review.status] === MERGE_RANK[existing.status] &&
-        (review.resolvedAt ?? "") > (existing.resolvedAt ?? ""))
-    ) {
-      merged.set(review.id, review);
-    }
+    merged.set(review.id, existing ? mergeReview(existing, review) : review);
   }
-  if (merged.size === 0) return household;
+  return merged.size > 0 ? [...merged.values()] : undefined;
+}
+
+/**
+ * One device's household without the request changes that came from decisions
+ * the merged records no longer support. Use it on each device's copy before the
+ * newer request is picked, so an undone change cannot hide a valid one.
+ */
+export function undoRejectedReplies(household: Household, merged: readonly ReplyReview[] = []): Household {
+  const rejected = merged.flatMap((review) =>
+    (review.decisions ?? []).filter((decision) => decision.isReplaced || review.status === "pending"),
+  );
+  if (rejected.length === 0) return household;
 
   const undo = (request: BrokerEmailRequest): BrokerEmailRequest => {
-    // A later change to the request did not come from this reply, so it stays.
-    const reply = undone.find(
-      (review) => review.assignedRef === request.ref && review.resolvedAt === request.lastUpdatedAt,
-    );
-    if (!reply?.before) return request;
-    const {
-      lastReplyMessageId: _lastReply,
-      brokerTicketId: _ticket,
-      pendingConfirmationUrl: _url,
-      confirmationLinkStatus: _linkStatus,
-      confirmationLinkVerifiedAt: _linkVerifiedAt,
-      ...sent
-    } = request;
-    return { ...sent, ...reply.before };
+    let result = request;
+    const remaining = new Set(rejected);
+    // Undoing one reply can uncover an earlier one that was rejected too.
+    for (;;) {
+      // A later change to the request did not come from this reply, so it stays.
+      const decision = [...remaining].find(
+        ({ ref, decidedAt, before }) => before && ref === result.ref && decidedAt === result.lastUpdatedAt,
+      );
+      if (!decision) return result;
+      remaining.delete(decision);
+      result = { ...result, ...decision.before };
+      delete result.lastReplyMessageId;
+      delete result.brokerTicketId;
+      delete result.pendingConfirmationUrl;
+      delete result.confirmationLinkStatus;
+      delete result.confirmationLinkVerifiedAt;
+    }
   };
   return {
     ...household,
@@ -259,6 +295,5 @@ export function mergeReplyReviews(household: Household, local: Household, remote
         ]),
       ),
     })),
-    replyReviews: [...merged.values()],
   };
 }

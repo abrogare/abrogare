@@ -63,12 +63,42 @@ export function buildReplyAttributionContext(
   return { requests, reviews: household.replyReviews ?? [] };
 }
 
-/** One-way id for a reply, so the vault never needs the message itself. */
+/**
+ * One-way id for a reply, so the vault never needs the message itself. Brokers
+ * can reuse a Message-ID, so the other headers and any quoted references count
+ * too. The rest of the text does not: a later change to how text is extracted
+ * would make handled replies look new.
+ */
 export function replyReviewId(reply: FetchedImapReply): string {
-  const identity = reply.messageId
-    ? ["message-id", reply.messageId]
-    : ["content", reply.from, reply.date ?? "", reply.subject, reply.text];
+  const quoted = reply.text.toLowerCase().match(REFERENCE_PATTERN) ?? [];
+  const identity = [
+    reply.messageId ? ["message-id", reply.messageId] : ["text", reply.text],
+    reply.from,
+    reply.date ?? "",
+    reply.subject,
+    reply.inReplyTo ?? "",
+    reply.references ?? "",
+    [...new Set(quoted)].sort(),
+  ];
   return `reply-${createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 32)}`;
+}
+
+/**
+ * Whether this reply was the last one applied to the request before reply records
+ * existed. Once a mailbox check or an applied answer is on record, the records say
+ * more than a Message-ID can. An answer that changed nothing says nothing about it.
+ */
+export function wasAppliedBeforeRecords(
+  reply: FetchedImapReply,
+  request: BrokerEmailRequest,
+  reviews: readonly ReplyReview[],
+): boolean {
+  if (reply.messageId === undefined || reply.messageId !== request.lastReplyMessageId) return false;
+  return !reviews.some(
+    ({ assignedRef, decisions }) =>
+      assignedRef === request.ref &&
+      decisions?.some(({ ref, kind, before }) => ref === request.ref && (kind === "applied" || before)),
+  );
 }
 
 function senderAddress(from: string): string | undefined {
@@ -203,9 +233,7 @@ export function attributeReply(
 
   let possible = named;
   if (named.length === 0) {
-    const alreadyAppliedTo = reply.messageId
-      ? requests.filter(({ request }) => request.lastReplyMessageId === reply.messageId)
-      : [];
+    const alreadyAppliedTo = requests.filter(({ request }) => wasAppliedBeforeRecords(reply, request, reviews));
     if (alreadyAppliedTo.length === 1) return { kind: "request", request: alreadyAppliedTo[0]! };
 
     possible = requestsFitting(reply, context);

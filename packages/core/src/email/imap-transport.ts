@@ -56,6 +56,9 @@ export class ImapTransportError extends Error {
   }
 }
 
+/** The server answered, but refused the command. The connection still works. */
+class ImapCommandRejectedError extends ImapTransportError {}
+
 const DEFAULT_IMAP_TIMEOUT_MS = 20_000;
 const IMAP_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
 
@@ -376,7 +379,7 @@ class ImapSession {
     const lines = raw.toString("latin1").replace(/\r\n/g, "\n").trimEnd().split("\n");
     const statusLine = lines[lines.length - 1] ?? "";
     if (!statusLine.startsWith(`${tag} OK`)) {
-      throw new ImapTransportError(`IMAP ${label} failed on ${this.host}.`);
+      throw new ImapCommandRejectedError(`IMAP ${label} failed on ${this.host}.`);
     }
     return { raw, statusLine };
   }
@@ -542,9 +545,11 @@ export async function fetchBrokerRepliesViaImap(
     if (query.referenceId) {
       searchClauses.push(`${dates} TEXT ${escapeImapQuoted(query.referenceId)}`);
     }
+    let threadSearch: string | undefined;
     if (query.sentMessageId) {
       const sentId = escapeImapQuoted(query.sentMessageId);
-      searchClauses.push(`${dates} OR HEADER In-Reply-To ${sentId} HEADER References ${sentId}`);
+      threadSearch = `${dates} OR HEADER In-Reply-To ${sentId} HEADER References ${sentId}`;
+      searchClauses.push(threadSearch);
     }
     if (query.brokerDomain) {
       searchClauses.push(`${dates} FROM ${escapeImapQuoted(query.brokerDomain)}`);
@@ -557,7 +562,14 @@ export async function fetchBrokerRepliesViaImap(
       if (query.signal?.aborted) {
         throw new ImapTransportError("IMAP reply sync aborted.");
       }
-      const res = await session.command(`SEARCH ${clause}`, "SEARCH");
+      let res: Awaited<ReturnType<typeof session.command>>;
+      try {
+        res = await session.command(`SEARCH ${clause}`, "SEARCH");
+      } catch (err) {
+        // Some mail servers cannot search these headers. The other searches still work.
+        if (clause === threadSearch && err instanceof ImapCommandRejectedError) continue;
+        throw err;
+      }
       for (const seq of parseSearchSequenceNumbers(res.raw)) {
         candidateSeqs.add(seq);
       }

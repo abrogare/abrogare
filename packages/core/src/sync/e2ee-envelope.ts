@@ -5,7 +5,7 @@ import {
   type EncryptedEnvelope,
   type ScryptKdfParams,
 } from "../people/crypto.js";
-import { mergeReplyReviews } from "../people/reply-review-commands.js";
+import { mergeReplyReviews, undoRejectedReplies } from "../people/reply-review-commands.js";
 import {
   HouseholdSchema,
   type BrokerExclusion,
@@ -226,10 +226,12 @@ function mergePersonRecords(local: PersonRecord, remote: PersonRecord): PersonRe
       !localEntry || compareIsoDesc(remoteEntry.lastRunAt, localEntry.lastRunAt) >= 0 ? remoteEntry : localEntry;
     const other = winner === remoteEntry ? localEntry : remoteEntry;
     // A reply changes the request without a new broker run, so the run date cannot tell which copy is newer.
+    // On a tie, the copy with fewer details is one where a reply was undone, so the untouched one wins.
     const hasNewerRequest =
       other?.emailRequest !== undefined &&
       other.emailRequest.ref === winner.emailRequest?.ref &&
-      compareIsoDesc(other.emailRequest.lastUpdatedAt, winner.emailRequest.lastUpdatedAt) > 0;
+      (compareIsoDesc(other.emailRequest.lastUpdatedAt, winner.emailRequest.lastUpdatedAt) ||
+        Object.keys(other.emailRequest).length - Object.keys(winner.emailRequest).length) > 0;
     mergedHistory[brokerId] = hasNewerRequest ? { ...winner, emailRequest: other.emailRequest } : winner;
   }
 
@@ -277,11 +279,12 @@ function mergePersonRecords(local: PersonRecord, remote: PersonRecord): PersonRe
  * checklist progress.
  */
 export function mergeHouseholds(local: Household, remote: Household): Household {
+  const replyReviews = mergeReplyReviews(local.replyReviews, remote.replyReviews);
   const peopleMap = new Map<string, PersonRecord>();
-  for (const person of local.people) {
+  for (const person of undoRejectedReplies(local, replyReviews).people) {
     peopleMap.set(person.id, person);
   }
-  for (const remotePerson of remote.people) {
+  for (const remotePerson of undoRejectedReplies(remote, replyReviews).people) {
     const existing = peopleMap.get(remotePerson.id);
     if (!existing) {
       peopleMap.set(remotePerson.id, remotePerson);
@@ -337,11 +340,12 @@ export function mergeHouseholds(local: Household, remote: Household): Household 
     settings: local.settings ?? remote.settings,
     customBrokers: customMap.size > 0 ? [...customMap.values()] : undefined,
     excludedBrokers: exclusionMap.size > 0 ? [...exclusionMap.values()] : undefined,
+    replyReviews,
     tierBCatalogOverride: local.tierBCatalogOverride ?? remote.tierBCatalogOverride,
     privacyShieldProgress: Object.keys(shieldMap).length > 0 ? shieldMap : undefined,
     lastBackupAt,
     proofKey: local.proofKey ?? remote.proofKey,
     engineDbKey: local.engineDbKey ?? remote.engineDbKey,
   };
-  return HouseholdSchema.parse(mergeReplyReviews(merged, local, remote));
+  return HouseholdSchema.parse(merged);
 }

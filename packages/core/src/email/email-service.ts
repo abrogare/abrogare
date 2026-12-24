@@ -20,6 +20,7 @@ import {
   replySenderDomain,
   replyTimeMs,
   type ReplyAttributionContext,
+  wasAppliedBeforeRecords,
 } from "./reply-attribution.js";
 import {
   classifyBrokerReply,
@@ -274,9 +275,7 @@ function repliesAfterLastHandled(
   const handled = reviews.filter((review) => review.assignedRef === request.ref);
   const handledIds = new Set(handled.map((review) => review.id));
   const lastHandled = fetched.findIndex(
-    (reply) =>
-      handledIds.has(replyReviewId(reply)) ||
-      (reply.messageId !== undefined && reply.messageId === request.lastReplyMessageId),
+    (reply) => handledIds.has(replyReviewId(reply)) || wasAppliedBeforeRecords(reply, request, reviews),
   );
   // Mailbox order is more reliable than the sender's clock, so dates only count
   // once the handled replies are gone from the mailbox.

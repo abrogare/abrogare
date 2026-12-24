@@ -474,17 +474,16 @@ export const ReplyReviewCandidateSchema = z.object({
 export type ReplyReviewCandidate = z.infer<typeof ReplyReviewCandidateSchema>;
 
 /**
- * What was decided about one broker reply: applied to the only request it fits,
- * waiting for the user, or answered by the user. It outlives the request, so the
- * same email can never change a second one. Holds no message text, subject, or
- * address.
+ * One decision about a broker reply: applied to the only request it fits, or
+ * answered by the user. Decisions are never removed or rewritten, so every
+ * device reaches the same result in whatever order they sync.
  */
-export const ReplyReviewSchema = z.object({
-  id: z.string().regex(/^reply-[0-9a-f]{32}$/),
-  status: z.enum(["pending", "applied", "assigned", "dismissed"]),
-  candidates: z.array(ReplyReviewCandidateSchema).min(1),
-  /** The request the reply belongs to, once applied or assigned. */
-  assignedRef: z.string().regex(/^req-[0-9a-f]{8}$/).optional(),
+export const ReplyDecisionSchema = z.object({
+  kind: z.enum(["applied", "assigned", "dismissed"]),
+  /** The request the reply was given to. Absent for "None of these". */
+  ref: z.string().regex(/^req-[0-9a-f]{8}$/).optional(),
+  /** Equals the request's `lastUpdatedAt` when the reply changed it. */
+  decidedAt: z.string().datetime(),
   /** The request before this reply changed it, so a device-sync conflict can be undone. */
   before: z
     .object({
@@ -493,10 +492,28 @@ export const ReplyReviewSchema = z.object({
       lastUpdatedAt: z.string().datetime(),
     })
     .optional(),
+  /** A later answer replaced this one after a device-sync conflict. */
+  isReplaced: z.literal(true).optional(),
+});
+
+export type ReplyDecision = z.infer<typeof ReplyDecisionSchema>;
+
+/**
+ * What was decided about one broker reply, or that it waits for the user. It
+ * outlives the request, so the same email can never change a second one. Holds
+ * no message text, subject, or address.
+ */
+export const ReplyReviewSchema = z.object({
+  id: z.string().regex(/^reply-[0-9a-f]{32}$/),
+  /** Follows from `decisions`. Pending when there are none, or when two devices disagree. */
+  status: z.enum(["pending", "applied", "assigned", "dismissed"]),
+  candidates: z.array(ReplyReviewCandidateSchema).min(1),
+  /** The request the reply belongs to, once applied or assigned. Follows from `decisions`. */
+  assignedRef: z.string().regex(/^req-[0-9a-f]{8}$/).optional(),
+  decisions: z.array(ReplyDecisionSchema).optional(),
   senderDomain: z.string().max(253).optional(),
   receivedAt: z.string().datetime().optional(),
   createdAt: z.string().datetime(),
-  resolvedAt: z.string().datetime().optional(),
 });
 
 export type ReplyReview = z.infer<typeof ReplyReviewSchema>;

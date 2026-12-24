@@ -30,6 +30,8 @@ interface MockMessage {
 function startMockImapsServer(
   messages: MockMessage[],
   matches: (message: MockMessage, search: string) => boolean = () => true,
+  rejects?: RegExp,
+  drops?: RegExp,
 ): Promise<{
   port: number;
   commands: string[];
@@ -57,6 +59,10 @@ function startMockImapsServer(
           sock.write(`${tag} OK LOGIN completed\r\n`);
         } else if (/^EXAMINE\s+/i.test(rest!)) {
           sock.write(`* ${messages.length} EXISTS\r\n${tag} OK [READ-ONLY] EXAMINE completed\r\n`);
+        } else if (drops?.test(rest!)) {
+          sock.destroy();
+        } else if (rejects?.test(rest!)) {
+          sock.write(`${tag} BAD Unsupported command\r\n`);
         } else if (/^SEARCH\s+/i.test(rest!)) {
           const ids = messages.filter((m) => matches(m, rest!)).map((m) => m.seq).join(" ");
           sock.write(`* SEARCH ${ids}\r\n${tag} OK SEARCH completed\r\n`);
@@ -111,6 +117,49 @@ describe("imap-transport", () => {
       { referenceId: "req-a1b2c3d4", sentMessageId: sentId, brokerDomain: "spokeo.example" },
     );
     expect(replies.map((reply) => reply.messageId)).toEqual(["<reply@vendor.example>"]);
+  });
+
+  describe("when the server rejects a search", () => {
+    const headers = [
+      "From: privacy@spokeo.example",
+      "To: optout+spokeo@example.com",
+      "Subject: Request completed",
+      "Message-ID: <reply@spokeo.example>",
+    ].join("\r\n");
+    const fetchWithRejected = async (matchedBy: string, rejects: RegExp) => {
+      const { port } = await startMockImapsServer(
+        [{ seq: 1, headers, body: "Deleted." }],
+        (_message, search) => search.includes(matchedBy),
+        rejects,
+      );
+      return fetchBrokerRepliesViaImap(
+        { host: "127.0.0.1", port, username: "optout@example.com", password: "test-pw", tlsRejectUnauthorized: false },
+        {
+          replyAlias: "optout+spokeo@example.com",
+          referenceId: "req-a1b2c3d4",
+          sentMessageId: "<sent@example.com>",
+          brokerDomain: "spokeo.example",
+        },
+      );
+    };
+
+    it.each([" TO ", " FROM "])("Spec 030 AC-1: a failed thread search keeps what the%ssearch finds", async (matchedBy) => {
+      const replies = await fetchWithRejected(matchedBy, /^SEARCH .* OR HEADER /);
+      expect(replies.map((reply) => reply.messageId)).toEqual(["<reply@spokeo.example>"]);
+    });
+
+    it("Spec 030 AC-1: any other failed search is still reported", async () => {
+      await expect(fetchWithRejected(" TO ", /^SEARCH .* FROM /)).rejects.toThrow("IMAP SEARCH failed");
+    });
+
+    it("Spec 030 AC-1: a connection lost during the thread search is not reported as no replies", async () => {
+      const { port } = await startMockImapsServer([], () => false, undefined, /^SEARCH .* OR HEADER /);
+      const fetching = fetchBrokerRepliesViaImap(
+        { host: "127.0.0.1", port, username: "optout@example.com", password: "test-pw", tlsRejectUnauthorized: false },
+        { sentMessageId: "<sent@example.com>" },
+      );
+      await expect(fetching).rejects.toThrow();
+    });
   });
 
   it("Spec 030 AC-7: a chosen reply is found behind more newer mail than one check reads", async () => {

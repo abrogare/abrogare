@@ -543,8 +543,246 @@ describe("reply attribution (Spec 030)", () => {
       expect(spokeoStates(mergeHouseholds(later, laptop.current()))).toEqual(["no_record", "sent"]);
     });
 
+    const LATER = new Date("2026-12-14T12:00:00.000Z");
+
+    /** What each device should agree on, whatever order they synced in. */
+    function outcome(h: Household) {
+      return { states: spokeoStates(h), reviews: h.replyReviews!.map((r) => [r.status, r.assignedRef]) };
+    }
+
+    it("Spec 030 AC-10: an undone answer stays undone when an outdated device syncs again", async () => {
+      const [phone, laptop] = await twoDevices();
+      await syncAndSave(phone, ALICE, [reply()], { assignReplyId });
+      await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
+      const undone = { states: ["sent", "sent"], reviews: [["pending", undefined]] };
+      let merged = mergeHouseholds(phone.current(), laptop.current());
+      for (const stale of [phone, laptop, phone]) {
+        expect(outcome(mergeHouseholds(stale.current(), merged))).toEqual(undone);
+        merged = mergeHouseholds(merged, stale.current());
+        expect(outcome(merged)).toEqual(undone);
+      }
+    });
+
+    it.each(["assigned", "dismissed"] as const)(
+      "Spec 030 AC-10: a new answer (%s) after a conflict holds against both outdated devices",
+      async (answer) => {
+        const [phone, laptop] = await twoDevices();
+        await syncAndSave(phone, ALICE, [reply()], { assignReplyId });
+        await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
+        const store = memoryStore(mergeHouseholds(phone.current(), laptop.current()));
+        if (answer === "assigned") await syncAndSave(store, BLAKE, [reply()], { assignReplyId, now: LATER });
+        else await dismissReplyReview(store, assignReplyId, LATER);
+
+        const expected =
+          answer === "assigned"
+            ? { states: ["sent", "done_claimed"], reviews: [["assigned", "req-bbbbbbbb"]] }
+            : { states: ["sent", "sent"], reviews: [["dismissed", undefined]] };
+        expect(outcome(store.current())).toEqual(expected);
+        for (const stale of [phone.current(), laptop.current()]) {
+          for (const merged of [mergeHouseholds(store.current(), stale), mergeHouseholds(stale, store.current())]) {
+            expect(outcome(merged)).toEqual(expected);
+            // The outdated device can sync again after the first merge was saved.
+            expect(outcome(mergeHouseholds(merged, stale))).toEqual(expected);
+          }
+        }
+      },
+    );
+
+    it("Spec 030 AC-10: two conflicting replies on one request are both undone", async () => {
+      const [phone, laptop] = await twoDevices();
+      const newer = reply({ messageId: "<newer@spokeo.example>", date: "Thu, 10 Dec 2026 14:00:00 +0000", text: WANTS_ID });
+      const newerId = replyReviewId(newer);
+      for (const [device, personId] of [[phone, ALICE], [laptop, BLAKE]] as const) {
+        await syncAndSave(device, personId, [newer, reply()]);
+        // The older reply is chosen while it is the only one in the mailbox, so both change the request.
+        const first = reply({ text: WANTS_ID });
+        await syncAndSave(device, personId, [first], { assignReplyId });
+        await syncAndSave(device, personId, [newer, first], { assignReplyId: newerId, now: LATER });
+        expect(requestOf(device.current(), personId, "spokeo")).toMatchObject({ state: "wants_id", refusalCount: 2 });
+      }
+      const merged = mergeHouseholds(phone.current(), laptop.current());
+      for (const personId of [ALICE, BLAKE]) {
+        expect(requestOf(merged, personId, "spokeo")).toEqual(requestOf(household(), personId, "spokeo"));
+      }
+    });
+
+    it.each(["Alice's request", "None of these", "no answer"])(
+      "Spec 030 AC-10: three devices agree in every sync order when the third gave %s",
+      async (third) => {
+        const [phone, laptop] = await twoDevices();
+        const tablet = memoryStore(phone.current());
+        await syncAndSave(phone, ALICE, [reply()], { assignReplyId });
+        await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
+        if (third === "Alice's request") await syncAndSave(tablet, ALICE, [reply()], { assignReplyId, now: LATER });
+        if (third === "None of these") await dismissReplyReview(tablet, assignReplyId, LATER);
+
+        const [a, b, c] = [phone.current(), laptop.current(), tablet.current()];
+        for (const [x, y, z] of [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]] as const) {
+          const expected = { states: ["sent", "sent"], reviews: [["pending", undefined]] };
+          expect(outcome(mergeHouseholds(mergeHouseholds(x, y), z))).toEqual(expected);
+          expect(outcome(mergeHouseholds(x, mergeHouseholds(y, z)))).toEqual(expected);
+        }
+      },
+    );
+
+    it("Spec 030 AC-10: undoing a conflict keeps what another reply changed on the other device", async () => {
+      const [phone, laptop] = await twoDevices();
+      await syncAndSave(phone, ALICE, [reply()], { assignReplyId });
+      const earlier = new Date("2026-12-12T06:00:00.000Z");
+      const aboutAlice = reply({ messageId: "<id@spokeo.example>", subject: "Ref: req-aaaaaaaa", text: WANTS_ID });
+      await syncAndSave(laptop, ALICE, [aboutAlice], { now: earlier });
+      await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
+      for (const merged of [
+        mergeHouseholds(phone.current(), laptop.current()),
+        mergeHouseholds(laptop.current(), phone.current()),
+      ]) {
+        expect(spokeoStates(merged)).toEqual(["wants_id", "sent"]);
+      }
+    });
+
+    it("Spec 030 AC-10: undoing a conflict keeps what an earlier reply set, in every sync order", async () => {
+      const earlier = reply({
+        messageId: "<id@spokeo.example>",
+        subject: "Ref: req-aaaaaaaa",
+        text: WANTS_ID,
+        date: "Thu, 10 Dec 2026 08:00:00 +0000",
+      });
+      const h = household();
+      setRequest(h, ALICE, "spokeo", {
+        state: "wants_id",
+        refusalCount: 1,
+        lastReplyMessageId: earlier.messageId,
+        brokerTicketId: "TICKET-1",
+        pendingConfirmationUrl: "https://spokeo.example/confirm",
+        confirmationLinkStatus: "pending",
+      });
+      const start = memoryStore(h);
+      await syncAndSave(start, BLAKE, [reply()]);
+      const [phone, laptop] = [memoryStore(start.current()), memoryStore(start.current())];
+      const answered = await syncAndSave(phone, ALICE, [reply(), earlier], { assignReplyId });
+      expect(answered.assignment).toBe("applied");
+      await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
+
+      const [a, b] = [phone.current(), laptop.current()];
+      for (const merged of [
+        mergeHouseholds(a, b),
+        mergeHouseholds(b, a),
+        mergeHouseholds(mergeHouseholds(a, b), a),
+        mergeHouseholds(a, mergeHouseholds(a, b)),
+      ]) {
+        const store = memoryStore(merged);
+        expect(requestOf(store.current(), ALICE, "spokeo")).toEqual(requestOf(h, ALICE, "spokeo"));
+        const synced = await syncAndSave(store, ALICE, [reply(), earlier]);
+        expect(synced.newRepliesCount).toBe(0);
+        expect(requestOf(store.current(), ALICE, "spokeo")).toEqual(requestOf(h, ALICE, "spokeo"));
+      }
+    });
+
     it("Spec 030 AC-10: a vault without reply records merges unchanged", () => {
       expect(mergeHouseholds(household(), household()).replyReviews).toBeUndefined();
+    });
+  });
+
+  describe("different replies that share a Message-ID", () => {
+    const messageId = "<ticket@spokeo.example>";
+    const at = (hour: number) => `Thu, 10 Dec 2026 ${hour}:00:00 +0000`;
+
+    it.each([
+      ["subject", { subject: "Ref: req-aaaaaaaa" }, { subject: "Ref: req-bbbbbbbb" }],
+      ["text", { text: "Deleted. Ref: req-aaaaaaaa" }, { text: "We have deleted your listing. Ref: req-bbbbbbbb" }],
+      [
+        "thread",
+        { inReplyTo: "<req-aaaaaaaa.0001@example.com>" },
+        { inReplyTo: "<req-bbbbbbbb.0001@example.com>" },
+      ],
+    ])("Spec 030 AC-1: each reaches the request named in its %s", async (_where, aboutAlice, aboutBlake) => {
+      const store = memoryStore(household());
+      await syncAndSave(store, ALICE, [reply({ messageId, ...aboutAlice })]);
+      await syncAndSave(store, BLAKE, [reply({ messageId, ...aboutBlake })]);
+      expect(store.current().replyReviews!.map((r) => r.assignedRef)).toEqual(["req-aaaaaaaa", "req-bbbbbbbb"]);
+      expect(spokeoStates(store.current())[1]).toBe("done_claimed");
+    });
+
+    it("Spec 030 AC-1: a later one about the same request is still applied", async () => {
+      const store = memoryStore(household());
+      const first = reply({ messageId, subject: "Ref: req-aaaaaaaa", date: at(10), text: WANTS_ID });
+      const second = reply({ messageId, subject: "Ref: req-aaaaaaaa", date: at(14) });
+      await syncAndSave(store, ALICE, [first]);
+      expect(spokeoStates(store.current())[0]).toBe("wants_id");
+      await syncAndSave(store, ALICE, [second, first]);
+      expect(spokeoStates(store.current())[0]).toBe("done_claimed");
+    });
+
+    it("Spec 030 AC-3: one that names no request is a question, not a repeat of the first", async () => {
+      const store = memoryStore(household());
+      await syncAndSave(store, ALICE, [reply({ messageId, subject: "Ref: req-aaaaaaaa", date: at(10), text: WANTS_ID })]);
+      const synced = await syncAndSave(store, ALICE, [reply({ messageId, date: at(14) })]);
+      expect(synced.unclearReplies).toHaveLength(1);
+    });
+
+    it("Spec 030 AC-5: a reply applied before reply records existed is not applied again", async () => {
+      const h = household();
+      setRequest(h, ALICE, "spokeo", { state: "wants_id", refusalCount: 1, lastReplyMessageId: messageId });
+      const synced = await syncAll(h, [reply({ messageId, text: WANTS_ID })], "plus_subaddress");
+      expect(synced.map((s) => [s.newRepliesCount, s.unclearReplies.length])).toEqual([[0, 0], [0, 0], [0, 0]]);
+    });
+
+    it("Spec 030 AC-8: answering an older question does not apply that earlier reply again", async () => {
+      const h = household();
+      setRequest(h, ALICE, "spokeo", { state: "wants_id", refusalCount: 1, lastReplyMessageId: messageId });
+      const store = memoryStore(h);
+      const applied = reply({ messageId, subject: "Ref: req-aaaaaaaa", date: at(14), text: WANTS_ID });
+      const older = reply({ messageId: "<older@spokeo.example>", date: at(10) });
+      const mailbox = [applied, older];
+      await syncAndSave(store, BLAKE, mailbox);
+      const chosen = await syncAndSave(store, ALICE, mailbox, { assignReplyId: replyReviewId(older) });
+      expect(chosen.assignment).toBe("recorded");
+
+      const again = await syncAndSave(store, ALICE, mailbox);
+      expect(again.newRepliesCount).toBe(0);
+      expect(requestOf(store.current(), ALICE, "spokeo")).toMatchObject({ state: "wants_id", refusalCount: 1 });
+    });
+
+    it("Spec 030 AC-1: a later one is applied when the first was handled before reply records existed", async () => {
+      const h = household();
+      setRequest(h, ALICE, "spokeo", { state: "wants_id", refusalCount: 1, lastReplyMessageId: messageId });
+      const store = memoryStore(h);
+      const first = reply({ messageId, subject: "Ref: req-aaaaaaaa", date: at(10), text: WANTS_ID });
+      const second = reply({ messageId, subject: "Ref: req-aaaaaaaa", date: at(14) });
+      await syncAndSave(store, ALICE, [first]);
+      expect(requestOf(store.current(), ALICE, "spokeo")).toMatchObject({ state: "wants_id", refusalCount: 1 });
+      await syncAndSave(store, ALICE, [second, first]);
+      expect(spokeoStates(store.current())[0]).toBe("done_claimed");
+    });
+
+    it("Spec 030 AC-1: a later one is applied after the user assigned the first", async () => {
+      const store = memoryStore(household());
+      const first = reply({ messageId, date: at(10), text: WANTS_ID });
+      const second = reply({ messageId, subject: "Ref: req-aaaaaaaa", date: at(14) });
+      await syncAndSave(store, ALICE, [first]);
+      await syncAndSave(store, ALICE, [first], { assignReplyId: replyReviewId(first) });
+      expect(spokeoStates(store.current())[0]).toBe("wants_id");
+      await syncAndSave(store, ALICE, [second, first]);
+      expect(spokeoStates(store.current())[0]).toBe("done_claimed");
+    });
+
+    it("Spec 030 AC-5: every header and quoted reference counts toward the id", () => {
+      const variants = [
+        {},
+        { from: "desk@vendor.example" },
+        { date: at(14) },
+        { subject: "Request completed" },
+        { inReplyTo: "<a@example.com>" },
+        { references: "<a@example.com>" },
+        { text: "Ref: req-aaaaaaaa" },
+        { text: "Ref: req-bbbbbbbb" },
+      ];
+      const ids = variants.map((extra) => replyReviewId(reply({ messageId, ...extra })));
+      expect(new Set(ids).size).toBe(variants.length);
+    });
+
+    it("Spec 030 AC-5: the id does not depend on how the text was extracted", () => {
+      expect(replyReviewId(reply({ text: "Your listing is gone." }))).toBe(replyReviewId(reply()));
     });
   });
 
