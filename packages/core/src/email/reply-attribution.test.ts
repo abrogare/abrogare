@@ -327,6 +327,17 @@ describe("reply attribution (Spec 030)", () => {
     const from = "desk@vendor.example";
     expect(attribute(h, reply({ from, to: "optout+spokeo@example.com (Requests, US)" }))).toBe("req-aaaaaaaa");
     expect(attribute(h, reply({ from, to: "optout@example.com (Me, optout+spokeo@example.com, again)" }))).toBeNull();
+
+    const nested = ["privacy@spokeo.example (Desk (US) team)", '"A \\" (B" <privacy@spokeo.example>', 'Desk 5" <privacy@spokeo.example>'];
+    for (const sender of nested) expect(attribute(h, reply({ ...elsewhere, from: sender })), sender).toBe("req-aaaaaaaa");
+    expect(attribute(h, reply({ ...elsewhere, from: "x@evil.example (a (b) <privacy@spokeo.example>)" }))).toBeNull();
+  });
+
+  it.each([['"', '\\"'], ["(", "\\("], ["", "("], ["", '"']])("Spec 030 AC-4: a crafted address header (%s then %s) is read quickly", (start, repeated) => {
+    const crafted = start + repeated.repeat(100_000);
+    const startedAt = performance.now();
+    attribute(household(), reply({ from: crafted, to: crafted }));
+    expect(performance.now() - startedAt).toBeLessThan(2_000);
   });
 
   it("Spec 030 AC-4: look-alike addresses and domains do not count", () => {

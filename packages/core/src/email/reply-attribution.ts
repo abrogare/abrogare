@@ -122,7 +122,26 @@ export function wasAppliedBeforeRecords(
 
 /** An address header without quoted names and (comments). They can hold any text, so they do not count. */
 function withoutNamesAndComments(header: string): string {
-  return header.replace(/"(?:[^"\\]|\\.)*"|\((?:[^()\\]|\\.)*\)/g, " ");
+  // One pass, because a crafted header can make a regular expression very slow.
+  let kept = "";
+  let openedAt = 0;
+  let isInName = false;
+  let commentDepth = 0;
+  for (let i = 0; i < header.length; i += 1) {
+    const char = header[i]!;
+    const isPlain = !isInName && commentDepth === 0;
+    if (isPlain && (char === '"' || char === "(")) {
+      openedAt = i;
+      kept += " ";
+    }
+    if (!isPlain && char === "\\") i += 1;
+    else if (char === '"' && commentDepth === 0) isInName = !isInName;
+    else if (char === "(" && !isInName) commentDepth += 1;
+    else if (char === ")" && commentDepth > 0) commentDepth -= 1;
+    else if (isPlain) kept += char;
+  }
+  // A quote or bracket that is never closed is ordinary text.
+  return isInName || commentDepth > 0 ? kept + header.slice(openedAt) : kept;
 }
 
 function senderAddress(from: string): string | undefined {
