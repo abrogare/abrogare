@@ -344,6 +344,59 @@ describe("scoreCandidate", () => {
     expect(duplicateSingleRelative.score).toBeLessThan(MATCH_CONFIDENCE_THRESHOLD);
   });
 
+  it.each([
+    { name: "city", observed: { observedCity: "Seattle" } },
+    { name: "state", observed: { observedState: "WA" } },
+    { name: "ZIP", observed: { observedZip: "98101" } },
+    {
+      name: "city and a relative who shares only the surname",
+      observed: { observedCity: "Seattle", observedRelatives: ["Zelda Smith"] },
+    },
+    {
+      name: "city and state but a different street and phone",
+      observed: {
+        observedCity: "Seattle",
+        observedState: "WA",
+        observedStreet: "9 Other Rd",
+        observedPhone: "5035550142",
+      },
+    },
+  ])("NEVER counts zero overlapping relatives as a match, keeping a same-name stranger with the same $name below 60%", ({ observed }) => {
+    const stranger = scoreCandidate(
+      {
+        candidateId: "rel-zero-overlap",
+        observedName: "John Smith",
+        observedRelatives: ["Unrelated Person", "Another Stranger"],
+        ...observed,
+      },
+      fullProfile,
+    );
+    expect(stranger.matchedFields).not.toContain("relatives");
+    expect(stranger.signals.find((signal) => signal.field === "relatives")).toMatchObject({
+      matched: false,
+      weight: 0.1,
+    });
+    expect(stranger.score).toBeLessThan(MATCH_CONFIDENCE_THRESHOLD);
+  });
+
+  it("NEVER lets three shared relatives outweigh a fully conflicting address", () => {
+    const relatives = ["Jane Smith", "Alex Smith", "Mary Jones"];
+    const conflicted = scoreCandidate(
+      {
+        candidateId: "rel-three-conflicts",
+        observedName: "John Smith",
+        observedCity: "Portland",
+        observedState: "OR",
+        observedZip: "97201",
+        observedStreet: "9 Other Rd",
+        observedRelatives: relatives,
+      },
+      { ...fullProfile, relatives },
+    );
+    expect(conflicted.matchedFields).toContain("relatives");
+    expect(conflicted.score).toBeLessThan(MATCH_CONFIDENCE_THRESHOLD);
+  });
+
   it("NEVER lets another household member's own listing clear 60% even when address, phone, and relatives all match", () => {
     const profileWithRelatives: PiiProfile = {
       ...fullProfile,

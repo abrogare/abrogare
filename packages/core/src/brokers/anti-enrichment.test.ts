@@ -244,6 +244,103 @@ describe("Spec 011 — Anti-Enrichment and Observed-Only Disclosure Gate", () =>
       }
     });
 
+    // Each payload leaks ONE fact and asserts the exact violated field, so a broken
+    // check cannot hide behind another one that happens to throw on the same text.
+    // STATIC leaves the dynamic surface empty, so only the full-text scan can catch the leak.
+    const STATIC = { dynamicText: "" };
+    const isolatedLeaks: Array<{
+      name: string;
+      text: string;
+      field: string;
+      dynamicText?: string;
+      observed?: Partial<SearchCandidate>;
+    }> = [
+      { name: "ISO date of birth", text: "Born 1985-04-12.", field: "dateOfBirth", ...STATIC },
+      { name: "MM/DD/YYYY date of birth", text: "Born 04/12/1985.", field: "dateOfBirth", ...STATIC },
+      { name: "M/D/YYYY date of birth", text: "Born 4/12/1985.", field: "dateOfBirth", ...STATIC },
+      { name: "MM-DD-YYYY date of birth", text: "Born 04-12-1985.", field: "dateOfBirth", ...STATIC },
+      { name: "YYYY/MM/DD date of birth", text: "Born 1985/04/12.", field: "dateOfBirth", ...STATIC },
+      { name: "relative", text: "Lives with Canary Relative One.", field: "relatives", ...STATIC },
+      { name: "full former name", text: "Formerly Jenny CanaryFormer.", field: "formerNames", ...STATIC },
+      { name: "single token of a multi-word former name", text: "Formerly CanaryFormer.", field: "formerNames" },
+      { name: "'City, ST' pair", text: "Now in CanaryNewCity, TX.", field: "address.city", ...STATIC },
+      { name: "city without a state", text: "Now in CanaryNewCity.", field: "address.city" },
+      { name: "street", text: "At 742 Canary Evergreen Terrace.", field: "address.street", ...STATIC },
+      { name: "URL-encoded street", text: "body=742%20Canary%20Evergreen%20Terrace", field: "address.street", ...STATIC },
+      { name: "ZIP", text: "ZIP 78701.", field: "address.zip", ...STATIC },
+      { name: "phone", text: "Call 512-555-0199.", field: "phones", ...STATIC },
+      { name: "middle name", text: "Middle name CanaryMiddle.", field: "middleName" },
+      { name: "primary email behind an alias", text: "Reply to primary-canary@example.com.", field: "primaryEmail", ...STATIC },
+      { name: "full legal name", text: "Legally Jonathan CanarySmith.", field: "legalName", ...STATIC },
+      { name: "legal first name", text: "Legally Jonathan.", field: "firstName" },
+      { name: "legal last name", text: "Legally CanarySmith.", field: "lastName" },
+      // A broker showing its own, different value must not excuse leaking ours.
+      {
+        name: "phone (broker shows a different one)",
+        text: "Call 512-555-0199.",
+        field: "phones",
+        observed: { observedPhone: "614-555-0142" },
+      },
+      {
+        name: "street (broker shows a different one)",
+        text: "At 742 Canary Evergreen Terrace.",
+        field: "address.street",
+        observed: { observedStreet: "9 Oldtown Road" },
+      },
+      {
+        name: "ZIP (broker shows a different one)",
+        text: "ZIP 78701.",
+        field: "address.zip",
+        observed: { observedZip: "43004" },
+      },
+      {
+        name: "relative (broker shows a different one)",
+        text: "Lives with Canary Relative One.",
+        field: "relatives",
+        observed: { observedRelatives: ["Someone Else"] },
+      },
+      {
+        name: "full legal name (listing has no name)",
+        text: "Legally Jonathan CanarySmith.",
+        field: "legalName",
+        observed: { observedName: undefined },
+        ...STATIC,
+      },
+    ];
+
+    it.each(isolatedLeaks)("reports exactly $field when only the $name leaks", ({ text, dynamicText, field, observed }) => {
+      let thrown: unknown;
+      try {
+        assertAntiEnrichmentBoundary(text, CANARY_PROFILE, { ...STALE_MISSPELLED_CANDIDATE, ...observed }, {
+          replyContact: ALIAS_EMAIL,
+          context: "isolated-leak",
+          ...(dynamicText === undefined ? {} : { dynamicText }),
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(AntiEnrichmentViolationError);
+      expect((thrown as AntiEnrichmentViolationError).violatedTokens).toEqual([field]);
+    });
+
+    it("permits a relative, former name, and 'City, ST' pair the broker already displays", () => {
+      const observed: SearchCandidate = {
+        ...STALE_MISSPELLED_CANDIDATE,
+        observedName: "Jenny CanaryFormer",
+        observedCity: "CanaryNewCity",
+        observedState: "TX",
+        observedRelatives: ["Canary Relative One"],
+      };
+      expect(() =>
+        assertAntiEnrichmentBoundary(
+          "Listing for Jenny CanaryFormer in CanaryNewCity, TX, related to Canary Relative One.",
+          CANARY_PROFILE,
+          observed,
+          { replyContact: ALIAS_EMAIL, context: "observed-only" },
+        ),
+      ).not.toThrow();
+    });
+
     it("detects percent-encoded vault leaks inside mailto: URIs", () => {
       const encodedLeak =
         "mailto:privacy@broker.example.org?body=Please%20delete%20Jon%20Smythe%20from%20CanaryNewCity";
