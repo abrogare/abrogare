@@ -81,7 +81,7 @@ describe("Spec 020: Web UI Email Setup UX (AC-5, AC-6)", () => {
     else process.env.ABROGARE_BWS_SECRET_ID = origSecret;
     if (origStorePath === undefined) delete process.env.ABROGARE_WEB_STORE_PATH;
     else process.env.ABROGARE_WEB_STORE_PATH = origStorePath;
-    if (tempDir) await rm(tempDir, { recursive: true, force: true });
+    if (tempDir) await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it("renders inline SMTP/IMAP test feedback, live alias previews, contextual alias fields, and tooltips (AC-5, AC-6)", async () => {
