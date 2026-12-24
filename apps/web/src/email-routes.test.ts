@@ -379,7 +379,7 @@ describe("email draft, status, and jurisdiction routes", () => {
     expect(saved.people[0]?.brokerRunHistory[brokerId]?.emailRequest?.refusalCount).toBe(2);
   });
 
-  it("Spec 011 AC-1/AC-2: Tier A initial and follow-up drafts via HTTP never leak divergent vault city/state or married surname", async () => {
+  it("Spec 011 AC-1/AC-2/AC-4: Tier A initial and follow-up drafts via HTTP never leak divergent vault city/state or married surname, and unbound allowExtraFields gets 400", async () => {
     const staleAdapter = makeAdapter({
       search: vi.fn(async () => [
         {

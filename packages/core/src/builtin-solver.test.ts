@@ -22,7 +22,7 @@ import { setRuntimeFlareSolverrConfig } from "./flaresolverr.js";
 import { RecaptchaSolverError, setRuntimeRecaptchaSolverConfig } from "./recaptcha-solver.js";
 import { setRuntimeTurnstileSolverConfig } from "./turnstile-solver.js";
 
-describe("isBuiltinSolverEnabled (AC-1)", () => {
+describe("isBuiltinSolverEnabled (Spec 003 AC-1)", () => {
   const originalEnv = process.env.ABROGARE_BUILTIN_SOLVER;
 
   beforeEach(() => {
@@ -63,7 +63,7 @@ describe("isBuiltinSolverEnabled (AC-1)", () => {
   });
 });
 
-describe("validateSolverTargetUrl (AC-2 SSRF boundary)", () => {
+describe("validateSolverTargetUrl (Spec 003 AC-2 SSRF boundary)", () => {
   it("accepts public https broker URLs", () => {
     expect(validateSolverTargetUrl("https://thatsthem.com/name/John-Smith/Austin-TX")).toEqual({
       ok: true,
@@ -96,7 +96,7 @@ describe("validateSolverTargetUrl (AC-2 SSRF boundary)", () => {
   });
 });
 
-describe("BuiltinBrowserSolver (AC-2 mutex, fail-closed, 429 preservation)", () => {
+describe("BuiltinBrowserSolver (Spec 003 AC-2 mutex, fail-closed, 429 preservation)", () => {
   afterEach(() => {
     setBuiltinSolverExecutorForTesting(null);
   });
@@ -229,7 +229,7 @@ describe("BuiltinBrowserSolver (AC-2 mutex, fail-closed, 429 preservation)", () 
   });
 });
 
-describe("resolveChallengePageSolver & resolveTurnstileSolver (AC-3)", () => {
+describe("resolveChallengePageSolver & resolveTurnstileSolver (Spec 003)", () => {
   const originalBuiltin = process.env.ABROGARE_BUILTIN_SOLVER;
   const originalFs = process.env.FLARESOLVERR_URL;
   const originalTs = process.env.TURNSTILE_SOLVER_URL;
@@ -258,13 +258,13 @@ describe("resolveChallengePageSolver & resolveTurnstileSolver (AC-3)", () => {
     else process.env.TURNSTILE_SOLVER_URL = originalTs;
   });
 
-  it("returns undefined when both external URL and built-in solver are disabled", () => {
+  it("AC-3: returns undefined when both external URL and built-in solver are disabled", () => {
     process.env.ABROGARE_BUILTIN_SOLVER = "0";
     expect(resolveChallengePageSolver()).toBeUndefined();
     expect(resolveTurnstileSolver()).toBeUndefined();
   });
 
-  it("returns built-in solver out of the box when no external URL is configured", async () => {
+  it("AC-3: returns built-in solver out of the box when no external URL is configured", async () => {
     const builtinPage = vi.fn().mockResolvedValue({
       url: "https://www.advancedbackgroundchecks.com/find/name/John-Smith",
       status: 200,
@@ -297,7 +297,7 @@ describe("resolveChallengePageSolver & resolveTurnstileSolver (AC-3)", () => {
     expect(builtinTurnstile).toHaveBeenCalledOnce();
   });
 
-  it("tries configured external FlareSolverr first and falls back to built-in when external fails", async () => {
+  it("AC-3: tries configured external FlareSolverr first and falls back to built-in when external fails", async () => {
     process.env.FLARESOLVERR_URL = "http://127.0.0.1:8191";
     vi.stubGlobal(
       "fetch",
@@ -331,7 +331,7 @@ describe("resolveChallengePageSolver & resolveTurnstileSolver (AC-3)", () => {
     expect(builtinPage).toHaveBeenCalledOnce();
   });
 
-  it("uses external FlareSolverr only and does not fall back when built-in is disabled", async () => {
+  it("AC-3: uses external FlareSolverr only and does not fall back when built-in is disabled", async () => {
     process.env.FLARESOLVERR_URL = "http://127.0.0.1:8191";
     process.env.ABROGARE_BUILTIN_SOLVER = "0";
     vi.stubGlobal(
@@ -357,14 +357,14 @@ describe("resolveChallengePageSolver & resolveTurnstileSolver (AC-3)", () => {
     expect(builtinPage).not.toHaveBeenCalled();
   });
 
-  it("falls back to built-in solver when external FLARESOLVERR_URL is misconfigured/invalid (AC-3)", () => {
+  it("falls back to built-in solver when external FLARESOLVERR_URL is misconfigured/invalid (Spec 003 AC-3)", () => {
     process.env.FLARESOLVERR_URL = "https://2captcha.example.com/solve";
     const solver = resolveChallengePageSolver();
     expect(solver?.kind).toBe("builtin");
     expect(solver?.transport).toBe("playwright");
   });
 
-  it("does not leak target URL path or raw upstream solver message when both external and built-in fail", async () => {
+  it("AC-3: does not leak target URL path or raw upstream solver message when both external and built-in fail", async () => {
     process.env.FLARESOLVERR_URL = "http://127.0.0.1:8191";
     vi.stubGlobal(
       "fetch",
@@ -397,7 +397,7 @@ describe("resolveChallengePageSolver & resolveTurnstileSolver (AC-3)", () => {
     expect(caught?.message).not.toContain("Austin-TX");
   });
 
-  it("verifies CIS-hardened Docker Xvfb smoke test and canonical docs sync (AC-6, AC-7)", () => {
+  it("verifies CIS-hardened Docker Xvfb smoke test and canonical docs sync (Spec 003 AC-6, AC-7)", () => {
     const repoRoot = resolve(import.meta.dirname, "../../..");
     const dockerfile = readFileSync(resolve(repoRoot, "Dockerfile"), "utf8");
     const ciYml = readFileSync(resolve(repoRoot, ".github/workflows/ci.yml"), "utf8");
@@ -574,7 +574,7 @@ describe("BuiltinBrowserSolver.solveRecaptcha & resolveRecaptchaSolver (Spec 012
     setRuntimeRecaptchaSolverConfig(null);
   });
 
-  it("validates sitekey and SSRF boundary before launching reCAPTCHA browser executor", async () => {
+  it("AC-5: validates sitekey and SSRF boundary before launching reCAPTCHA browser executor", async () => {
     const spy = vi.fn();
     setBuiltinSolverExecutorForTesting({
       solvePage: spy,
@@ -592,7 +592,7 @@ describe("BuiltinBrowserSolver.solveRecaptcha & resolveRecaptchaSolver (Spec 012
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it("returns verified token from solveRecaptcha and rejects empty tokens", async () => {
+  it("AC-5: returns verified token from solveRecaptcha and rejects empty tokens", async () => {
     const validKey = "6LeTestSiteKey00000000000000000000000000";
     const validToken = "03AFcWeA7-builtin-recaptcha-token-1234567890";
     setBuiltinSolverExecutorForTesting({
@@ -614,7 +614,7 @@ describe("BuiltinBrowserSolver.solveRecaptcha & resolveRecaptchaSolver (Spec 012
     ).rejects.toBeInstanceOf(BuiltinSolverError);
   });
 
-  it("resolves built-in by default, prefers external sidecar with fallback, fails loudly on paid services, and skips on legacy Linux < 3.17", () => {
+  it("AC-5: resolves built-in by default, prefers external sidecar with fallback, fails loudly on paid services, and skips on legacy Linux < 3.17", () => {
     const modernProbe = { platform: "win32" as const };
     const legacyNasProbe = {
       platform: "linux" as const,
@@ -649,7 +649,7 @@ describe("BuiltinBrowserSolver.solveRecaptcha & resolveRecaptchaSolver (Spec 012
     ).toThrow(RecaptchaSolverError);
   });
 
-  it("pre-bakes SHA-256-verified ONNX model in Dockerfile and passes reCAPTCHA env vars in compose.yml", () => {
+  it("AC-7: pre-bakes SHA-256-verified ONNX model in Dockerfile and passes reCAPTCHA env vars in compose.yml", () => {
     const repoRoot = resolve(import.meta.dirname, "../../..");
     const dockerfile = readFileSync(resolve(repoRoot, "Dockerfile"), "utf8");
     const compose = readFileSync(resolve(repoRoot, "compose.yml"), "utf8");

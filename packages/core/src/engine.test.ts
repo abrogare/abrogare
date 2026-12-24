@@ -408,7 +408,7 @@ describe("runRemoval", () => {
     });
   });
 
-  describe("AC-3: bounded minimal secondary searches for formerNames", () => {
+  describe("Spec 008 AC-3: bounded minimal secondary searches for formerNames", () => {
     const profileWithFormerNames: PiiProfile = {
       ...fullProfile,
       firstName: "Jane",

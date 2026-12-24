@@ -32,7 +32,7 @@ afterEach(() => {
   }
 });
 
-describe("resolveRecaptchaTargetClasses (AC-1)", () => {
+describe("resolveRecaptchaTargetClasses (Spec 012 AC-1)", () => {
   it("maps all 14 standard classes, plurals, and common Google prompt variants", () => {
     expect(RECAPTCHA_ONNX_CLASSES).toHaveLength(14);
     expect(resolveRecaptchaTargetClasses("bicycles")).toEqual([0]);
@@ -60,7 +60,7 @@ describe("resolveRecaptchaTargetClasses (AC-1)", () => {
   });
 });
 
-describe("normalizeClassProbabilities & rgbBytesToNchwFloat32 (AC-1)", () => {
+describe("normalizeClassProbabilities & rgbBytesToNchwFloat32 (Spec 012 AC-1)", () => {
   it("preserves already-softmaxed probabilities and softmaxes raw logits cleanly", () => {
     const alreadyProbs = [0.1, 0.7, 0.2];
     const kept = normalizeClassProbabilities(alreadyProbs);
@@ -94,7 +94,7 @@ describe("normalizeClassProbabilities & rgbBytesToNchwFloat32 (AC-1)", () => {
   });
 });
 
-describe("selectMatchingTileIndices (AC-1)", () => {
+describe("selectMatchingTileIndices (Spec 012 AC-1)", () => {
   it("picks tiles matching top-1 >= 0.30 or direct target prob >= 0.38 and ignores null/non-matching tiles", () => {
     const probs = [
       // tile 0: top-1 is class 5 (crosswalk) at 0.35 -> match
@@ -111,7 +111,7 @@ describe("selectMatchingTileIndices (AC-1)", () => {
   });
 });
 
-describe("ensureRecaptchaModel (AC-2 SHA-256 verification & resolution order)", () => {
+describe("ensureRecaptchaModel (Spec 012 AC-2 SHA-256 verification & resolution order)", () => {
   it("uses explicit ABROGARE_RECAPTCHA_MODEL_PATH and verifies optional SHA-256", async () => {
     const dir = makeTempDir();
     const customPath = join(dir, "custom.onnx");

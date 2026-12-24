@@ -454,7 +454,7 @@ describe("run control routes (issue #15)", () => {
     expect(searchSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("AC-4: hydrates persisted pendingMatches after server restart and allows drafting emails & dismissing candidates with empty RAM", async () => {
+  it("Spec 021 AC-4: hydrates persisted pendingMatches after server restart and allows drafting emails & dismissing candidates with empty RAM", async () => {
     const matchAdapter: BrokerAdapter = {
       brokerId: "usphonebook",
       brokerName: "USPhoneBook",

@@ -39,7 +39,7 @@ function makeSyntheticMinisign(comment = "abrogare-test"): string {
 }
 
 describe("Spec 027 (AC-1, AC-2): SemVer comparison & strict URL guard", () => {
-  it("parses and compares SemVer 2.0.0 versions including prereleases", () => {
+  it("AC-2: parses and compares SemVer 2.0.0 versions including prereleases", () => {
     expect(parseSemver("v0.2.0")?.normalized).toBe("0.2.0");
     expect(parseSemver("1.2.3-rc.1")?.prerelease).toEqual(["rc", "1"]);
     expect(parseSemver("not-a-version")).toBeNull();
@@ -57,7 +57,7 @@ describe("Spec 027 (AC-1, AC-2): SemVer comparison & strict URL guard", () => {
     expect(isUpdateAvailable("0.3.0", "0.2.0")).toBe(false);
   });
 
-  it("allows only official Abrogare HTTPS GitHub release URLs", () => {
+  it("AC-1: allows only official Abrogare HTTPS GitHub release URLs", () => {
     expect(isAllowedAbrogareReleaseUrl(ABROGARE_LATEST_MANIFEST_URL)).toBe(true);
     expect(isAllowedAbrogareReleaseUrl(ABROGARE_RELEASES_API_URL)).toBe(true);
     expect(isAllowedAbrogareReleaseUrl(ABROGARE_RELEASES_PAGE_URL)).toBe(true);
@@ -80,7 +80,7 @@ describe("Spec 027 (AC-1, AC-2): SemVer comparison & strict URL guard", () => {
 });
 
 describe("Spec 027 (AC-1, AC-2): On-demand online update checker", () => {
-  it("reads Tauri latest.json manifest when available without calling GitHub API", async () => {
+  it("AC-2: reads Tauri latest.json manifest when available without calling GitHub API", async () => {
     const fetchMock = vi.fn(async (url: string | URL | Request) => {
       expect(String(url)).toBe(ABROGARE_LATEST_MANIFEST_URL);
       return new Response(
@@ -115,7 +115,7 @@ describe("Spec 027 (AC-1, AC-2): On-demand online update checker", () => {
     });
   });
 
-  it("falls back cleanly to GitHub Releases API when latest.json is 404 (pre-signed releases)", async () => {
+  it("AC-2: falls back cleanly to GitHub Releases API when latest.json is 404 (pre-signed releases)", async () => {
     const fetchMock = vi.fn(async (url: string | URL | Request) => {
       if (String(url) === ABROGARE_LATEST_MANIFEST_URL) {
         return new Response("Not Found", { status: 404 });
@@ -144,7 +144,7 @@ describe("Spec 027 (AC-1, AC-2): On-demand online update checker", () => {
     expect(result.latestVersion).toBe("0.1.0");
   });
 
-  it("rejects non-official URLs fail-closed before issuing any fetch", async () => {
+  it("AC-1: rejects non-official URLs fail-closed before issuing any fetch", async () => {
     const fetchMock = vi.fn() as unknown as typeof fetch;
     await expect(
       checkForUpdatesOnline({
@@ -335,7 +335,7 @@ describe("Spec 027 (AC-1, AC-2, AC-3): Authenticated /api/system/updates/* route
     return { app, cookie, origin: "http://127.0.0.1:4173" };
   }
 
-  it("never makes network calls on GET /status and blocks /install outside Desktop mode", async () => {
+  it("AC-1: never makes network calls on GET /status and blocks /install outside Desktop mode", async () => {
     const fetchMock = vi.fn(async () =>
       new Response(
         JSON.stringify({ version: "0.2.0", notes: "New release", pub_date: "2026-12-22T15:00:00Z" }),
@@ -378,7 +378,7 @@ describe("Spec 027 (AC-1, AC-2, AC-3): Authenticated /api/system/updates/* route
     expect(installRes.status).toBe(400);
   });
 
-  it("uses native Tauri updater bridge in Desktop mode for check and install", async () => {
+  it("AC-2: uses native Tauri updater bridge in Desktop mode for check and install", async () => {
     const bridge: DesktopUpdaterBridge = {
       checkUpdate: vi.fn(async () => ({
         currentVersion: "0.1.0",
@@ -423,7 +423,7 @@ describe("Spec 027 (AC-1, AC-2, AC-3): Authenticated /api/system/updates/* route
     });
   });
 
-  it("falls back to online GitHub check (manual-only) when Tauri bridge returns an error", async () => {
+  it("AC-2: falls back to online GitHub check (manual-only) when Tauri bridge returns an error", async () => {
     const bridge: DesktopUpdaterBridge = {
       checkUpdate: vi.fn(async () => {
         throw new Error("latest.json 404");

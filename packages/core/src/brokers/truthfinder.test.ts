@@ -19,7 +19,7 @@ const syntheticHtml = `
   </article>
 `;
 
-describe("TruthFinder AC-3: search URL, request disclosure, result parsing, and compliance metadata", () => {
+describe("TruthFinder Spec 002 AC-3: search URL, request disclosure, result parsing, and compliance metadata", () => {
   it("builds canonical name-plus-state and name-only URLs without transmitting extra PII", () => {
     expect(
       buildTruthFinderSearchUrl({
@@ -121,7 +121,7 @@ describe("TruthFinder AC-3: search URL, request disclosure, result parsing, and 
   });
 });
 
-describe("TruthFinder AC-5: search blockers, navigation causes, and fail-closed opt-out", () => {
+describe("TruthFinder Spec 002: search blockers, navigation causes, and fail-closed opt-out", () => {
   const profile = { firstName: "Jane", lastName: "Doe" };
   const makePage = (status: number, html: string) => ({
     goto: vi.fn(async () => ({ status: () => status })),
@@ -130,7 +130,7 @@ describe("TruthFinder AC-5: search blockers, navigation causes, and fail-closed 
     locator: vi.fn(() => ({ count: vi.fn(async () => 0) })),
   });
 
-  it("throws WAF_RATE_LIMITED for HTTP 429 or explicit rate-limit text", async () => {
+  it("AC-5 throws WAF_RATE_LIMITED for HTTP 429 or explicit rate-limit text", async () => {
     const adapter = new TruthFinderAdapter();
     await expect(adapter.search(makePage(429, "<html></html>") as never, profile)).rejects.toMatchObject({
       name: "SearchBlockedError",
@@ -141,7 +141,7 @@ describe("TruthFinder AC-5: search blockers, navigation causes, and fail-closed 
     ).rejects.toMatchObject({ name: "SearchBlockedError", code: "WAF_RATE_LIMITED" });
   });
 
-  it("throws ANTIBOT_BLOCKED for HTTP 403 or a page anti-bot marker", async () => {
+  it("AC-5 throws ANTIBOT_BLOCKED for HTTP 403 or a page anti-bot marker", async () => {
     const adapter = new TruthFinderAdapter();
     await expect(adapter.search(makePage(403, "<html></html>") as never, profile)).rejects.toMatchObject({
       name: "SearchBlockedError",
@@ -201,7 +201,7 @@ describe("TruthFinder AC-5: search blockers, navigation causes, and fail-closed 
     expect((caught as Error).message).not.toContain("jane-doe");
   });
 
-  it("fails closed on opt-out with requires_manual_verification and zero PII in evidence", async () => {
+  it("AC-5 fails closed on opt-out with requires_manual_verification and zero PII in evidence", async () => {
     const adapter = new TruthFinderAdapter();
     const result = await adapter.optOut(null as never, {
       firstName: "Jane",

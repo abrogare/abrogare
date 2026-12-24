@@ -162,7 +162,7 @@ describe("Abrogare Tier 1 PII-free MCP Server (Spec 004 AC-1..AC-4)", () => {
     }
   });
 
-  it("returns zero-PII dashboard, audit log, dry-run checks, and reply sync against an encrypted vault (AC-2, AC-3)", async () => {
+  it("returns zero-PII dashboard, audit log, dry-run checks, and reply sync against an encrypted vault (AC-2, AC-3, Spec 006 AC-7, Spec 007 AC-7, Spec 013 AC-8)", async () => {
     const dir = await mkdtemp(join(tmpdir(), "abrogare-mcp-core-"));
     try {
       const storePath = join(dir, "household.enc.json");
@@ -440,7 +440,7 @@ describe("Abrogare Tier 1 PII-free MCP Server (Spec 004 AC-1..AC-4)", () => {
     }
   }, 15_000);
 
-  it("AC-5: never leaks formerNames through Tier 1 MCP tools or pii-boundary", async () => {
+  it("Spec 008 AC-5, Spec 009 AC-5: never leaks formerNames through Tier 1 MCP tools or pii-boundary", async () => {
     const dir = await mkdtemp(join(tmpdir(), "abrogare-mcp-former-"));
     try {
       const store = new LocalEncryptedFileStore(join(dir, "vault.enc"), "test-passphrase-123");

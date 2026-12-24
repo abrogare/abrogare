@@ -191,7 +191,7 @@ describe("Spec 016b: Consumer Web UI Parity & Playwright Chromium E2E", () => {
     expect(pkg.scripts?.verify).toContain("consumer-ux.js");
   });
 
-  it("AC-1, AC-2, AC-3, AC-4, AC-5, AC-6: exercises full Consumer UX end-to-end in real Playwright Chromium over HTTPS", async () => {
+  it("AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, Spec 016c AC-4, Spec 021 AC-5, AC-6, Spec 022 AC-6: exercises full Consumer UX end-to-end in real Playwright Chromium over HTTPS", async () => {
     const executablePath = resolveE2eBrowserExecutable();
     expect(
       executablePath,

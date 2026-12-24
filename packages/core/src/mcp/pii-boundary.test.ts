@@ -199,7 +199,7 @@ describe("MCP PII boundary guard (Spec 004 AC-2)", () => {
     });
   });
 
-  it("AC-8: blocks custom broker names, emails, URLs, and notes from crossing the Tier 1 MCP PII boundary", () => {
+  it("Spec 005 AC-8: blocks custom broker names, emails, URLs, and notes from crossing the Tier 1 MCP PII boundary", () => {
     const householdWithCustom: Household = {
       ...sampleHousehold(),
       customBrokers: [

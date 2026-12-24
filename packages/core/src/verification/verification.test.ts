@@ -560,7 +560,7 @@ describe("Spec 015: Full-Loop Verification, Proof Artifacts, Cascade Suppression
     expect(() => assertNoPiiInMcpOutput(digest, household)).not.toThrow();
   });
 
-  it("AC-2: persists AES-256-GCM encrypted before/after/reappearance proof screenshots on disk and captures them during runBrokersForPerson()", async () => {
+  it("Spec 016c AC-2: persists AES-256-GCM encrypted before/after/reappearance proof screenshots on disk and captures them during runBrokersForPerson()", async () => {
     const dir = await mkdtemp(join(tmpdir(), "abrogare-proof-test-"));
     try {
       const storePath = join(dir, "household.enc.json");

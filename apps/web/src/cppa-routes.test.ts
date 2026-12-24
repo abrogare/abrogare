@@ -85,7 +85,7 @@ describe("Spec 007 (AC-6, AC-8): First-class CPPA & California Delete Act Web AP
     return { app, headers, caPerson };
   }
 
-  it("enforces 423 when vault is locked and 401 when unauthenticated on all Spec 007 routes", async () => {
+  it("AC-6: enforces 423 when vault is locked and 401 when unauthenticated on all Spec 007 routes", async () => {
     const app = buildServer({
       onRegisterCleanup: (fn) => {
         cleanup = fn;
@@ -128,7 +128,7 @@ describe("Spec 007 (AC-6, AC-8): First-class CPPA & California Delete Act Web AP
     }
   });
 
-  it("persists California DROP tracking via PUT /api/people/:id/drop-tracking and rejects invalid status codes (400)", async () => {
+  it("AC-6: persists California DROP tracking via PUT /api/people/:id/drop-tracking and rejects invalid status codes (400)", async () => {
     const { app, headers, caPerson } = await unlockAndSeedCaPerson();
 
     const invalidRes = await app.request(`/api/people/${caPerson.id}/drop-tracking`, {
@@ -209,7 +209,7 @@ describe("Spec 007 (AC-6, AC-8): First-class CPPA & California Delete Act Web AP
     expect(reloaded.people[0].dropTracking?.authorizedAgentDisclosed).toBe(true);
   });
 
-  it("serves 11 CCR §§ 7063/7621 authorized-agent written permission letter as JSON and Markdown attachment", async () => {
+  it("AC-6: serves 11 CCR §§ 7063/7621 authorized-agent written permission letter as JSON and Markdown attachment", async () => {
     const { app, headers, caPerson } = await unlockAndSeedCaPerson();
 
     const jsonRes = await app.request(`/api/people/${caPerson.id}/authorized-agent-permission`, {
@@ -233,7 +233,7 @@ describe("Spec 007 (AC-6, AC-8): First-class CPPA & California Delete Act Web AP
     expect(await mdRes.text()).toContain("11 CCR § 7063");
   });
 
-  it("drafts CPPA Tier B letter with § 1798.121 Sensitive PI auto-clause, computes statutory deadlines, and exports redacted/unredacted complaint packets", async () => {
+  it("AC-6: drafts CPPA Tier B letter with § 1798.121 Sensitive PI auto-clause, computes statutory deadlines, and exports redacted/unredacted complaint packets", async () => {
     const { app, headers, caPerson } = await unlockAndSeedCaPerson();
     const sensitiveBroker = loadBundledTierBCatalog().entries.find(
       (entry) =>

@@ -61,7 +61,8 @@ Write numbered EARS criteria using prescriptive `SHALL` / `SHALL NOT` wording:
 ## Verification
 
 <!-- When status: implemented, every AC-N above must map to an existing test
-     file that cites that AC-N identifier, plus an independent/live oracle. -->
+     file with a running test titled "Spec NNN AC-N: ...", plus an
+     independent/live oracle. -->
 | Criterion | Test File | Independent / Live Oracle |
 | --- | --- | --- |
 | AC-1 | `packages/core/src/...test.ts` | <real fixture, encrypted temp store, HTTP/HTTPS, or browser check> |

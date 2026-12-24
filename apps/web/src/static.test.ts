@@ -13,7 +13,7 @@ import { buildServer } from "./server.js";
  * vulnerabilities before this dependency is trusted (verified 2026-09-10).
  */
 describe("static asset serving", () => {
-  it("AC-4: serves index.html at the root path with Abrogare brand and tagline", async () => {
+  it("Spec 010 AC-4: serves index.html at the root path with Abrogare brand and tagline", async () => {
     const app = buildServer();
     const res = await app.request("/");
     expect(res.status).toBe(200);

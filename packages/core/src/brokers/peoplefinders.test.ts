@@ -54,7 +54,7 @@ const profile = {
 
 afterEach(() => vi.restoreAllMocks());
 
-describe("PeopleFinders AC-1: search URL disclosure and result parsing", () => {
+describe("PeopleFinders Spec 002 AC-1: search URL disclosure and result parsing", () => {
   it("AC-1 builds canonical city+state, state-only, and name-only URLs without transmitting extra PII", () => {
     expect(buildPeopleFindersSearchUrl(profile)).toBe("https://www.peoplefinders.com/people/jane-doe/il/springfield");
     expect(buildPeopleFindersSearchUrl({ firstName: "Jane", lastName: "Doe", addresses: [{ street: "123 Example Lane", city: "", state: "TX", zip: "12345", country: "US" }] })).toBe("https://www.peoplefinders.com/people/jane-doe/tx");
@@ -157,7 +157,7 @@ describe("PeopleFinders AC-1: search URL disclosure and result parsing", () => {
   });
 });
 
-describe("PeopleFinders AC-5: fail-closed search and opt-out behavior", () => {
+describe("PeopleFinders Spec 002: fail-closed search and opt-out behavior", () => {
   it.each([
     [429, "<html><body>Unavailable</body></html>"],
     [200, "<html><body>Too many requests. Please try again later.</body></html>"],
@@ -179,7 +179,7 @@ describe("PeopleFinders AC-5: fail-closed search and opt-out behavior", () => {
     await expect(adapter.search(page as never, profile)).rejects.toMatchObject({ name: "SearchBlockedError", code: "ANTIBOT_BLOCKED" });
   });
 
-  it("AC-5 wraps navigation errors as SEARCH_FAILED and preserves the cause", async () => {
+  it("wraps navigation errors as SEARCH_FAILED and preserves the cause", async () => {
     const adapter = new PeopleFindersAdapter();
     const navigationError = new Error("navigation interrupted");
     const page = mockPage([{ error: navigationError }]);
@@ -239,7 +239,7 @@ describe("PeopleFinders AC-5: fail-closed search and opt-out behavior", () => {
     await expect(adapter.search(emptyPage as never, profile)).resolves.toEqual([]);
   });
 
-  it("AC-5 fails closed on HTTP 5xx/blank DOM and redacts search URLs from navigation error messages", async () => {
+  it("fails closed on HTTP 5xx/blank DOM and redacts search URLs from navigation error messages", async () => {
     const adapter = new PeopleFindersAdapter();
     await expect(adapter.search(mockPage([{ status: 503, html: "<html><body>Upstream down</body></html>" }]) as never, profile))
       .rejects.toMatchObject({ code: "SEARCH_FAILED" });

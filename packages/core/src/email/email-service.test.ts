@@ -266,7 +266,7 @@ describe("email-service", () => {
     expect(effective.emailTransport.confirmLinksAutomatically).toBe(false);
   });
 
-  it("AC-1: extracts only domain-verified confirmation links during IMAP sync, blocks phishing, and requires explicit opt-in for auto-confirm", async () => {
+  it("Spec 016c AC-1: extracts only domain-verified confirmation links during IMAP sync, blocks phishing, and requires explicit opt-in for auto-confirm", async () => {
     const existing: BrokerEmailRequest = {
       ref: "req-99aa88bb",
       state: "sent",

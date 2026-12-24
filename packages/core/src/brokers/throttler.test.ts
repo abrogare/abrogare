@@ -62,7 +62,7 @@ describe("resolveThrottleFamilyKey & orderAdaptersForSpacing", () => {
     );
   });
 
-  it("groups PeopleConnect brands together while isolating independent new brokers (AC-6)", () => {
+  it("groups PeopleConnect brands together while isolating independent new brokers (Spec 002 AC-6)", () => {
     const inteliusKey = resolveThrottleFamilyKey(new InteliusAdapter());
     const truthfinderKey = resolveThrottleFamilyKey(new TruthFinderAdapter());
     const instantCheckmateKey = resolveThrottleFamilyKey(new InstantCheckmateAdapter());

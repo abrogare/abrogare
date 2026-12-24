@@ -40,7 +40,7 @@ const profile = {
   addresses: [{ street: "123 Private Lane", city: "Austin", state: "TX", zip: "78701", country: "US" }],
 };
 
-describe("SearchPeopleFREE AC-2: minimal search URL, disclosure, parsing, and solver fallback", () => {
+describe("SearchPeopleFREE Spec 002 AC-2: minimal search URL, disclosure, parsing, and solver fallback", () => {
   it("builds city+state, state-only, or name-only URLs without transmitting extra PII", () => {
     expect(buildSearchPeopleFreeSearchUrl(profile)).toBe("https://www.searchpeoplefree.com/find/jane-doe/tx/austin");
     expect(buildSearchPeopleFreeSearchUrl({ firstName: "Jane", lastName: "Doe", addresses: [{ city: "Austin", state: "Texas" } as never] })).toBe(
@@ -171,7 +171,7 @@ describe("SearchPeopleFREE AC-2: minimal search URL, disclosure, parsing, and so
   });
 });
 
-describe("SearchPeopleFREE AC-5: rate limits, navigation errors, and fail-closed opt-out", () => {
+describe("SearchPeopleFREE Spec 002: rate limits, navigation errors, and fail-closed opt-out", () => {
   beforeEach(() => {
     flareSolveMock.mockReset();
     delete process.env.FLARESOLVERR_URL;
@@ -181,7 +181,7 @@ describe("SearchPeopleFREE AC-5: rate limits, navigation errors, and fail-closed
     delete process.env.FLARESOLVERR_URL;
   });
 
-  it("throws WAF_RATE_LIMITED for HTTP 429 immediately without calling FlareSolverr", async () => {
+  it("AC-5 throws WAF_RATE_LIMITED for HTTP 429 immediately without calling FlareSolverr", async () => {
     process.env.FLARESOLVERR_URL = "http://solver.example";
     const page = fakePage({ status: 429, html: "<html>Too many requests</html>" });
     await expect(new SearchPeopleFreeAdapter().search(page as never, profile)).rejects.toMatchObject({
@@ -191,7 +191,7 @@ describe("SearchPeopleFREE AC-5: rate limits, navigation errors, and fail-closed
     expect(flareSolveMock).not.toHaveBeenCalled();
   });
 
-  it("throws WAF_RATE_LIMITED for explicit rate-limit text without calling FlareSolverr and fails closed on 5xx/blank DOM", async () => {
+  it("AC-5 throws WAF_RATE_LIMITED for explicit rate-limit text without calling FlareSolverr and fails closed on 5xx/blank DOM", async () => {
     process.env.FLARESOLVERR_URL = "http://127.0.0.1:8191";
     const page = fakePage({ status: 200, html: "<html>Rate limit exceeded. Try again later.</html>" });
     await expect(new SearchPeopleFreeAdapter().search(page as never, profile)).rejects.toMatchObject({
@@ -230,7 +230,7 @@ describe("SearchPeopleFREE AC-5: rate limits, navigation errors, and fail-closed
     expect(parseSearchPeopleFreeResults(html)).toEqual([]);
   });
 
-  it("returns requires_manual_verification from optOut with zero PII in evidence", async () => {
+  it("AC-5 returns requires_manual_verification from optOut with zero PII in evidence", async () => {
     const result = await new SearchPeopleFreeAdapter().optOut(null as never, profile);
     expect(result.status).toBe("requires_manual_verification");
     expect(result.evidence).toEqual({ reason: expect.any(String) });

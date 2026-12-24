@@ -29,7 +29,7 @@ const sampleProfile = {
   phones: ["555-0100"],
 };
 
-describe("InstantCheckmate AC-4: minimal-PII search URL and request description", () => {
+describe("InstantCheckmate Spec 002 AC-4: minimal-PII search URL and request description", () => {
   it("builds canonical name plus optional state URLs without disclosing other profile fields", () => {
     expect(buildInstantCheckmateSearchUrl(sampleProfile)).toBe(
       "https://www.instantcheckmate.com/people/jane-doe/il/",
@@ -125,8 +125,8 @@ describe("InstantCheckmate AC-4: minimal-PII search URL and request description"
   });
 });
 
-describe("InstantCheckmate AC-5: fail-closed WAF, navigation, and opt-out behavior", () => {
-  it("throws WAF_RATE_LIMITED for HTTP 429 or explicit rate-limit text", async () => {
+describe("InstantCheckmate Spec 002: fail-closed WAF, navigation, and opt-out behavior", () => {
+  it("AC-5 throws WAF_RATE_LIMITED for HTTP 429 or explicit rate-limit text", async () => {
     const adapter = new InstantCheckmateAdapter();
     await expect(adapter.search(makePage({ status: 429 }), { firstName: "Jane", lastName: "Doe" }))
       .rejects.toMatchObject({ name: "SearchBlockedError", code: "WAF_RATE_LIMITED" });
@@ -134,7 +134,7 @@ describe("InstantCheckmate AC-5: fail-closed WAF, navigation, and opt-out behavi
       .rejects.toMatchObject({ name: "SearchBlockedError", code: "WAF_RATE_LIMITED" });
   });
 
-  it("throws ANTIBOT_BLOCKED for HTTP 403 or an anti-bot marker", async () => {
+  it("AC-5 throws ANTIBOT_BLOCKED for HTTP 403 or an anti-bot marker", async () => {
     const adapter = new InstantCheckmateAdapter();
     await expect(adapter.search(makePage({ status: 403 }), { firstName: "Jane", lastName: "Doe" }))
       .rejects.toMatchObject({ name: "SearchBlockedError", code: "ANTIBOT_BLOCKED" });
@@ -167,7 +167,7 @@ describe("InstantCheckmate AC-5: fail-closed WAF, navigation, and opt-out behavi
     expect(empty404).toEqual([]);
   });
 
-  it("AC-5 fails closed on HTTP 5xx/blank DOM and keeps search URLs out of navigation error messages", async () => {
+  it("fails closed on HTTP 5xx/blank DOM and keeps search URLs out of navigation error messages", async () => {
     const adapter = new InstantCheckmateAdapter();
     await expect(adapter.search(makePage({ status: 502, html: "<html>Bad Gateway</html>" }), { firstName: "Jane", lastName: "Doe" }))
       .rejects.toMatchObject({ code: "SEARCH_FAILED" });
@@ -185,7 +185,7 @@ describe("InstantCheckmate AC-5: fail-closed WAF, navigation, and opt-out behavi
     expect((caught as Error).message).not.toContain("jane-doe");
   });
 
-  it("fails opt-out closed with requires_manual_verification and zero profile PII in evidence", async () => {
+  it("AC-5 fails opt-out closed with requires_manual_verification and zero profile PII in evidence", async () => {
     const result = await new InstantCheckmateAdapter().optOut(makePage(), sampleProfile);
     expect(result.status).toBe("requires_manual_verification");
     expect(result.broker).toBe("instantcheckmate");

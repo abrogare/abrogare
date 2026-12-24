@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { getBrokerAdapter, listBrokerIds } from "./registry.js";
 
 describe("broker registry", () => {
-  it("lists all known broker ids (AC-6)", () => {
+  it("lists all known broker ids (Spec 002 AC-6)", () => {
     const ids = listBrokerIds();
 
     expect(ids).toContain("thatsthem");
@@ -22,7 +22,7 @@ describe("broker registry", () => {
     expect(adapter?.brokerId).toBe("thatsthem");
   });
 
-  it("provides verified compliance contacts for registered brokers (AC-6)", () => {
+  it("provides verified compliance contacts for registered brokers (Spec 002 AC-6)", () => {
     const brokerIds = [
       "spokeo",
       "intelius",

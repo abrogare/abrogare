@@ -217,7 +217,7 @@ describe("repository leak scanner", () => {
 
   // Spec 013 AC-6: verifies bundled master-broker-catalog.json contains zero personal employee emails,
   // zero local paths, zero secrets, and zero RFC1918 addresses across all fused multi-state entries.
-  it("has no PII or secret leaks in tracked repository files", () => {
+  it("Spec 005 AC-2, Spec 013 AC-6: has no PII or secret leaks in tracked repository files", () => {
     const findings = trackedFilesWithLeaks();
     expect(findings, findings.join("\n")).toEqual([]);
   });

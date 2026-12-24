@@ -17,7 +17,7 @@ import {
 import type { Household } from "../people/types.js";
 
 describe("CPPA & California Delete Act first-class compliance", () => {
-  it("AC-3: computes weekday business-day and calendar milestones (10bd ack, 15bd opt-out, 45d/90d deletion) and AB 883 30-day cycle boundary", () => {
+  it("Spec 007 AC-3: computes weekday business-day and calendar milestones (10bd ack, 15bd opt-out, 45d/90d deletion) and AB 883 30-day cycle boundary", () => {
     // 2026-12-07 is a Monday
     const sentAt = "2026-12-07T15:00:00.000Z";
     // +10 business days from Mon Dec 7 = Mon Dec 21, 2026
@@ -111,7 +111,7 @@ describe("CPPA & California Delete Act first-class compliance", () => {
     ]);
   });
 
-  it("AC-4: persists DROP tracking + authorized-agent metadata through encrypted store round-trips, validates official 11 CCR § 7614 codes, and generates truthful 11 CCR §§ 7063/7621 permission template", async () => {
+  it("Spec 007 AC-4: persists DROP tracking + authorized-agent metadata through encrypted store round-trips, validates official 11 CCR § 7614 codes, and generates truthful 11 CCR §§ 7063/7621 permission template", async () => {
     const dir = await mkdtemp(join(tmpdir(), "abrogare-cppa-drop-"));
     try {
       const storePath = join(dir, "household.enc.json");
@@ -190,7 +190,7 @@ describe("CPPA & California Delete Act first-class compliance", () => {
     }
   });
 
-  it("AC-5: builds deterministic regulator complaint evidence packet redacted by default and full when explicitly opted in", () => {
+  it("Spec 007 AC-5: builds deterministic regulator complaint evidence packet redacted by default and full when explicitly opted in", () => {
     const baseInput = {
       person: {
         id: "11111111-1111-4111-8111-111111111111",

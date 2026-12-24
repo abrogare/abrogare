@@ -11,7 +11,7 @@ afterEach(() => {
   setRuntimeRecaptchaSolverConfig(null);
 });
 
-describe("assertAllowedRecaptchaSolverUrl (AC-4 paid-API & cloud-transcription ban)", () => {
+describe("assertAllowedRecaptchaSolverUrl (Spec 012 AC-4 paid-API & cloud-transcription ban)", () => {
   it("accepts self-hosted internal/LAN/loopback HTTP(S) sidecar URLs", () => {
     expect(assertAllowedRecaptchaSolverUrl("http://cf-solver:8000/")).toBe("http://cf-solver:8000");
     expect(assertAllowedRecaptchaSolverUrl("http://127.0.0.1:8192")).toBe("http://127.0.0.1:8192");
@@ -50,7 +50,7 @@ describe("assertAllowedRecaptchaSolverUrl (AC-4 paid-API & cloud-transcription b
   });
 });
 
-describe("RecaptchaSolverClient (AC-4 SSRF, PII redaction, & /solve contract)", () => {
+describe("RecaptchaSolverClient (Spec 012 AC-4 SSRF, PII redaction, & /solve contract)", () => {
   const validSitekey = "6LeTestSiteKey00000000000000000000000000";
   const validToken = "03AFcWeA7-valid-recaptcha-token-string-longer-than-20-chars";
 
@@ -164,7 +164,7 @@ describe("RecaptchaSolverClient (AC-4 SSRF, PII redaction, & /solve contract)", 
   });
 });
 
-describe("getRecaptchaSolverClientFromEnv (AC-4)", () => {
+describe("getRecaptchaSolverClientFromEnv (Spec 012 AC-4)", () => {
   it("supports ABROGARE_RECAPTCHA_SOLVER_URL with legacy OPTOUTOS_ fallback", () => {
     expect(getRecaptchaSolverClientFromEnv({})).toBeUndefined();
 

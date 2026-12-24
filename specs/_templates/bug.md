@@ -47,6 +47,8 @@ pr: "" # e.g. "#70" once archived
 
 ## Verification
 
+<!-- Each mapped file needs a running test titled "Spec NNN AC-N: ...". -->
+
 | Criterion | Test File | Independent / Live Oracle |
 | --- | --- | --- |
 | AC-1 | `packages/core/src/...test.ts` | <failing RED repro test + live round-trip / browser verification> |

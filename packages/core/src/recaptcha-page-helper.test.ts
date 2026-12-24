@@ -28,7 +28,7 @@ function makeFakeLocator(opts: {
   };
 }
 
-describe("detectRecaptchaV2OnPage (AC-3)", () => {
+describe("detectRecaptchaV2OnPage (Spec 012 AC-3)", () => {
   it("extracts sitekey from anchor iframe URL when present", async () => {
     const validKey = "6LeTestSiteKey00000000000000000000000000";
     const fakePage = {
@@ -85,7 +85,7 @@ describe("detectRecaptchaV2OnPage (AC-3)", () => {
   });
 });
 
-describe("injectRecaptchaTokenOnPage (AC-3)", () => {
+describe("injectRecaptchaTokenOnPage (Spec 012 AC-3)", () => {
   it("rejects short tokens before evaluating page scripts", async () => {
     const evalSpy = vi.fn();
     const fakePage = { evaluate: evalSpy } as unknown as Page;
@@ -94,7 +94,7 @@ describe("injectRecaptchaTokenOnPage (AC-3)", () => {
   });
 });
 
-describe("solveRecaptchaV2InPage (AC-3 state machine & fail-closed guards)", () => {
+describe("solveRecaptchaV2InPage (Spec 012 AC-3 state machine & fail-closed guards)", () => {
   it("returns immediately on one-click checkbox pass without loading ONNX model", async () => {
     let tokenValue = "";
     const anchorFrame = {
@@ -281,7 +281,7 @@ describe("solveRecaptchaV2InPage (AC-3 state machine & fail-closed guards)", () 
     expect(res.reason).toMatch(/4×4/);
   });
 
-  it("handles dynamic fade-in 3x3 boards before clicking Verify (AC-3, AC-9)", async () => {
+  it("handles dynamic fade-in 3x3 boards before clicking Verify (Spec 012 AC-3)", async () => {
     let tokenValue = "";
     let passNumber = 0;
     const clickedTiles: number[] = [];
@@ -363,7 +363,7 @@ describe("solveRecaptchaV2InPage (AC-3 state machine & fail-closed guards)", () 
   });
 });
 
-describe("resolveRecaptchaOnPage (AC-6 unified fail-closed orchestrator)", () => {
+describe("resolveRecaptchaOnPage (Spec 012 AC-6 unified fail-closed orchestrator)", () => {
   it("returns attempted:false when no reCAPTCHA v2 widget exists", async () => {
     const fakePage = {
       frames: () => [],

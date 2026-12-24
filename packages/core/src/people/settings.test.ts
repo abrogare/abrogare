@@ -184,7 +184,7 @@ describe("Encrypted HouseholdSettings persistence & runtime override", () => {
     }
   });
 
-  it("AC-1: persists scheduler settings through encrypted vault round-trip, applies safe opt-in defaults, and rejects out-of-range bounds", async () => {
+  it("Spec 006 AC-1: persists scheduler settings through encrypted vault round-trip, applies safe opt-in defaults, and rejects out-of-range bounds", async () => {
     const dir = await mkdtemp(join(tmpdir(), "abrogare-scheduler-settings-"));
     try {
       const storePath = join(dir, "household.enc.json");
