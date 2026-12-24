@@ -71,19 +71,27 @@ pr: ""
   mail provider, THEN only that exact sender address SHALL count.
 - **AC-5:** WHEN a reply was already applied to, assigned to, or left pending for
   a request, THE SYSTEM SHALL NOT later apply it to a different request because
-  the first one closed or was removed.
+  the first one closed, was replaced, or was removed. The record SHALL be kept for
+  as long as a mailbox check can still find the email. The request and the record
+  SHALL be saved in one vault write, and SHALL NOT be saved if the request or the
+  record changed since the mailbox check started.
 - **AC-6:** The background worker, in-app scheduler, `email-sync` route, and MCP
   reply sync SHALL all use this rule with every known request in the household,
-  and the sync function SHALL NOT compile without that list.
+  including changes saved earlier in the same pass, and the sync function SHALL
+  NOT compile without that list.
 - **AC-7:** WHEN a question is pending, THE SYSTEM SHALL show it once under Needs
   You with the possible requests and "None of these", without suggesting one. Choosing a request SHALL
-  apply the reply to it only. IF the email can no longer be found, or the request
+  apply the reply to it only. IF the email can no longer be found, the save fails, or the request
   was replaced, THEN no request SHALL change and the question SHALL stay.
 - **AC-8:** IF the chosen request is already done or has a newer reply, THEN THE
-  SYSTEM SHALL record the choice without changing the request's state.
-- **AC-9:** Saved questions SHALL hold only a one-way message id, internal request
-  ids, the sender's domain, and dates, all inside the encrypted vault. MCP output
-  SHALL expose only a count.
+  SYSTEM SHALL record the choice without changing the request's state. This holds
+  even when the newer email is no longer in the mailbox.
+- **AC-9:** Reply records SHALL hold only a one-way message id, internal request
+  ids, the sender's domain, dates, and the request's earlier state and refusal
+  count, all inside the encrypted vault. MCP output SHALL expose only a count.
+- **AC-10:** WHEN two devices sync, THE SYSTEM SHALL keep an answer together with
+  the request change it made. IF the devices gave one reply to different requests,
+  THEN both changes SHALL be undone and the user SHALL be asked again.
 
 ## Failure Boundaries
 
@@ -96,6 +104,11 @@ pr: ""
 - A reply that quotes several references is a question, even if the subject names one.
 - A done request still competes for replies dated before it closed. Otherwise the
   same message would fall to the next open request.
+- A question is hidden once all its requests were replaced. The email is older than
+  the new requests, so no answer could change anything. Its record still stops the
+  reply from being applied to a new request.
+- A reference counts whoever sent the email, because brokers reply through outside
+  help desks. The reference is random and is only sent to the broker.
 - With alias setting `none`, a reply from an unknown domain with no reference is
   ignored. Asking would raise a question for every email in the user's inbox.
 
@@ -108,13 +121,19 @@ pr: ""
 | Criterion | Test File | Independent / Live Oracle |
 | --- | --- | --- |
 | AC-1 | `packages/core/src/email/reply-attribution.test.ts` | Issue table replayed through the real sync and classifier |
+| AC-1 | `packages/core/src/email/imap-transport.test.ts` | Thread search against a local IMAP server |
 | AC-2 | `packages/core/src/email/reply-attribution.test.ts` | One-request and several-request pair |
 | AC-3 | `packages/core/src/email/reply-attribution.test.ts` | Every request compared before and after |
 | AC-4 | `packages/core/src/email/reply-attribution.test.ts` | Look-alike domain and address cases |
-| AC-5 | `packages/core/src/email/reply-attribution.test.ts` | Second sync after the first request closes |
+| AC-5 | `packages/core/src/email/reply-attribution.test.ts` | Second sync after the first request closes, is replaced, or is removed |
+| AC-5 | `packages/core/src/email/reply-sync-callers.test.ts` | Vault writes counted, and refused outside the lock |
+| AC-5 | `apps/web/src/reply-attribution-routes.test.ts` | Answer saved while the worker is fetching |
 | AC-6 | `apps/web/src/reply-attribution-routes.test.ts` | Same two-member vault through the worker and the route |
 | AC-6 | `packages/core/src/email/reply-sync-callers.test.ts` | Same two-member vault through the scheduler and MCP |
-| AC-7 | `apps/web/src/reply-attribution-routes.test.ts` | Vault read back after each choice |
+| AC-7 | `apps/web/src/reply-attribution-routes.test.ts` | Vault read back after each choice, failed save, and overlapping save |
+| AC-7 | `packages/core/src/email/imap-transport.test.ts` | Chosen email behind 39 newer ones on a local IMAP server |
 | AC-7 | `apps/web/src/ui-e2e.test.ts` | Real Chromium at three widths, then the vault read back |
 | AC-8 | `packages/core/src/email/reply-attribution.test.ts` | Older reply chosen after a newer one |
 | AC-9 | `apps/web/src/reply-attribution-routes.test.ts` | Saved record searched for reply text and addresses |
+| AC-9 | `packages/core/src/email/reply-sync-callers.test.ts` | Exact MCP output compared |
+| AC-10 | `packages/core/src/email/reply-attribution.test.ts` | Real vault merge, run in both directions |

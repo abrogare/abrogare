@@ -2,6 +2,8 @@ import * as net from "node:net";
 import * as tls from "node:tls";
 import { afterEach, describe, expect, it } from "vitest";
 import { generateLoopbackTestCert } from "./__test-tls.js";
+import { syncBrokerRepliesViaImap } from "./email-service.js";
+import { replyReviewId } from "./reply-attribution.js";
 import {
   extractPlainTextFromEmailBody,
   fetchBrokerRepliesViaImap,
@@ -25,7 +27,10 @@ interface MockMessage {
   body: string;
 }
 
-function startMockImapsServer(messages: MockMessage[]): Promise<{
+function startMockImapsServer(
+  messages: MockMessage[],
+  matches: (message: MockMessage, search: string) => boolean = () => true,
+): Promise<{
   port: number;
   commands: string[];
 }> {
@@ -53,7 +58,7 @@ function startMockImapsServer(messages: MockMessage[]): Promise<{
         } else if (/^EXAMINE\s+/i.test(rest!)) {
           sock.write(`* ${messages.length} EXISTS\r\n${tag} OK [READ-ONLY] EXAMINE completed\r\n`);
         } else if (/^SEARCH\s+/i.test(rest!)) {
-          const ids = messages.map((m) => m.seq).join(" ");
+          const ids = messages.filter((m) => matches(m, rest!)).map((m) => m.seq).join(" ");
           sock.write(`* SEARCH ${ids}\r\n${tag} OK SEARCH completed\r\n`);
         } else if (/^FETCH\s+(\d+)\s+\(BODY\.PEEK\[HEADER/i.test(rest!)) {
           const seq = Number(/^FETCH\s+(\d+)/i.exec(rest!)![1]);
@@ -88,6 +93,88 @@ function startMockImapsServer(messages: MockMessage[]): Promise<{
 }
 
 describe("imap-transport", () => {
+  it("Spec 030 AC-1: a reply in the sent email's thread is found, whoever sent it", async () => {
+    const sentId = "<smtp-assigned@mail.example>";
+    const headers = [
+      "From: desk@vendor.example",
+      "To: optout@example.com",
+      "Subject: Request completed",
+      `In-Reply-To: ${sentId}`,
+      "Message-ID: <reply@vendor.example>",
+    ].join("\r\n");
+    const { port } = await startMockImapsServer(
+      [{ seq: 1, headers, body: "We have deleted your listing from our database." }],
+      (_message, search) => search.includes(`OR HEADER In-Reply-To "${sentId}" HEADER References "${sentId}"`),
+    );
+    const replies = await fetchBrokerRepliesViaImap(
+      { host: "127.0.0.1", port, username: "optout@example.com", password: "test-pw", tlsRejectUnauthorized: false },
+      { referenceId: "req-a1b2c3d4", sentMessageId: sentId, brokerDomain: "spokeo.example" },
+    );
+    expect(replies.map((reply) => reply.messageId)).toEqual(["<reply@vendor.example>"]);
+  });
+
+  it("Spec 030 AC-7: a chosen reply is found behind more newer mail than one check reads", async () => {
+    const messageAt = (seq: number) => ({
+      seq,
+      messageId: `<reply-${seq}@spokeo.example>`,
+      from: "privacy@spokeo.example",
+      to: "optout+spokeo@example.com",
+      subject: "Request completed",
+      text: "We have deleted your listing from our database.",
+    });
+    const { port } = await startMockImapsServer(
+      Array.from({ length: 40 }, (_, index) => messageAt(index + 1)).map((message) => ({
+        seq: message.seq,
+        headers: [
+          `From: ${message.from}`,
+          `To: ${message.to}`,
+          `Subject: ${message.subject}`,
+          `Message-ID: ${message.messageId}`,
+        ].join("\r\n"),
+        body: message.text,
+      })),
+      // Only the first message had arrived when the question was saved.
+      ({ seq }, search) => seq === 1 || !search.includes(" BEFORE 12-Dec-2026 "),
+    );
+    const sentAt = "2026-12-01T12:00:00.000Z";
+    const existingRequest = {
+      ref: "req-a1b2c3d4",
+      state: "sent" as const,
+      sentAt,
+      dueAt: "2027-01-15T12:00:00.000Z",
+      refusalCount: 0,
+      lastUpdatedAt: sentAt,
+      replyAlias: "optout+spokeo@example.com",
+    };
+    const target = { personId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", brokerId: "spokeo" };
+    const assignReplyId = replyReviewId(messageAt(1));
+    const result = await syncBrokerRepliesViaImap({
+      transport: {
+        imapConfigured: true,
+        smtpConfigured: false,
+        maxEmailsPerDay: 15,
+        aliasStrategy: "plus_subaddress",
+        imap: { host: "127.0.0.1", port, username: "optout@example.com", password: "test-pw", tlsRejectUnauthorized: false },
+      },
+      brokerComplianceEmail: "privacy@spokeo.example",
+      ...target,
+      existingRequest,
+      attribution: {
+        requests: [{ ...target, request: existingRequest, complianceEmail: "privacy@spokeo.example" }],
+        reviews: [
+          {
+            id: assignReplyId,
+            status: "pending",
+            candidates: [{ ...target, ref: existingRequest.ref }],
+            createdAt: "2026-12-10T12:00:00.000Z",
+          },
+        ],
+      },
+      assignReplyId,
+    });
+    expect([result.assignment, result.updatedRequest.state]).toEqual(["applied", "done_claimed"]);
+  });
+
   it("formats IMAP SEARCH dates in RFC 3501 dd-Mon-yyyy UTC form", () => {
     expect(formatImapSearchDate(new Date("2026-12-05T14:00:00Z"))).toBe("5-Dec-2026");
   });

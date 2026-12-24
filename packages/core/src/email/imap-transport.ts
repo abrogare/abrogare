@@ -29,6 +29,8 @@ export interface ImapReplyQuery {
   brokerDomain?: string;
   /** Only inspect messages on or after this date (defaults to 60 days ago). */
   sinceDate?: Date;
+  /** Only inspect messages that arrived before this date. */
+  beforeDate?: Date;
   /** Max candidate messages to fetch and inspect (default 15, hard cap 30). */
   maxMessages?: number;
   /** Optional AbortSignal to tear down the IMAPS socket immediately (e.g. on vault lock). */
@@ -531,17 +533,24 @@ export async function fetchBrokerRepliesViaImap(
 
     const candidateSeqs = new Set<number>();
     const searchClauses: string[] = [];
+    const dates = query.beforeDate
+      ? `SINCE ${sinceToken} BEFORE ${formatImapSearchDate(query.beforeDate)}`
+      : `SINCE ${sinceToken}`;
     if (query.replyAlias) {
-      searchClauses.push(`SINCE ${sinceToken} TO ${escapeImapQuoted(query.replyAlias)}`);
+      searchClauses.push(`${dates} TO ${escapeImapQuoted(query.replyAlias)}`);
     }
     if (query.referenceId) {
-      searchClauses.push(`SINCE ${sinceToken} TEXT ${escapeImapQuoted(query.referenceId)}`);
+      searchClauses.push(`${dates} TEXT ${escapeImapQuoted(query.referenceId)}`);
+    }
+    if (query.sentMessageId) {
+      const sentId = escapeImapQuoted(query.sentMessageId);
+      searchClauses.push(`${dates} OR HEADER In-Reply-To ${sentId} HEADER References ${sentId}`);
     }
     if (query.brokerDomain) {
-      searchClauses.push(`SINCE ${sinceToken} FROM ${escapeImapQuoted(query.brokerDomain)}`);
+      searchClauses.push(`${dates} FROM ${escapeImapQuoted(query.brokerDomain)}`);
     }
     if (searchClauses.length === 0) {
-      searchClauses.push(`SINCE ${sinceToken}`);
+      searchClauses.push(dates);
     }
 
     for (const clause of searchClauses) {

@@ -46,8 +46,7 @@ import {
   updateHouseholdSettings,
   type EmailTransportSettingsPatch,
 } from "../people/settings.js";
-import { saveBrokerEmailRequest } from "../people/person-commands.js";
-import { recordPendingReplyReviews } from "../people/reply-review-commands.js";
+import { saveReplySync } from "../people/reply-review-commands.js";
 import { MATCH_CONFIDENCE_THRESHOLD } from "../brokers/matching.js";
 import type { PeopleStore } from "../people/store.js";
 import type { Household, PersonRecord } from "../people/types.js";
@@ -128,6 +127,8 @@ export interface AbrogareMcpDeps {
   checkEmailDnsFn?: (options: CheckEmailDomainDnsOptions) => Promise<EmailDnsReadinessResult>;
   /** Optional BWS secret fetcher override for deterministic tests. */
   fetchBwsSecretFn?: (secretId: string, options?: FetchBwsSecretOptions) => Promise<string>;
+  /** Runs a vault update in the lock shared with the app's other vault updates. */
+  serializeSave?: <T>(fn: () => Promise<T>) => Promise<T>;
   /** Optional shared broker throttler instance. */
   throttler?: BrokerThrottler;
   /** Optional clock override for deterministic tests. */
@@ -937,10 +938,12 @@ export function createAbrogareMcpServer(deps: AbrogareMcpDeps): McpServer {
       const personMap = buildOpaquePersonMap(household);
       const fetchFn = deps.fetchImapRepliesFn ?? fetchBrokerRepliesViaImap;
       const logger = new JsonlRunLogger(ctx.logPath);
-      const attribution = buildReplyAttributionContext(
-        household,
-        (id) => resolveBrokerTarget(id, household, resolveAdapter)?.complianceEmail,
-      );
+      const attributionFor = (current: Household) =>
+        buildReplyAttributionContext(
+          current,
+          (id) => resolveBrokerTarget(id, current, resolveAdapter)?.complianceEmail,
+        );
+      let attribution = attributionFor(household);
 
       let checkedRequests = 0;
       let updatedCount = 0;
@@ -978,11 +981,20 @@ export function createAbrogareMcpServer(deps: AbrogareMcpDeps): McpServer {
             now,
             fetchFn,
           });
-          unclearRepliesCount += await recordPendingReplyReviews(ctx.store, synced.unclearReplies);
+          const persist = () =>
+            saveReplySync(ctx.store, {
+              personId: person.id,
+              brokerId: entryBrokerId,
+              basedOn: existing,
+              synced,
+              now,
+            });
+          const saved = await (deps.serializeSave ? deps.serializeSave(persist) : persist());
+          if (saved.household) attribution = attributionFor(saved.household);
+          unclearRepliesCount += saved.newQuestions;
 
-          if (synced.newRepliesCount > 0 && synced.classification) {
+          if (saved.requestSaved && synced.classification) {
             updatedCount += 1;
-            await saveBrokerEmailRequest(ctx.store, person.id, entryBrokerId, synced.updatedRequest);
             await logger
               .record({
                 personId: person.id,

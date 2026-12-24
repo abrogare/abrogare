@@ -33,6 +33,8 @@ export interface KnownEmailRequest {
 export interface ReplyAttributionContext {
   requests: readonly KnownEmailRequest[];
   reviews: readonly ReplyReview[];
+  /** The user's own mailbox addresses. Any mail can be addressed to them. */
+  ownAddresses?: readonly string[];
 }
 
 export type ReplyAttribution =
@@ -98,10 +100,10 @@ function carriesBrokerTag(alias: string, brokerId: string): boolean {
 export function brokerSpecificAlias(
   request: BrokerEmailRequest,
   brokerId: string,
-  requests: readonly KnownEmailRequest[],
+  { requests, ownAddresses = [] }: ReplyAttributionContext,
 ): string | undefined {
   const alias = request.replyAlias?.trim().toLowerCase();
-  if (!alias) return undefined;
+  if (!alias || ownAddresses.some((own) => own.trim().toLowerCase() === alias)) return undefined;
   const usedAsMailbox = [{ request, brokerId }, ...requests].some(
     (other) =>
       other.request.replyAlias?.trim().toLowerCase() === alias && !carriesBrokerTag(alias, other.brokerId),
@@ -150,17 +152,24 @@ function requestsNamedBy(
   };
 }
 
-function requestsFitting(
-  reply: FetchedImapReply,
-  requests: readonly KnownEmailRequest[],
-): KnownEmailRequest[] {
-  const recipients = new Set(reply.to.toLowerCase().match(/[^\s<>,;:"()]+@[^\s<>,;:"()]+/g) ?? []);
+/** The addresses a message was sent to. A display name can hold any text, so it does not count. */
+function recipientAddresses(to: string): Set<string> {
+  const withoutQuotedNames = to.toLowerCase().replace(/"[^"]*"/g, "");
+  return new Set(
+    withoutQuotedNames
+      .split(/[,;]/)
+      .map((entry) => (/<([^<>]*)>/.exec(entry)?.[1] ?? entry.slice(entry.lastIndexOf(":") + 1)).trim()),
+  );
+}
+
+function requestsFitting(reply: FetchedImapReply, context: ReplyAttributionContext): KnownEmailRequest[] {
+  const recipients = recipientAddresses(reply.to);
   const sender = senderAddress(reply.from);
   const sentMs = replyTimeMs(reply);
 
-  const open = requests.filter(({ request }) => wasOpenAt(request, sentMs));
+  const open = context.requests.filter(({ request }) => wasOpenAt(request, sentMs));
   const byAddress = open.filter(({ request, brokerId }) => {
-    const alias = brokerSpecificAlias(request, brokerId, requests);
+    const alias = brokerSpecificAlias(request, brokerId, context);
     return alias !== undefined && recipients.has(alias);
   });
   const byDomain = open.filter(({ complianceEmail }) => isFromBroker(sender, complianceEmail));
@@ -181,9 +190,13 @@ export function attributeReply(
 ): ReplyAttribution {
   const { requests, reviews } = context;
 
-  // The question stays with the user, even if one of its requests has since closed.
+  // A recorded decision holds, even if its request has since closed or was removed.
   const reviewId = replyReviewId(reply);
-  if (reviews.some((review) => review.id === reviewId)) return { kind: "none" };
+  const record = reviews.find((review) => review.id === reviewId);
+  if (record) {
+    const owner = requests.find(({ request }) => request.ref === record.assignedRef);
+    return owner ? { kind: "request", request: owner } : { kind: "none" };
+  }
 
   const { named, quotesUnknownReference } = requestsNamedBy(reply, requests);
   if (named.length === 1) return { kind: "request", request: named[0]! };
@@ -195,7 +208,7 @@ export function attributeReply(
       : [];
     if (alreadyAppliedTo.length === 1) return { kind: "request", request: alreadyAppliedTo[0]! };
 
-    possible = requestsFitting(reply, requests);
+    possible = requestsFitting(reply, context);
     if (possible.length === 1 && !quotesUnknownReference) {
       return { kind: "request", request: possible[0]! };
     }

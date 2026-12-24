@@ -1,8 +1,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  isPossibleReply,
   LocalEncryptedFileStore,
   replyReviewId,
   type FetchedImapReply,
@@ -13,6 +15,7 @@ import { buildServer } from "./server.js";
 
 const PASSPHRASE = "test-passphrase-spec030-replies-99";
 const ORIGIN = "http://127.0.0.1:4173";
+const MCP_TOKEN = "synthetic-mcp-token-for-spec-030-tests";
 const ALICE = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const BLAKE = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
@@ -95,21 +98,25 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     while (cleanups.length > 0) cleanups.pop()!();
     if (originalStorePath === undefined) delete process.env.ABROGARE_WEB_STORE_PATH;
     else process.env.ABROGARE_WEB_STORE_PATH = originalStorePath;
     rmSync(dir, { recursive: true, force: true });
   });
 
-  async function start(options: { worker?: boolean } = {}) {
+  type FetchReplies = NonNullable<NonNullable<Parameters<typeof buildServer>[0]>["fetchImapRepliesFn"]>;
+
+  async function start(options: { worker?: boolean; fetch?: FetchReplies } = {}) {
     const app = buildServer({
       enableBackgroundWorker: options.worker ?? false,
       backgroundWorkerPollIntervalMs: 250,
-      fetchImapRepliesFn: async () => mailbox,
+      fetchImapRepliesFn: options.fetch ?? (async () => mailbox),
       sendSmtpEmailFn: async () => {
         throw new Error("A reply sync must never send email.");
       },
       onRegisterCleanup: (fn) => cleanups.push(fn),
+      mcp: { enabled: true, token: MCP_TOKEN },
     });
     const unlocked = await app.request("/api/unlock", {
       method: "POST",
@@ -126,6 +133,20 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
       });
     return {
       post,
+      syncRepliesOverMcp: async () => {
+        const client = new Client({ name: "spec-030-test", version: "0.0.1" });
+        await client.connect(
+          new StreamableHTTPClientTransport(new URL(`${ORIGIN}/mcp`), {
+            fetch: async (url, init) => app.request(url.toString(), init),
+            requestInit: { headers: { authorization: `Bearer ${MCP_TOKEN}` } },
+          }),
+        );
+        try {
+          return await client.callTool({ name: "abrogare_sync_email_replies", arguments: {} });
+        } finally {
+          await client.close();
+        }
+      },
       syncReplies: (personId: string, assignReplyId?: string) =>
         post(`/api/people/${personId}/brokers/spokeo/email-sync`, assignReplyId ? { assignReplyId } : undefined),
       questions: async () => {
@@ -145,13 +166,22 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
     };
   }
 
+  /** A point where a fake fetch or save waits until the test lets it continue. */
+  function checkpoint() {
+    let reach!: () => void;
+    let release!: () => void;
+    const reached = new Promise<void>((resolve) => (reach = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    return { reached, release, wait: () => (reach(), released) };
+  }
+
   it("Spec 030 AC-6: the email-sync route changes only the request a reply names", async () => {
     mailbox = [reply({ subject: "Re: Data Deletion Request [Ref: req-bbbbbbbb]" })];
     const { syncReplies } = await start();
     expect(await (await syncReplies(ALICE)).json()).toMatchObject({ newRepliesCount: 0, unclearRepliesCount: 0 });
     expect(await saved()).toEqual({ states: ["sent", "sent"], reviews: [] });
     expect(await (await syncReplies(BLAKE)).json()).toMatchObject({ newRepliesCount: 1 });
-    expect(await saved()).toEqual({ states: ["sent", "done_claimed"], reviews: [] });
+    expect(await saved()).toEqual({ states: ["sent", "done_claimed"], reviews: [["applied", "req-bbbbbbbb"]] });
   });
 
   it("Spec 030 AC-6: the background worker changes only the request a reply names, and asks when it is unclear", async () => {
@@ -161,7 +191,113 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
     expect(queued.status).toBe(201);
     await expect
       .poll(saved, { timeout: 20_000, interval: 100 })
-      .toEqual({ states: ["sent", "done_claimed"], reviews: [["pending", undefined]] });
+      .toEqual({ states: ["sent", "done_claimed"], reviews: [["pending", undefined], ["applied", "req-bbbbbbbb"]] });
+  });
+
+  it("Spec 030 AC-6: the background worker sees a request that closed earlier in the same pass", async () => {
+    const aboutAlice = reply({ messageId: "<early@spokeo.example>", subject: "Ref: req-aaaaaaaa" });
+    const later = reply({ messageId: "<later@spokeo.example>", date: new Date(Date.now() + 2 * 86_400_000).toISOString() });
+    let fetches = 0;
+    const { post } = await start({ worker: true, fetch: async () => (++fetches === 1 ? [aboutAlice] : [later, aboutAlice]) });
+    await post("/api/engine/jobs", { personId: ALICE, brokerId: "spokeo", jobType: "imap_sync" });
+    await expect.poll(saved, { timeout: 20_000, interval: 100 }).toEqual({
+      states: ["done_claimed", "done_claimed"],
+      reviews: [["applied", "req-aaaaaaaa"], ["applied", "req-bbbbbbbb"]],
+    });
+  });
+
+  it("Spec 030 AC-5: the background worker does not overwrite an answer saved while it was fetching", async () => {
+    const wantsId = "We could not verify you. Send a government-issued photo ID.";
+    const forAlice = reply({ messageId: "<id-a@spokeo.example>", subject: "Ref: req-aaaaaaaa", text: wantsId });
+    const forBlake = reply({ messageId: "<id-b@spokeo.example>", subject: "Ref: req-bbbbbbbb", text: wantsId });
+    const workerFetch = checkpoint();
+    let isWorkerTurn = false;
+    const { post, syncReplies } = await start({
+      worker: true,
+      fetch: async () => {
+        if (!isWorkerTurn) return [reply()];
+        isWorkerTurn = false;
+        await workerFetch.wait();
+        mailbox = [forAlice, forBlake];
+        return mailbox;
+      },
+    });
+    await syncReplies(ALICE);
+    isWorkerTurn = true;
+    await post("/api/engine/jobs", { personId: ALICE, brokerId: "spokeo", jobType: "imap_sync" });
+    await workerFetch.reached;
+    expect((await syncReplies(ALICE, REPLY_ID)).status).toBe(200);
+    const answered = { states: ["done_claimed", "sent"], reviews: [["assigned", "req-aaaaaaaa"]] };
+    expect(await saved()).toEqual(answered);
+
+    const save = vi.spyOn(LocalEncryptedFileStore.prototype, "save");
+    workerFetch.release();
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect(save).not.toHaveBeenCalled();
+    expect(await saved()).toEqual(answered);
+  });
+
+  it("Spec 030 AC-7: a failed save changes nothing, so a retry cannot apply the reply twice", async () => {
+    const { syncReplies } = await start();
+    await syncReplies(ALICE);
+    const save = vi.spyOn(LocalEncryptedFileStore.prototype, "save").mockRejectedValueOnce(new Error("Synthetic save failure"));
+    expect((await syncReplies(ALICE, REPLY_ID)).status).toBe(500);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(await saved()).toEqual({ states: ["sent", "sent"], reviews: [["pending", undefined]] });
+
+    expect((await syncReplies(BLAKE, REPLY_ID)).status).toBe(200);
+    expect(await saved()).toEqual({ states: ["sent", "done_claimed"], reviews: [["assigned", "req-bbbbbbbb"]] });
+  });
+
+  it.each(["email-sync route", "MCP reply sync"])("Spec 030 AC-7: an answer given while the %s is saving is kept", async (caller) => {
+    const { post, syncReplies, syncRepliesOverMcp } = await start();
+    await syncReplies(ALICE);
+    mailbox = [reply({ messageId: "<other@spokeo.example>", subject: "Ref: req-bbbbbbbb" })];
+    const slowSave = checkpoint();
+    const originalSave = LocalEncryptedFileStore.prototype.save;
+    vi.spyOn(LocalEncryptedFileStore.prototype, "save").mockImplementationOnce(async function (this: LocalEncryptedFileStore, next) {
+      await slowSave.wait();
+      await originalSave.call(this, next);
+    });
+    const syncing = caller === "MCP reply sync" ? syncRepliesOverMcp() : syncReplies(BLAKE);
+    await slowSave.reached;
+    const dismissing = post(`/api/reply-reviews/${REPLY_ID}/dismiss`);
+    // Without the shared lock, the answer would be saved now and then overwritten.
+    await Promise.race([dismissing, new Promise((resolve) => setTimeout(resolve, 1_000))]);
+    slowSave.release();
+    await syncing;
+    expect((await dismissing).status).toBe(200);
+    expect(await saved()).toEqual({
+      states: ["sent", "done_claimed"],
+      reviews: [["dismissed", undefined], ["applied", "req-bbbbbbbb"]],
+    });
+  });
+
+  it("Spec 030 AC-7: an answer still finds the email after the broker's address changed", async () => {
+    const customId = "custom-spec030";
+    const broker = (complianceEmail: string) => ({
+      id: customId,
+      name: "Fixture Broker",
+      complianceEmail,
+      createdAt: "2026-12-01T12:00:00.000Z",
+      updatedAt: "2026-12-01T12:00:00.000Z",
+    });
+    const household = await store.load();
+    household.customBrokers = [broker("desk@broker.example")];
+    for (const person of household.people) {
+      const entry = person.brokerRunHistory.spokeo!;
+      person.brokerRunHistory = { [customId]: { ...entry, emailRequest: { ...entry.emailRequest!, replyAlias: "optout@example.com" } } };
+    }
+    await store.save(household);
+    mailbox = [reply({ to: "optout@example.com", from: "desk@broker.example" })];
+    const { post } = await start({ fetch: async (_config, query) => mailbox.filter((message) => isPossibleReply(message, query)) });
+    const path = `/api/people/${ALICE}/brokers/${customId}/email-sync`;
+    expect(await (await post(path)).json()).toMatchObject({ unclearRepliesCount: 1 });
+
+    const moved = await store.load();
+    moved.customBrokers = [broker("desk@new-broker.example")];
+    await store.save(moved);
+    expect(await (await post(path, { assignReplyId: REPLY_ID })).json()).toMatchObject({ assignment: "applied" });
   });
 
   it("Spec 030 AC-7: an unclear reply is one question, and choosing a request changes only that one", async () => {

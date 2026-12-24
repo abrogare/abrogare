@@ -15,8 +15,9 @@ import {
   resolveEmailTransportRuntimeConfig,
   type EffectiveSchedulerSettings,
 } from "../people/settings.js";
-import { recordPendingReplyReviews } from "../people/reply-review-commands.js";
+import { saveReplySync } from "../people/reply-review-commands.js";
 import type { PeopleStore } from "../people/store.js";
+import type { Household } from "../people/types.js";
 import { runScheduledChecks } from "./run-scheduled.js";
 import { DEFAULT_RECHECK_INTERVAL_DAYS } from "./scheduler.js";
 
@@ -439,10 +440,12 @@ export class InAppScheduler {
           const allAdapters = this.options.resolveAdapters([]);
           const resolveAdapterById = (id: string) =>
             allAdapters.find((a) => a.brokerId === id);
-          const attribution = buildReplyAttributionContext(
-            latestHousehold,
-            (id) => resolveBrokerTarget(id, latestHousehold, resolveAdapterById)?.complianceEmail,
-          );
+          const attributionFor = (current: Household) =>
+            buildReplyAttributionContext(
+              current,
+              (id) => resolveBrokerTarget(id, current, resolveAdapterById)?.complianceEmail,
+            );
+          let attribution = attributionFor(latestHousehold);
 
           for (const person of latestHousehold.people) {
             if (isCancelled() || !this.config.syncImapReplies) {
@@ -556,57 +559,23 @@ export class InAppScheduler {
                   });
                 }
 
-                if (synced.unclearReplies.length > 0) {
-                  const persistQuestions = async () => {
-                    if (isCancelled()) return;
-                    await recordPendingReplyReviews(ctx.store, synced.unclearReplies);
-                  };
-                  await (this.options.serializeSave
-                    ? this.options.serializeSave(persistQuestions)
-                    : persistQuestions());
-                }
-
-                if (synced.newRepliesCount > 0) {
-                  let persisted = false;
-                  const persistReply = async () => {
-                    if (isCancelled()) return;
-                    const fresh = await ctx.store.load();
-                    if (isCancelled()) return;
-                    if (isBrokerExcluded(fresh, brokerId)) return;
-                    const freshPerson = fresh.people.find((p) => p.id === person.id);
-                    if (!freshPerson) return;
-                    const freshEntry = freshPerson.brokerRunHistory?.[brokerId];
-                    const freshReq = freshEntry?.emailRequest;
-                    // Guard against stale overwrites: only persist if the request ref & timestamp still match.
-                    if (
-                      !freshReq ||
-                      freshReq.ref !== existingRequest.ref ||
-                      freshReq.lastUpdatedAt !== existingRequest.lastUpdatedAt
-                    ) {
-                      return;
-                    }
-                    freshPerson.brokerRunHistory = {
-                      ...freshPerson.brokerRunHistory,
-                      [brokerId]: {
-                        ...freshEntry,
-                        lastRunAt: freshEntry?.lastRunAt ?? synced.updatedRequest.lastUpdatedAt,
-                        lastStatus: freshEntry?.lastStatus ?? "no_match_found",
-                        emailRequest: synced.updatedRequest,
-                      },
-                    };
-                    await ctx.store.save(fresh);
-                    persisted = true;
-                  };
-
-                  if (this.options.serializeSave) {
-                    await this.options.serializeSave(persistReply);
-                  } else {
-                    await persistReply();
-                  }
-                  if (persisted) {
-                    imapUpdatedCount++;
-                  }
-                }
+                const persist = async () => {
+                  if (isCancelled()) return null;
+                  return saveReplySync(ctx.store, {
+                    personId: person.id,
+                    brokerId,
+                    basedOn: existingRequest,
+                    synced,
+                    now: nowFn(),
+                    mayChangeRequest: (fresh) => !isCancelled() && !isBrokerExcluded(fresh, brokerId),
+                    keepRunStatus: true,
+                  });
+                };
+                const saved = await (this.options.serializeSave
+                  ? this.options.serializeSave(persist)
+                  : persist());
+                if (saved?.household) attribution = attributionFor(saved.household);
+                if (saved?.requestSaved) imapUpdatedCount++;
               } catch {
                 if (isCancelled()) {
                   return this.makeSummary(reason, startedAt, nowFn().toISOString(), "aborted", {

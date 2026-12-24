@@ -356,7 +356,18 @@ export async function saveBrokerEmailRequest(
   brokerId: string,
   emailRequest: BrokerEmailRequest,
 ): Promise<PersonRecord> {
-  const household = await store.load();
+  const household = withBrokerEmailRequest(await store.load(), personId, brokerId, emailRequest);
+  await store.save(household);
+  return household.people.find((p) => p.id === personId)!;
+}
+
+/** The household with this email request on the person's broker entry. Does not save. */
+export function withBrokerEmailRequest(
+  household: Household,
+  personId: string,
+  brokerId: string,
+  emailRequest: BrokerEmailRequest,
+): Household {
   const existing = household.people.find((p) => p.id === personId);
   if (!existing) {
     throw new Error(`Person not found: ${personId}`);
@@ -386,9 +397,7 @@ export async function saveBrokerEmailRequest(
     },
   };
 
-  const people = household.people.map((p) => (p.id === personId ? updated : p));
-  await store.save({ ...household, people });
-  return updated;
+  return { ...household, people: household.people.map((p) => (p.id === personId ? updated : p)) };
 }
 
 export interface DismissCandidateInput {

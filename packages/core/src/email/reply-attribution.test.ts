@@ -3,9 +3,10 @@ import type { BrokerEmailRequest, Household, PersonRecord } from "../people/type
 import { buildBrokerAliasAddress, type EmailAliasStrategy } from "./aliases.js";
 import { syncBrokerRepliesViaImap, type ResolvedEmailTransportConfig } from "./email-service.js";
 import type { FetchedImapReply } from "./imap-transport.js";
-import { answerReplyReview, mergeReplyReviews, recordPendingReplyReviews } from "../people/reply-review-commands.js";
+import { dismissReplyReview, saveReplySync } from "../people/reply-review-commands.js";
 import type { PeopleStore } from "../people/store.js";
 import { buildHouseholdDashboard } from "../dashboard/summary.js";
+import { mergeHouseholds } from "../sync/e2ee-envelope.js";
 import { attributeReply, buildReplyAttributionContext, replyReviewId } from "./reply-attribution.js";
 
 const ALICE = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -54,6 +55,7 @@ function person(id: string, firstName: string, requests: Record<string, BrokerEm
     id,
     firstName,
     lastName: "Example",
+    formerNames: [],
     emails: [`${firstName.toLowerCase()}@example.com`],
     phones: [],
     addresses: [{ street: "1 Test St", city: "Seattle", state: "WA", zip: "98101", country: "US" }],
@@ -103,16 +105,17 @@ async function sync(
   personId: string,
   brokerId: string,
   replies: FetchedImapReply[],
-  options: { strategy?: EmailAliasStrategy; assignReplyId?: string } = {},
+  options: { strategy?: EmailAliasStrategy; assignReplyId?: string; now?: Date; mailbox?: string } = {},
 ) {
+  const base = transport(options.strategy ?? "plus_subaddress");
   return syncBrokerRepliesViaImap({
-    transport: transport(options.strategy ?? "plus_subaddress"),
+    transport: options.mailbox ? { ...base, fromAddress: options.mailbox } : base,
     brokerComplianceEmail: COMPLIANCE_EMAIL[brokerId]!,
     existingRequest: requestOf(h, personId, brokerId),
     personId,
     brokerId,
     attribution: buildReplyAttributionContext(h, (id) => COMPLIANCE_EMAIL[id]),
-    now: NOW,
+    now: options.now ?? NOW,
     fetchFn: async () => replies,
     ...(options.assignReplyId ? { assignReplyId: options.assignReplyId } : {}),
   });
@@ -193,6 +196,32 @@ describe("reply attribution (Spec 030)", () => {
     entry.emailRequest = { ...entry.emailRequest!, ...change };
   }
 
+  /** One full mailbox check: read the vault, fetch, decide, and save. */
+  async function syncAndSave(
+    store: ReturnType<typeof memoryStore>,
+    personId: string,
+    replies: FetchedImapReply[],
+    options: { assignReplyId?: string; now?: Date } = {},
+  ) {
+    const h = store.current();
+    const synced = await sync(h, personId, "spokeo", replies, options);
+    await saveReplySync(store, {
+      personId,
+      brokerId: "spokeo",
+      basedOn: requestOf(h, personId, "spokeo"),
+      synced,
+      now: options.now ?? NOW,
+      ...(options.assignReplyId ? { assignReplyId: options.assignReplyId } : {}),
+    });
+    return synced;
+  }
+
+  function spokeoStates(h: Household) {
+    return h.people.map((p) => p.brokerRunHistory.spokeo!.emailRequest!.state);
+  }
+
+  const WANTS_ID = "We could not verify you. Send a government-issued photo ID.";
+
   it("Spec 030 AC-1: an email thread alone names the request, in any header form", () => {
     const h = household();
     // A mail provider can replace the Message-ID, so it may not contain the reference.
@@ -257,6 +286,28 @@ describe("reply attribution (Spec 030)", () => {
     expect(attribute(h, reply({ from: "news@shop.example", to: "my-spokeo@example.com" }))).toBeNull();
   });
 
+  it("Spec 030 AC-4: the user's own mailbox is shared even when only one request exists", async () => {
+    const h = household("none");
+    h.people = [person(ALICE, "Alice", { spokeo: request("req-aaaaaaaa", "spokeo", "none", { replyAlias: "my-spokeo@example.com" }) })];
+    const newsletter = reply({ from: "news@shop.example", to: "my-spokeo@example.com" });
+    const synced = await sync(h, ALICE, "spokeo", [newsletter], { strategy: "none", mailbox: "My-Spokeo@example.com" });
+    expect([synced.updatedRequest.state, synced.unclearReplies]).toEqual(["sent", []]);
+  });
+
+  it("Spec 030 AC-4: a broker-specific address in a display name does not count", () => {
+    const h = household();
+    h.people = [h.people[0]!];
+    const from = "news@shop.example";
+    for (const name of [
+      "optout+spokeo@example.com",
+      "Me, optout+spokeo@example.com, again",
+      "<optout+spokeo@example.com>",
+    ]) {
+      expect(attribute(h, reply({ from, to: `"${name}" <optout@example.com>` })), name).toBeNull();
+    }
+    expect(attribute(h, reply({ from, to: "Someone <x@example.com>, Me <optout+spokeo@example.com>" }))).toBe("req-aaaaaaaa");
+  });
+
   it("Spec 030 AC-4: look-alike addresses and domains do not count", () => {
     const h = household();
     h.people = [h.people[0]!];
@@ -306,18 +357,73 @@ describe("reply attribution (Spec 030)", () => {
 
   it("Spec 030 AC-5: a saved question or answer holds after a request closes or its member is removed", async () => {
     const store = memoryStore(household());
-    const first = await sync(store.current(), ALICE, "spokeo", [reply()]);
-    expect(await recordPendingReplyReviews(store, first.unclearReplies)).toBe(1);
-    expect(await recordPendingReplyReviews(store, first.unclearReplies)).toBe(0);
+    await syncAndSave(store, ALICE, [reply()]);
+    await syncAndSave(store, BLAKE, [reply()]);
+    expect(store.current().replyReviews).toHaveLength(1);
 
-    const withoutAlice = store.current();
+    const withoutAlice = structuredClone(store.current());
     withoutAlice.people = withoutAlice.people.filter((p) => p.id === BLAKE);
     const blake = await sync(withoutAlice, BLAKE, "spokeo", [reply()]);
     expect([blake.updatedRequest.state, blake.unclearReplies]).toEqual(["sent", []]);
 
-    await answerReplyReview(store, replyReviewId(reply()), "dismissed", NOW);
+    await dismissReplyReview(store, replyReviewId(reply()), NOW);
     expect(attribute(store.current(), reply())).toBeNull();
-    await expect(answerReplyReview(store, replyReviewId(reply()), "dismissed", NOW)).rejects.toThrow("already answered");
+    await expect(dismissReplyReview(store, replyReviewId(reply()), NOW)).rejects.toThrow("already answered");
+  });
+
+  it("Spec 030 AC-5: an applied reply never moves to another request, even after its member is removed", async () => {
+    const h = household();
+    setRequest(h, BLAKE, "spokeo", { sentAt: "2026-12-10T18:00:00.000Z" });
+    h.people = h.people.filter((p) => p.id === ALICE);
+    const store = memoryStore(h);
+    await syncAndSave(store, ALICE, [reply()]);
+    expect(spokeoStates(store.current())).toEqual(["done_claimed"]);
+
+    const blake = person(BLAKE, "Blake", {
+      spokeo: request("req-bbbbbbbb", "spokeo", "plus_subaddress", { sentAt: "2026-12-10T18:00:00.000Z" }),
+    });
+    await store.save({ ...store.current(), people: [blake] });
+    await syncAndSave(store, BLAKE, [reply()]);
+    expect(spokeoStates(store.current())).toEqual(["sent"]);
+  });
+
+  it("Spec 030 AC-5: an answer is kept while the email can still be found, then dropped", async () => {
+    const store = memoryStore(household());
+    await syncAndSave(store, ALICE, [reply()]);
+    await dismissReplyReview(store, replyReviewId(reply()), NOW);
+
+    // Both requests are replaced, and an unrelated reply triggers a save.
+    const replaced = structuredClone(store.current());
+    setRequest(replaced, ALICE, "spokeo", { ref: "req-eeeeeeee", sentAt: NOW.toISOString() });
+    setRequest(replaced, BLAKE, "spokeo", { ref: "req-ffffffff", sentAt: NOW.toISOString() });
+    setRequest(replaced, ALICE, "acxiom", { sentAt: NOW.toISOString() });
+    await store.save(replaced);
+    const unrelated = (n: number, ref: string) => reply({ messageId: `<later-${n}@spokeo.example>`, subject: `Ref: ${ref}` });
+    await syncAndSave(store, ALICE, [unrelated(1, "req-eeeeeeee")]);
+    expect(attribute(store.current(), reply())).toBeNull();
+    await syncAndSave(store, BLAKE, [reply()]);
+    expect(spokeoStates(store.current())[1]).toBe("sent");
+
+    // A mailbox check starts one day before the oldest request, so months later it cannot return.
+    const muchLater = new Date("2027-03-01T12:00:00.000Z");
+    const resent = structuredClone(store.current());
+    for (const [id, brokerId] of OPEN_REQUESTS) setRequest(resent, id, brokerId, { sentAt: muchLater.toISOString() });
+    await store.save(resent);
+    await syncAndSave(store, BLAKE, [unrelated(2, "req-ffffffff")], { now: muchLater });
+    expect(store.current().replyReviews!.map((review) => review.createdAt)).toEqual([muchLater.toISOString()]);
+  });
+
+  it("Spec 030 AC-5: a result based on an outdated request is not saved", async () => {
+    const store = memoryStore(household());
+    const before = store.current();
+    const synced = await sync(before, ALICE, "spokeo", [reply({ subject: "Ref: req-aaaaaaaa", text: WANTS_ID })]);
+    const changed = structuredClone(before);
+    setRequest(changed, ALICE, "spokeo", { state: "done_claimed" });
+    await store.save(changed);
+
+    const input = { personId: ALICE, brokerId: "spokeo", basedOn: requestOf(before, ALICE, "spokeo"), synced, now: NOW };
+    expect((await saveReplySync(store, input)).requestSaved).toBe(false);
+    expect(store.current()).toEqual(changed);
   });
 
   it("Spec 030 AC-7: a chosen reply changes only the chosen request, and a missing one changes nothing", async () => {
@@ -342,13 +448,30 @@ describe("reply attribution (Spec 030)", () => {
     expect([done.assignment, done.updatedRequest.state]).toEqual(["recorded", "no_record"]);
   });
 
+  it("Spec 030 AC-8: an older reply never undoes a newer one, even once the newer email is gone", async () => {
+    const store = memoryStore(household());
+    await syncAndSave(store, BLAKE, [reply()]);
+    const newer = reply({ messageId: "<newer@spokeo.example>", subject: "Ref: req-bbbbbbbb", date: "Fri, 11 Dec 2026 12:00:00 +0000", text: WANTS_ID });
+    const older = reply({ messageId: "<older@spokeo.example>", subject: "Ref: req-bbbbbbbb", date: "Wed, 09 Dec 2026 12:00:00 +0000" });
+    await syncAndSave(store, BLAKE, [newer, older]);
+    expect(spokeoStates(store.current())).toEqual(["sent", "wants_id"]);
+
+    for (const mailbox of [[newer, older], [older]]) {
+      await syncAndSave(store, BLAKE, mailbox);
+      expect(spokeoStates(store.current())).toEqual(["sent", "wants_id"]);
+    }
+    const chosen = await syncAndSave(store, BLAKE, [reply()], { assignReplyId: replyReviewId(reply()) });
+    expect(chosen.assignment).toBe("recorded");
+    expect(spokeoStates(store.current())).toEqual(["sent", "wants_id"]);
+  });
+
   it("Spec 030 AC-7: Needs You shows one question with every possible request until it is moot", async () => {
     const store = memoryStore(household());
-    await recordPendingReplyReviews(store, (await sync(store.current(), ALICE, "spokeo", [reply()])).unclearReplies);
+    await syncAndSave(store, ALICE, [reply()]);
     const questions = (h: Household) =>
       buildHouseholdDashboard(h, { now: NOW }).needsYou.filter((item) => item.category === "reply_assignment");
 
-    const h = store.current();
+    const h = structuredClone(store.current());
     expect(questions(h)).toHaveLength(1);
     expect(questions(h)[0]).toMatchObject({ actionKind: "assign_reply", replyId: replyReviewId(reply()) });
     expect(questions(h)[0]!.replyChoices!.map((c) => [c.personName, c.brokerId])).toEqual([["Alice Example", "spokeo"], ["Blake Example", "spokeo"]]);
@@ -359,12 +482,70 @@ describe("reply attribution (Spec 030)", () => {
     expect(questions(h)).toEqual([]);
   });
 
-  it("Spec 030 AC-5: device sync keeps an answer over an open question", async () => {
-    const [pending] = (await sync(household(), ALICE, "spokeo", [reply()])).unclearReplies;
-    const answered = { ...pending!, status: "dismissed" as const, resolvedAt: NOW.toISOString() };
-    expect(mergeReplyReviews([pending!], [answered])).toEqual([answered]);
-    expect(mergeReplyReviews([answered], [pending!])).toEqual([answered]);
-    expect(mergeReplyReviews(undefined, undefined)).toBeUndefined();
+  it("Spec 030 AC-5: a question whose requests were all replaced is hidden, and its reply reaches no new request", async () => {
+    const store = memoryStore(household());
+    await syncAndSave(store, ALICE, [reply()]);
+    const replaced = structuredClone(store.current());
+    setRequest(replaced, ALICE, "spokeo", { ref: "req-eeeeeeee" });
+    setRequest(replaced, BLAKE, "spokeo", { ref: "req-ffffffff" });
+    await store.save(replaced);
+
+    const { needsYou } = buildHouseholdDashboard(store.current(), { now: NOW });
+    expect(needsYou.filter((item) => item.category === "reply_assignment")).toEqual([]);
+    await syncAndSave(store, ALICE, [reply()]);
+    await syncAndSave(store, BLAKE, [reply()]);
+    expect(store.current()).toEqual(replaced);
+  });
+
+  describe("device sync", () => {
+    async function twoDevices() {
+      const store = memoryStore(household());
+      await syncAndSave(store, ALICE, [reply()]);
+      return [memoryStore(store.current()), memoryStore(store.current())] as const;
+    }
+    const assignReplyId = replyReviewId(reply());
+
+    it("Spec 030 AC-10: an answer and its request change win together over an open question", async () => {
+      const [phone, laptop] = await twoDevices();
+      await syncAndSave(phone, BLAKE, [reply()], { assignReplyId });
+      // A later broker run on the other device must not bring the old request back.
+      const stale = structuredClone(laptop.current());
+      stale.people[1]!.brokerRunHistory.spokeo!.lastRunAt = "2026-12-20T12:00:00.000Z";
+      for (const merged of [mergeHouseholds(phone.current(), stale), mergeHouseholds(stale, phone.current())]) {
+        expect(spokeoStates(merged)).toEqual(["sent", "done_claimed"]);
+        expect(merged.replyReviews!.map((r) => [r.status, r.assignedRef])).toEqual([["assigned", "req-bbbbbbbb"]]);
+      }
+    });
+
+    it("Spec 030 AC-10: different answers on two devices undo both changes and ask again", async () => {
+      const [phone, laptop] = await twoDevices();
+      await syncAndSave(phone, ALICE, [reply()], { assignReplyId });
+      await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
+      for (const merged of [
+        mergeHouseholds(phone.current(), laptop.current()),
+        mergeHouseholds(laptop.current(), phone.current()),
+      ]) {
+        expect(spokeoStates(merged)).toEqual(["sent", "sent"]);
+        expect(merged.replyReviews!.map((r) => [r.status, r.assignedRef])).toEqual([["pending", undefined]]);
+        // The question works again, and the same email can still be applied.
+        const store = memoryStore(merged);
+        await syncAndSave(store, BLAKE, [reply()], { assignReplyId });
+        expect(spokeoStates(store.current())).toEqual(["sent", "done_claimed"]);
+      }
+    });
+
+    it("Spec 030 AC-10: undoing a conflict keeps a later change that came from another reply", async () => {
+      const [phone, laptop] = await twoDevices();
+      await syncAndSave(phone, ALICE, [reply()], { assignReplyId });
+      const later = structuredClone(phone.current());
+      setRequest(later, ALICE, "spokeo", { state: "no_record", lastUpdatedAt: "2026-12-13T12:00:00.000Z" });
+      await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
+      expect(spokeoStates(mergeHouseholds(later, laptop.current()))).toEqual(["no_record", "sent"]);
+    });
+
+    it("Spec 030 AC-10: a vault without reply records merges unchanged", () => {
+      expect(mergeHouseholds(household(), household()).replyReviews).toBeUndefined();
+    });
   });
 
   it("Spec 030 AC-9: replies without a Message-ID get separate one-way ids", () => {

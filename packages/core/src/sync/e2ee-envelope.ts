@@ -222,9 +222,15 @@ function mergePersonRecords(local: PersonRecord, remote: PersonRecord): PersonRe
   const mergedHistory: PersonRecord["brokerRunHistory"] = { ...local.brokerRunHistory };
   for (const [brokerId, remoteEntry] of Object.entries(remote.brokerRunHistory)) {
     const localEntry = mergedHistory[brokerId];
-    if (!localEntry || compareIsoDesc(remoteEntry.lastRunAt, localEntry.lastRunAt) >= 0) {
-      mergedHistory[brokerId] = remoteEntry;
-    }
+    const winner =
+      !localEntry || compareIsoDesc(remoteEntry.lastRunAt, localEntry.lastRunAt) >= 0 ? remoteEntry : localEntry;
+    const other = winner === remoteEntry ? localEntry : remoteEntry;
+    // A reply changes the request without a new broker run, so the run date cannot tell which copy is newer.
+    const hasNewerRequest =
+      other?.emailRequest !== undefined &&
+      other.emailRequest.ref === winner.emailRequest?.ref &&
+      compareIsoDesc(other.emailRequest.lastUpdatedAt, winner.emailRequest.lastUpdatedAt) > 0;
+    mergedHistory[brokerId] = hasNewerRequest ? { ...winner, emailRequest: other.emailRequest } : winner;
   }
 
   const dismissedMap = new Map<string, PersonRecord["dismissedCandidates"][number]>();
@@ -325,17 +331,17 @@ export function mergeHouseholds(local: Household, remote: Household): Household 
       ? remote.lastBackupAt
       : local.lastBackupAt;
 
-  return HouseholdSchema.parse({
+  const merged: Household = {
     people: [...peopleMap.values()],
     relationships,
     settings: local.settings ?? remote.settings,
     customBrokers: customMap.size > 0 ? [...customMap.values()] : undefined,
     excludedBrokers: exclusionMap.size > 0 ? [...exclusionMap.values()] : undefined,
-    replyReviews: mergeReplyReviews(local.replyReviews, remote.replyReviews),
     tierBCatalogOverride: local.tierBCatalogOverride ?? remote.tierBCatalogOverride,
     privacyShieldProgress: Object.keys(shieldMap).length > 0 ? shieldMap : undefined,
     lastBackupAt,
     proofKey: local.proofKey ?? remote.proofKey,
     engineDbKey: local.engineDbKey ?? remote.engineDbKey,
-  });
+  };
+  return HouseholdSchema.parse(mergeReplyReviews(merged, local, remote));
 }

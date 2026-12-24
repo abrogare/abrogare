@@ -106,20 +106,52 @@ describe("reply sync callers use reply attribution (Spec 030)", () => {
 
   async function saved() {
     const household = await store.load();
+    const reviews = household.replyReviews ?? [];
     return {
       states: household.people.map((p) => p.brokerRunHistory.spokeo!.emailRequest!.state),
-      questions: (household.replyReviews ?? []).map((review) => review.candidates.map((c) => c.ref)),
+      questions: reviews.filter((r) => r.status === "pending").map((r) => r.candidates.map((c) => c.ref)),
+      applied: reviews.filter((r) => r.status === "applied").map((r) => r.assignedRef),
     };
   }
 
-  async function runScheduler(replies: FetchedImapReply[]) {
+  type Mailbox = FetchedImapReply[] | (() => FetchedImapReply[]);
+  const read = (mailbox: Mailbox) => (typeof mailbox === "function" ? mailbox() : mailbox);
+
+  /** Fails on any vault write made outside the lock, and counts the writes. */
+  function lockedStore() {
+    const inner = store;
+    let isLocked = false;
+    let writes = 0;
+    store = {
+      ...inner,
+      save: async (next) => {
+        expect(isLocked).toBe(true);
+        writes += 1;
+        await inner.save(next);
+      },
+    };
+    const serializeSave = async <T>(fn: () => Promise<T>): Promise<T> => {
+      isLocked = true;
+      try {
+        return await fn();
+      } finally {
+        isLocked = false;
+      }
+    };
+    return { serializeSave, writes: () => writes };
+  }
+
+  type SerializeSave = ReturnType<typeof lockedStore>["serializeSave"];
+
+  async function runScheduler(mailbox: Mailbox, serializeSave?: SerializeSave) {
     const scheduler = new InAppScheduler({
       getContext: () => ({ store, logPath: join(dir, "runs.jsonl") }),
       isRunBusy: () => false,
       resolveAdapters: () => [SPOKEO],
       withBrowserPage: async (fn) => fn({} as Page),
       throttler: new BrokerThrottler({ minDelayMs: 0, jitterMs: 0 }),
-      fetchImapRepliesFn: async () => replies,
+      fetchImapRepliesFn: async () => read(mailbox),
+      ...(serializeSave ? { serializeSave } : {}),
       now: () => new Date(NOW),
     });
     scheduler.configure({
@@ -140,11 +172,12 @@ describe("reply sync callers use reply attribution (Spec 030)", () => {
     expect(tick.outcome).toBe("completed");
   }
 
-  async function runMcp(replies: FetchedImapReply[]) {
+  async function runMcp(mailbox: Mailbox, serializeSave?: SerializeSave) {
     const server = createAbrogareMcpServer({
       getUnlockedContext: () => ({ store, logPath: join(dir, "runs.jsonl") }),
       getAdapter: (id) => (id === "spokeo" ? SPOKEO : undefined),
-      fetchImapRepliesFn: async () => replies,
+      fetchImapRepliesFn: async () => read(mailbox),
+      ...(serializeSave ? { serializeSave } : {}),
       now: () => new Date(NOW),
     });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -160,23 +193,49 @@ describe("reply sync callers use reply attribution (Spec 030)", () => {
     }
   }
 
-  it.each([
+  const CALLERS = [
     ["in-app scheduler", runScheduler],
     ["MCP reply sync", runMcp],
-  ])("Spec 030 AC-6: the %s changes only the request a reply names, and asks when it is unclear", async (_name, run) => {
+  ] as const;
+
+  it.each(CALLERS)("Spec 030 AC-6: the %s changes only the request a reply names, and asks when it is unclear", async (_name, run) => {
+    const questions = [["req-aaaaaaaa", "req-bbbbbbbb"]];
     await run([reply()]);
-    expect(await saved()).toEqual({ states: ["sent", "sent"], questions: [["req-aaaaaaaa", "req-bbbbbbbb"]] });
+    expect(await saved()).toEqual({ states: ["sent", "sent"], questions, applied: [] });
     await run([ABOUT_BLAKE]);
     expect((await saved()).states).toEqual(["sent", "sent"]);
     await run([{ ...ABOUT_BLAKE, messageId: "<reply-2@spokeo.example>" }]);
-    expect(await saved()).toEqual({ states: ["sent", "done_claimed"], questions: [["req-aaaaaaaa", "req-bbbbbbbb"]] });
+    expect(await saved()).toEqual({ states: ["sent", "done_claimed"], questions, applied: ["req-bbbbbbbb"] });
+  });
+
+  it.each(CALLERS)("Spec 030 AC-6: the %s sees a request that closed earlier in the same pass", async (_name, run) => {
+    // Alice's request closes on the first fetch, so mail sent days later can only be about Blake's.
+    const aboutAlice = reply({ messageId: "<early@spokeo.example>", subject: "Ref: req-aaaaaaaa" });
+    const later = reply({ messageId: "<later@spokeo.example>", date: "Tue, 15 Dec 2026 12:00:00 +0000" });
+    let fetches = 0;
+    await run(() => (++fetches === 1 ? [aboutAlice] : [later, aboutAlice]));
+    expect(await saved()).toEqual({
+      states: ["done_claimed", "done_claimed"],
+      questions: [],
+      applied: ["req-aaaaaaaa", "req-bbbbbbbb"],
+    });
+  });
+
+  it.each(CALLERS)("Spec 030 AC-5: the %s saves a request and its reply record in one locked write", async (_name, run) => {
+    const lock = lockedStore();
+    await run([ABOUT_BLAKE], lock.serializeSave);
+    expect(await saved()).toEqual({ states: ["sent", "done_claimed"], questions: [], applied: ["req-bbbbbbbb"] });
+    expect(lock.writes()).toBe(1);
   });
 
   it("Spec 030 AC-9: MCP output reports only how many replies are unclear", async () => {
-    const text = await runMcp([reply()]);
-    expect(JSON.parse(text)).toMatchObject({ checkedRequests: 2, updatedCount: 0, unclearRepliesCount: 1, updates: [] });
-    for (const hidden of ["Alice", "Blake", "spokeo.com", "example.com", ALICE, BLAKE, "reply-"]) {
-      expect(text).not.toContain(hidden);
-    }
+    const text = await runMcp([reply({ subject: "Synthetic subject", text: "Synthetic body" })]);
+    expect(JSON.parse(text)).toEqual({
+      syncedAt: NOW,
+      checkedRequests: 2,
+      updatedCount: 0,
+      unclearRepliesCount: 1,
+      updates: [],
+    });
   });
 });

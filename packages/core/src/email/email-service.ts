@@ -192,10 +192,27 @@ export interface SyncBrokerRepliesInput {
   fetchFn?: (config: ImapTransportConfig, query: ImapReplyQuery) => Promise<FetchedImapReply[]>;
 }
 
+/** What is saved about a reply. Never its text, subject, or full address. */
+export type ReplyDescription = Pick<ReplyReview, "id" | "senderDomain" | "receivedAt">;
+
+function describeReply(reply: FetchedImapReply): ReplyDescription {
+  const senderDomain = replySenderDomain(reply);
+  const receivedMs = replyTimeMs(reply);
+  return {
+    id: replyReviewId(reply),
+    ...(senderDomain ? { senderDomain } : {}),
+    ...(receivedMs !== undefined ? { receivedAt: new Date(receivedMs).toISOString() } : {}),
+  };
+}
+
 export interface SyncBrokerRepliesOutput {
   /** Replies found that are about this request. */
   fetchedCount: number;
   newRepliesCount: number;
+  /** Replies about this request that have no saved record yet, including ones that change nothing. */
+  newlyMatched: ReplyDescription[];
+  /** The reply behind `updatedRequest`, if one was applied. */
+  appliedReplyId?: string;
   /** New replies that could be about this request or another one. The user has to choose. */
   unclearReplies: ReplyReview[];
   /**
@@ -234,14 +251,10 @@ function selectRepliesForRequest(
     if (result.kind === "request" && isThisRequest(result.request)) {
       fetched.push(reply);
     } else if (result.kind === "unclear" && result.candidates.some(isThisRequest)) {
-      const senderDomain = replySenderDomain(reply);
-      const receivedMs = replyTimeMs(reply);
       unclearReplies.push({
-        id,
+        ...describeReply(reply),
         status: "pending",
         candidates: result.candidates,
-        ...(senderDomain ? { senderDomain } : {}),
-        ...(receivedMs !== undefined ? { receivedAt: new Date(receivedMs).toISOString() } : {}),
         createdAt: (input.now ?? new Date()).toISOString(),
       });
     }
@@ -250,9 +263,37 @@ function selectRepliesForRequest(
 }
 
 /**
+ * Keeps the replies that arrived after the last one already handled for this
+ * request, newest first. An older reply must not undo what a newer one said.
+ */
+function repliesAfterLastHandled(
+  fetched: readonly FetchedImapReply[],
+  request: BrokerEmailRequest,
+  reviews: readonly ReplyReview[],
+): readonly FetchedImapReply[] {
+  const handled = reviews.filter((review) => review.assignedRef === request.ref);
+  const handledIds = new Set(handled.map((review) => review.id));
+  const lastHandled = fetched.findIndex(
+    (reply) =>
+      handledIds.has(replyReviewId(reply)) ||
+      (reply.messageId !== undefined && reply.messageId === request.lastReplyMessageId),
+  );
+  // Mailbox order is more reliable than the sender's clock, so dates only count
+  // once the handled replies are gone from the mailbox.
+  if (lastHandled !== -1) return fetched.slice(0, lastHandled);
+  const lastHandledMs = Math.max(
+    ...handled.map((review) =>
+      Math.min(Date.parse(review.receivedAt ?? review.createdAt), Date.parse(review.createdAt)),
+    ),
+  );
+  return fetched.filter((reply) => (replyTimeMs(reply) ?? Number.POSITIVE_INFINITY) >= lastHandledMs);
+}
+
+/**
  * Polls IMAPS read-only for replies about an existing broker email request,
- * leaves replies about any other request alone, deduplicates already-classified messages via `lastReplyMessageId`, and runs
- * the newest unseen reply through `classifyBrokerReply()`.
+ * leaves replies about any other request alone, skips replies already handled,
+ * and runs the newest remaining one through `classifyBrokerReply()`. Save the
+ * result with `saveReplySync()`.
  */
 export async function syncBrokerRepliesViaImap(
   input: SyncBrokerRepliesInput,
@@ -267,28 +308,46 @@ export async function syncBrokerRepliesViaImap(
     : new Date(Date.now() - 60 * 86_400_000);
 
   const fetcher = input.fetchFn ?? fetchBrokerRepliesViaImap;
+  const { fromAddress, imap } = input.transport;
+  const attribution = {
+    ...input.attribution,
+    ownAddresses: [fromAddress, imap.username].filter((address) => address !== undefined),
+  };
+  const question = input.assignReplyId
+    ? attribution.reviews.find((review) => review.id === input.assignReplyId)
+    : undefined;
   const candidates = await fetcher(input.transport.imap, {
     // Searching for the shared mailbox address would return the whole inbox.
-    replyAlias: brokerSpecificAlias(input.existingRequest, input.brokerId, input.attribution.requests),
+    replyAlias: brokerSpecificAlias(input.existingRequest, input.brokerId, attribution),
     referenceId: input.existingRequest.ref,
     sentMessageId: input.existingRequest.messageId,
-    brokerDomain: extractEmailDomain(input.brokerComplianceEmail),
+    // The broker's address may have changed since the question was asked.
+    brokerDomain: question?.senderDomain ?? extractEmailDomain(input.brokerComplianceEmail),
     sinceDate,
+    // The email arrived before the question was saved, so newer mail must not crowd it out.
+    ...(question
+      ? { beforeDate: new Date(Date.parse(question.createdAt) + 2 * 86_400_000), maxMessages: 30 }
+      : {}),
     signal: input.signal,
   });
 
-  const { fetched, unclearReplies } = selectRepliesForRequest(candidates, input);
+  const { fetched, unclearReplies } = selectRepliesForRequest(candidates, { ...input, attribution });
+  const unseen = repliesAfterLastHandled(fetched, input.existingRequest, attribution.reviews);
+  const recordedIds = new Set(attribution.reviews.map((review) => review.id));
+  // An answer settles one reply. The next mailbox check handles the others.
+  const newlyMatched = input.assignReplyId
+    ? []
+    : fetched.map(describeReply).filter((reply) => !recordedIds.has(reply.id));
 
   if (input.assignReplyId) {
     const chosen = fetched.findIndex((msg) => replyReviewId(msg) === input.assignReplyId);
     const appliesNow =
-      chosen === 0 &&
-      !isEmailRequestDone(input.existingRequest) &&
-      (!fetched[0]!.messageId || fetched[0]!.messageId !== input.existingRequest.lastReplyMessageId);
+      chosen === 0 && unseen[0] === fetched[0] && !isEmailRequestDone(input.existingRequest);
     if (!appliesNow) {
       return {
         fetchedCount: fetched.length,
         newRepliesCount: 0,
+        newlyMatched,
         unclearReplies,
         assignment: chosen === -1 ? "not_found" : "recorded",
         updatedRequest: input.existingRequest,
@@ -296,24 +355,11 @@ export async function syncBrokerRepliesViaImap(
     }
   }
 
-  if (fetched.length === 0) {
-    return {
-      fetchedCount: 0,
-      newRepliesCount: 0,
-      unclearReplies,
-      updatedRequest: input.existingRequest,
-    };
-  }
-
-  const unseen = input.assignReplyId
-    ? fetched.slice(0, 1)
-    : fetched.filter(
-        (msg) => !input.existingRequest.lastReplyMessageId || msg.messageId !== input.existingRequest.lastReplyMessageId,
-      );
   if (unseen.length === 0) {
     return {
       fetchedCount: fetched.length,
       newRepliesCount: 0,
+      newlyMatched,
       unclearReplies,
       latestMessageId: fetched[0]?.messageId,
       latestDate: fetched[0]?.date,
@@ -392,7 +438,9 @@ export async function syncBrokerRepliesViaImap(
 
   return {
     fetchedCount: fetched.length,
-    newRepliesCount: unseen.length,
+    newRepliesCount: input.assignReplyId ? 1 : unseen.length,
+    newlyMatched,
+    appliedReplyId: replyReviewId(newest),
     unclearReplies,
     ...(input.assignReplyId ? { assignment: "applied" as const } : {}),
     latestMessageId: newest.messageId,

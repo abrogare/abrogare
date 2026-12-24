@@ -474,14 +474,25 @@ export const ReplyReviewCandidateSchema = z.object({
 export type ReplyReviewCandidate = z.infer<typeof ReplyReviewCandidateSchema>;
 
 /**
- * A broker reply that could be about more than one request, and the user's
- * answer. Holds no message text, subject, or address.
+ * What was decided about one broker reply: applied to the only request it fits,
+ * waiting for the user, or answered by the user. It outlives the request, so the
+ * same email can never change a second one. Holds no message text, subject, or
+ * address.
  */
 export const ReplyReviewSchema = z.object({
   id: z.string().regex(/^reply-[0-9a-f]{32}$/),
-  status: z.enum(["pending", "assigned", "dismissed"]),
+  status: z.enum(["pending", "applied", "assigned", "dismissed"]),
   candidates: z.array(ReplyReviewCandidateSchema).min(1),
+  /** The request the reply belongs to, once applied or assigned. */
   assignedRef: z.string().regex(/^req-[0-9a-f]{8}$/).optional(),
+  /** The request before this reply changed it, so a device-sync conflict can be undone. */
+  before: z
+    .object({
+      state: EmailRequestStateSchema,
+      refusalCount: z.number().int().nonnegative(),
+      lastUpdatedAt: z.string().datetime(),
+    })
+    .optional(),
   senderDomain: z.string().max(253).optional(),
   receivedAt: z.string().datetime().optional(),
   createdAt: z.string().datetime(),

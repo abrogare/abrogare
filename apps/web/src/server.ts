@@ -64,10 +64,12 @@ import {
   classifyBrokerReply,
   MAX_REPLY_CHARS,
   MATCH_CONFIDENCE_THRESHOLD,
-  answerReplyReview,
   buildReplyAttributionContext,
-  recordPendingReplyReviews,
+  dismissReplyReview,
+  ReplyRequestChangedError,
   ReplyReviewNotPendingError,
+  saveReplySync,
+  type SaveReplySyncResult,
   saveBrokerEmailRequest,
   dismissCandidate,
   restoreDismissedCandidate,
@@ -113,7 +115,6 @@ import {
   type SchedulerSettingsPatch,
   type EmailRequestState,
   type Household,
-  type ReplyReview,
   type HouseholdSettings,
   type HouseholdSettingsPatch,
   type PersonRecord,
@@ -505,7 +506,6 @@ export function buildServer(options: WebServerOptions = {}): Hono {
   let lastActivityAt: number | null = null;
   const runJobs = new Map<string, RunJobRecord>();
   const emailStatusQueues = new Map<string, Promise<unknown>>();
-  const replyAnswersInFlight = new Set<string>();
   let storeWriteQueue: Promise<unknown> = Promise.resolve();
   let activeRunId: string | null = null;
   let activeRunController: AbortController | null = null;
@@ -1073,10 +1073,12 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             confirmationUrl?: string;
             receivedAt?: string;
           }> = [];
-          const attribution = buildReplyAttributionContext(
-            household,
-            (id) => resolveBrokerTarget(id, household)?.complianceEmail,
-          );
+          const attributionFor = (current: Household) =>
+            buildReplyAttributionContext(
+              current,
+              (id) => resolveBrokerTarget(id, current)?.complianceEmail,
+            );
+          let attribution = attributionFor(household);
           for (const person of household.people) {
             for (const [brokerId, entry] of Object.entries(person.brokerRunHistory ?? {})) {
               const existing = entry.emailRequest;
@@ -1095,13 +1097,17 @@ export function buildServer(options: WebServerOptions = {}): Hono {
                 confirmationLinkPolicy,
                 fetchFn: options.fetchImapRepliesFn ?? fetchBrokerRepliesViaImap,
               });
-              if (synced.unclearReplies.length > 0) {
-                await withStoreWriteLock(() => recordPendingReplyReviews(ctx.store, synced.unclearReplies));
-              }
-              if (synced.newRepliesCount > 0 && synced.classification) {
-                await withStoreWriteLock(() =>
-                  saveBrokerEmailRequest(ctx.store, person.id, brokerId, synced.updatedRequest),
-                );
+              const saved = await withStoreWriteLock(() =>
+                saveReplySync(ctx.store, {
+                  personId: person.id,
+                  brokerId,
+                  basedOn: existing,
+                  synced,
+                  now: new Date(now()),
+                }),
+              );
+              if (saved.household) attribution = attributionFor(saved.household);
+              if (saved.requestSaved && synced.classification) {
                 const cat = synced.classification.category;
                 const firstConfirmUrl = synced.confirmationLinks?.find(
                   (l) => l.safeToVisit && l.domainTrusted,
@@ -1263,17 +1269,6 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     });
     emailStatusQueues.set(key, cleanup);
     return run;
-  }
-
-  /** Lets one answer per reply through at a time, so two clicks cannot apply it to two requests. */
-  async function answerOnce<T>(replyId: string, answer: () => Promise<T>, refuse: () => T): Promise<T> {
-    if (replyAnswersInFlight.has(replyId)) return refuse();
-    replyAnswersInFlight.add(replyId);
-    try {
-      return await answer();
-    } finally {
-      replyAnswersInFlight.delete(replyId);
-    }
   }
 
   const createBwsStore =
@@ -1537,6 +1532,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       getAdapter: resolveAdapter,
       withBrowserPage,
       fetchImapRepliesFn: options.fetchImapRepliesFn,
+      serializeSave: withStoreWriteLock,
       throttler: brokerThrottler,
       now: () => new Date(now()),
     };
@@ -5228,11 +5224,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       return c.json({ error: REPLY_REVIEW_ID_ERROR }, 400);
     }
 
-    // The store lock is taken only after the per-request queue is released, because
-    // other email routes take those two in the opposite order.
-    let unclearReplies: ReplyReview[] = [];
-    let assignedRef: string | undefined;
-    const syncReplies = () => serializeEmailStatus(`${personId}:${brokerId}`, async () => {
+    const fetchReplies = () => serializeEmailStatus(`${personId}:${brokerId}`, async () => {
       const household = await ctx.store.load();
       const target = resolveBrokerTarget(brokerId, household, resolveAdapter);
       if (!target) return c.json({ error: "Broker not found." }, 404);
@@ -5312,134 +5304,129 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           fetchFn: options.fetchImapRepliesFn ?? fetchBrokerRepliesViaImap,
         });
 
-        unclearReplies = synced.unclearReplies;
-        if (synced.assignment === "not_found") {
-          return c.json(
-            {
-              error:
-                "Abrogare could not find that email in your mailbox, so nothing changed. If it was moved or deleted, move it back and try again, or choose \"None of these\".",
-            },
-            404,
-          );
-        }
-
-        if (synced.newRepliesCount > 0 && synced.classification) {
-          await saveBrokerEmailRequest(ctx.store, person.id, brokerId, synced.updatedRequest);
-          try {
-            const freshHousehold = await ctx.store.load();
-            await withEngineDb(
-              ctx,
-              freshHousehold,
-              (engineDb) => {
-                engineDb.recordEmailMessage({
-                  personId: person.id,
-                  brokerId,
-                  direction: "inbound",
-                  kind:
-                    synced.classification!.category === "click_link"
-                      ? "confirmation_link"
-                      : synced.classification!.category === "bounced"
-                        ? "bounce"
-                        : "reply",
-                  referenceId: existing.ref,
-                  classification: synced.classification!.category,
-                  createdAt: synced.updatedRequest.lastUpdatedAt,
-                  ...(synced.updatedRequest.lastReplyMessageId
-                    ? { messageId: synced.updatedRequest.lastReplyMessageId }
-                    : {}),
-                  ...(synced.updatedRequest.pendingConfirmationUrl
-                    ? { confirmationUrl: synced.updatedRequest.pendingConfirmationUrl }
-                    : {}),
-                });
-                const replyStage =
-                  synced.updatedRequest.state === "done_claimed" || synced.updatedRequest.state === "no_record"
-                    ? "verified_gone"
-                    : synced.updatedRequest.state === "click_link"
-                      ? "awaiting_confirmation_link"
-                      : synced.updatedRequest.state === "bounced"
-                        ? "manual_blocked"
-                        : synced.updatedRequest.state === "refused" ||
-                            synced.updatedRequest.state === "wants_id" ||
-                            synced.updatedRequest.state === "wants_details" ||
-                            synced.updatedRequest.state === "escalated" ||
-                            synced.updatedRequest.state === "final_notice_sent"
-                          ? "escalated"
-                          : "awaiting_broker_response";
-                engineDb.transitionBrokerStage(person.id, brokerId, {
-                  stage: replyStage,
-                  slaDueAt: synced.updatedRequest.dueAt,
-                  optOutChannel: "email",
-                  at: synced.updatedRequest.lastUpdatedAt,
-                  eventType: "email_reply_received",
-                  summaryCode: `IMAP_${synced.classification!.category.toUpperCase()}`,
-                });
-              },
-              { insideStoreWriteLock: true },
-            );
-          } catch {
-            // Non-fatal: vault emailRequest already persisted.
-          }
-          try {
-            const logger = new JsonlRunLogger(ctx.logPath);
-            await logger.record({
-              personId: person.id,
-              result: {
-                broker: brokerId,
-                status: "submitted",
-                timestamp: synced.updatedRequest.lastUpdatedAt,
-                evidence: {
-                  method: "email",
-                  transport: "imap",
-                  tier: target.tier,
-                  replyClass: synced.classification.category,
-                  ref: existing.ref,
-                },
-              },
-            });
-          } catch {
-            // Audit log failure must not fail an already-persisted encrypted store update.
-          }
-        }
-
-        if (synced.assignment) assignedRef = existing.ref;
-        return c.json({
-          fetchedCount: synced.fetchedCount,
-          newRepliesCount: synced.newRepliesCount,
-          unclearRepliesCount: synced.unclearReplies.length,
-          assignment: synced.assignment ?? null,
-          latestDate: synced.latestDate ?? null,
-          classification: synced.classification ?? null,
-          confirmationLinks: synced.confirmationLinks ?? [],
-          autoConfirmResult: synced.autoConfirmResult ?? null,
-          emailRequest: synced.updatedRequest,
-        });
+        return { existing, synced, tier: target.tier };
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
       }
     });
 
-    const syncAndSaveQuestions = async () => {
-      const response = await syncReplies();
-      try {
-        if (unclearReplies.length > 0) {
-          await withStoreWriteLock(() => recordPendingReplyReviews(ctx.store, unclearReplies));
-        }
-        if (assignReplyId && assignedRef) {
-          const answer = { assignedRef };
-          await withStoreWriteLock(() => answerReplyReview(ctx.store, assignReplyId, answer, new Date(now())));
-        }
-      } catch {
-        const error = assignedRef
-          ? "The reply was saved to that request, but the question could not be closed. Choose the same request again."
-          : "A reply needs your answer, but the question could not be saved. Sync again.";
-        return c.json({ error }, 500);
+    // Other email routes take the vault lock before the request queue, so taking it
+    // inside the queue could deadlock. The save checks that nothing changed in between.
+    const found = await fetchReplies();
+    if (found instanceof Response) return found;
+    const { existing, synced, tier } = found;
+    const { classification, updatedRequest } = synced;
+
+    let saved: SaveReplySyncResult;
+    try {
+      saved = await withStoreWriteLock(() =>
+        saveReplySync(ctx.store, {
+          personId,
+          brokerId,
+          basedOn: existing,
+          synced,
+          ...(assignReplyId ? { assignReplyId } : {}),
+          now: new Date(now()),
+        }),
+      );
+      if (synced.newRepliesCount > 0 && !saved.requestSaved) throw new ReplyRequestChangedError();
+    } catch (err) {
+      if (err instanceof ReplyReviewNotPendingError || err instanceof ReplyRequestChangedError) {
+        return c.json({ error: err.message }, 409);
       }
-      return response;
-    };
-    if (!assignReplyId) return syncAndSaveQuestions();
-    return answerOnce(assignReplyId, syncAndSaveQuestions, () =>
-      c.json({ error: new ReplyReviewNotPendingError().message }, 409),
-    );
+      return c.json({ error: "The reply could not be saved, so nothing changed. Try again." }, 500);
+    }
+
+    if (synced.assignment === "not_found") {
+      return c.json(
+        {
+          error:
+            "Abrogare could not find that email in your mailbox, so nothing changed. If it was moved or deleted, move it back and try again, or choose \"None of these\".",
+        },
+        404,
+      );
+    }
+
+    if (saved.requestSaved && saved.household && classification) {
+      try {
+        await withEngineDb(ctx, saved.household, (engineDb) => {
+          engineDb.recordEmailMessage({
+            personId,
+            brokerId,
+            direction: "inbound",
+            kind:
+              classification.category === "click_link"
+                ? "confirmation_link"
+                : classification.category === "bounced"
+                  ? "bounce"
+                  : "reply",
+            referenceId: existing.ref,
+            classification: classification.category,
+            createdAt: updatedRequest.lastUpdatedAt,
+            ...(updatedRequest.lastReplyMessageId ? { messageId: updatedRequest.lastReplyMessageId } : {}),
+            ...(updatedRequest.pendingConfirmationUrl
+              ? { confirmationUrl: updatedRequest.pendingConfirmationUrl }
+              : {}),
+          });
+          const replyStage =
+            updatedRequest.state === "done_claimed" || updatedRequest.state === "no_record"
+              ? "verified_gone"
+              : updatedRequest.state === "click_link"
+                ? "awaiting_confirmation_link"
+                : updatedRequest.state === "bounced"
+                  ? "manual_blocked"
+                  : updatedRequest.state === "refused" ||
+                      updatedRequest.state === "wants_id" ||
+                      updatedRequest.state === "wants_details" ||
+                      updatedRequest.state === "escalated" ||
+                      updatedRequest.state === "final_notice_sent"
+                    ? "escalated"
+                    : "awaiting_broker_response";
+          engineDb.transitionBrokerStage(personId, brokerId, {
+            stage: replyStage,
+            slaDueAt: updatedRequest.dueAt,
+            optOutChannel: "email",
+            at: updatedRequest.lastUpdatedAt,
+            eventType: "email_reply_received",
+            summaryCode: `IMAP_${classification.category.toUpperCase()}`,
+          });
+        });
+      } catch {
+        // Non-fatal: vault emailRequest already persisted.
+      }
+      try {
+        const logger = new JsonlRunLogger(ctx.logPath);
+        await logger.record({
+          personId,
+          result: {
+            broker: brokerId,
+            status: "submitted",
+            timestamp: updatedRequest.lastUpdatedAt,
+            evidence: {
+              method: "email",
+              transport: "imap",
+              tier,
+              replyClass: classification.category,
+              ref: existing.ref,
+            },
+          },
+        });
+      } catch {
+        // Audit log failure must not fail an already-persisted encrypted store update.
+      }
+    }
+
+    return c.json({
+      fetchedCount: synced.fetchedCount,
+      newRepliesCount: synced.newRepliesCount,
+      unclearRepliesCount: synced.unclearReplies.length,
+      assignment: synced.assignment ?? null,
+      latestDate: synced.latestDate ?? null,
+      classification: classification ?? null,
+      confirmationLinks: synced.confirmationLinks ?? [],
+      autoConfirmResult: synced.autoConfirmResult ?? null,
+      emailRequest: updatedRequest,
+    });
   });
 
   app.post("/api/reply-reviews/:replyId/dismiss", async (c) => {
@@ -5448,22 +5435,13 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     const replyId = c.req.param("replyId");
     if (!isReplyReviewId(replyId)) return c.json({ error: REPLY_REVIEW_ID_ERROR }, 400);
 
-    const alreadyAnswered = () => c.json({ error: new ReplyReviewNotPendingError().message }, 409);
-    return answerOnce(
-      replyId,
-      async () => {
-        try {
-          await withStoreWriteLock(() =>
-            answerReplyReview(ctx.store, replyId, "dismissed", new Date(now())),
-          );
-        } catch (err) {
-          if (err instanceof ReplyReviewNotPendingError) return alreadyAnswered();
-          throw err;
-        }
-        return c.json({ dismissed: true });
-      },
-      alreadyAnswered,
-    );
+    try {
+      await withStoreWriteLock(() => dismissReplyReview(ctx.store, replyId, new Date(now())));
+    } catch (err) {
+      if (err instanceof ReplyReviewNotPendingError) return c.json({ error: err.message }, 409);
+      throw err;
+    }
+    return c.json({ dismissed: true });
   });
 
   async function resolveScoredCandidatesForBroker(
