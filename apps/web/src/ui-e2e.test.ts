@@ -171,7 +171,7 @@ describe("Spec 016b: Consumer Web UI Parity & Playwright Chromium E2E", () => {
     else process.env.ABROGARE_BWS_SECRET_ID = originalSecret;
     if (originalStorePath === undefined) delete process.env.ABROGARE_WEB_STORE_PATH;
     else process.env.ABROGARE_WEB_STORE_PATH = originalStorePath;
-    if (tempDir) await rm(tempDir, { recursive: true, force: true });
+    if (tempDir) await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it("AC-5 & AC-6: verifies non-stale index.html KPI fallback, zero innerHTML in consumer-ux.js, and verify hook in package.json", () => {
@@ -528,7 +528,7 @@ describe("California DROP panel person-switch race (real Chromium)", () => {
     else process.env.ABROGARE_BWS_SECRET_ID = originalSecret;
     if (originalStorePath === undefined) delete process.env.ABROGARE_WEB_STORE_PATH;
     else process.env.ABROGARE_WEB_STORE_PATH = originalStorePath;
-    if (tempDir) await rm(tempDir, { recursive: true, force: true });
+    if (tempDir) await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it("never writes a stale member's DROP form to the newly selected member, and drops superseded loads", async () => {
