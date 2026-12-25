@@ -3,6 +3,7 @@ import { resolveBrokerTarget } from "../brokers/catalog.js";
 import type { BrokerThrottler } from "../brokers/throttler.js";
 import type { BrokerAdapter } from "../brokers/types.js";
 import { syncBrokerRepliesViaImap } from "../email/email-service.js";
+import { buildReplyAttributionContext } from "../email/reply-attribution.js";
 import type { FetchedImapReply, ImapReplyQuery, ImapTransportConfig } from "../email/imap-transport.js";
 import { JsonlRunLogger } from "../logging/run-logger.js";
 import { clickVerifiedConfirmationLink, type ConfirmationLinkTrustPolicy, type ConfirmLinkClickResult } from "../verification/confirmation-link.js";
@@ -14,7 +15,9 @@ import {
   resolveEmailTransportRuntimeConfig,
   type EffectiveSchedulerSettings,
 } from "../people/settings.js";
+import { saveLinkResult, saveReplySync } from "../people/reply-review-commands.js";
 import type { PeopleStore } from "../people/store.js";
+import type { Household } from "../people/types.js";
 import { runScheduledChecks } from "./run-scheduled.js";
 import { DEFAULT_RECHECK_INTERVAL_DAYS } from "./scheduler.js";
 
@@ -437,6 +440,12 @@ export class InAppScheduler {
           const allAdapters = this.options.resolveAdapters([]);
           const resolveAdapterById = (id: string) =>
             allAdapters.find((a) => a.brokerId === id);
+          const attributionFor = (current: Household) =>
+            buildReplyAttributionContext(
+              current,
+              (id, latest) => resolveBrokerTarget(id, latest, resolveAdapterById)?.complianceEmail,
+            );
+          let attribution = attributionFor(latestHousehold);
 
           for (const person of latestHousehold.people) {
             if (isCancelled() || !this.config.syncImapReplies) {
@@ -508,29 +517,13 @@ export class InAppScheduler {
                   syncBrokerRepliesViaImap({
                     transport: runtimeTransport,
                     brokerComplianceEmail: target.complianceEmail,
+                    personId: person.id,
+                    brokerId,
                     existingRequest,
+                    attribution,
                     now: nowFn(),
                     signal: controller.signal,
                     confirmationLinkPolicy,
-                    ...(autoConfirmEnabled
-                      ? {
-                          autoConfirm: {
-                            enabled: true,
-                            clickFn: async (url) => {
-                              if (this.options.confirmLinkClickFn) {
-                                return this.options.confirmLinkClickFn(url, confirmationLinkPolicy);
-                              }
-                              return this.options.withBrowserPage(
-                                (page) =>
-                                  clickVerifiedConfirmationLink(page, url, confirmationLinkPolicy, {
-                                    allowAutoConfirm: true,
-                                  }),
-                                controller.signal,
-                              );
-                            },
-                          },
-                        }
-                      : {}),
                     fetchFn: this.options.fetchImapRepliesFn,
                   }),
                   controller.signal,
@@ -547,46 +540,48 @@ export class InAppScheduler {
                   });
                 }
 
-                if (synced.newRepliesCount > 0) {
-                  let persisted = false;
-                  const persistReply = async () => {
-                    if (isCancelled()) return;
-                    const fresh = await ctx.store.load();
-                    if (isCancelled()) return;
-                    if (isBrokerExcluded(fresh, brokerId)) return;
-                    const freshPerson = fresh.people.find((p) => p.id === person.id);
-                    if (!freshPerson) return;
-                    const freshEntry = freshPerson.brokerRunHistory?.[brokerId];
-                    const freshReq = freshEntry?.emailRequest;
-                    // Guard against stale overwrites: only persist if the request ref & timestamp still match.
-                    if (
-                      !freshReq ||
-                      freshReq.ref !== existingRequest.ref ||
-                      freshReq.lastUpdatedAt !== existingRequest.lastUpdatedAt
-                    ) {
-                      return;
-                    }
-                    freshPerson.brokerRunHistory = {
-                      ...freshPerson.brokerRunHistory,
-                      [brokerId]: {
-                        ...freshEntry,
-                        lastRunAt: freshEntry?.lastRunAt ?? synced.updatedRequest.lastUpdatedAt,
-                        lastStatus: freshEntry?.lastStatus ?? "no_match_found",
-                        emailRequest: synced.updatedRequest,
-                      },
-                    };
-                    await ctx.store.save(fresh);
-                    persisted = true;
-                  };
+                const persist = async () => {
+                  if (isCancelled()) return null;
+                  return saveReplySync(ctx.store, {
+                    personId: person.id,
+                    brokerId,
+                    basedOn: existingRequest,
+                    synced,
+                    now: nowFn(),
+                    mayChangeRequest: (fresh) => !isCancelled() && !isBrokerExcluded(fresh, brokerId),
+                    keepRunStatus: true,
+                  });
+                };
+                const saved = await (this.options.serializeSave
+                  ? this.options.serializeSave(persist)
+                  : persist());
+                if (saved?.household) attribution = attributionFor(saved.household);
+                if (saved?.requestSaved) imapUpdatedCount++;
 
-                  if (this.options.serializeSave) {
-                    await this.options.serializeSave(persistReply);
-                  } else {
-                    await persistReply();
-                  }
-                  if (persisted) {
-                    imapUpdatedCount++;
-                  }
+                const link = synced.confirmationLinks?.find((entry) => entry.safeToVisit)?.url;
+                if (saved?.requestSaved && autoConfirmEnabled && link) {
+                  const opening = this.options.confirmLinkClickFn
+                    ? this.options.confirmLinkClickFn(link, confirmationLinkPolicy)
+                    : this.options.withBrowserPage(
+                        (page) =>
+                          clickVerifiedConfirmationLink(page, link, confirmationLinkPolicy, {
+                            allowAutoConfirm: true,
+                          }),
+                        controller.signal,
+                      );
+                  const result = await raceWithAbort(opening, controller.signal);
+                  const persistLink = async () =>
+                    isCancelled()
+                      ? undefined
+                      : saveLinkResult(ctx.store, {
+                          personId: person.id,
+                          brokerId,
+                          basedOn: synced.updatedRequest,
+                          url: link,
+                          result,
+                          now: nowFn(),
+                        });
+                  await (this.options.serializeSave ? this.options.serializeSave(persistLink) : persistLink());
                 }
               } catch {
                 if (isCancelled()) {

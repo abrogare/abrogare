@@ -53,10 +53,12 @@ Open **Settings → Automated Email Transport (SMTP / IMAP)**:
    - **Symbolic subaddress (`user_broker@domain`):** Best for Purelymail (requires Symbolic Subaddressing enabled on your domain). Leave **Alias Domain** blank to reuse your Base From domain.
    - **Plus subaddress (`user+broker@domain`):** Standard for Migadu and Fastmail; no extra DNS rules needed.
    - **Domain prefix (`prefix-broker@domain`):** Only for catch-all custom domains with a wildcard routing rule. Reveals the **Alias Prefix** field.
-   - **None:** Reuses your Base From Address for every broker.
+   - **None:** Reuses your Base From Address for every broker. Replies are then matched by reference, email thread, or the broker's domain only.
 5. Leave **Auto-Confirm Domain-Verified Links** **OFF** while testing. When off, confirmation links from broker replies appear inside Abrogare for one-click manual review. Only enable auto-confirm once you trust your reply flow (it still restricts visits strictly to the broker's verified domain and blocks untrusted redirects).
 6. Click **Test SMTP** and **Test IMAP**. Both render inline green/red verification banners directly beneath the buttons.
 7. Click **Save Settings** to encrypt and persist the configuration in your household vault (the test buttons only validate your draft).
+
+When a broker's reply could be about more than one request, Abrogare changes nothing and asks **Which request is this reply about?** under **Needs You** on the Dashboard. Read the email in your mail app, then choose the request or **None of these**.
 
 ---
 

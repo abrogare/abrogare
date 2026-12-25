@@ -562,6 +562,20 @@ export function evaluateSlaAndVerificationJobs(
   return { evaluatedAt: nowIso, enqueued, skipped };
 }
 
+/** A broker reply that was saved to the vault and still needs its next step. */
+export interface PipelineReply {
+  personId: string;
+  brokerId: string;
+  referenceId?: string;
+  messageId?: string;
+  subject: string;
+  body: string;
+  sender: string;
+  classification: "confirmed" | "click_link" | "need_info" | "refused" | "bounced" | "unknown";
+  confirmationUrl?: string;
+  receivedAt?: string;
+}
+
 export interface AutonomousJobDeps {
   db: EngineDatabase;
   getHousehold: () => Promise<Household>;
@@ -612,24 +626,14 @@ export interface AutonomousJobDeps {
     messageId?: string;
     slaDueAt?: string;
   }>;
-  /** Syncs IMAP replies and returns newly classified inbound messages. */
+  /**
+   * Checks each mailbox and yields every new reply right after it is saved. A saved reply
+   * is not found again, so it must be handled before a later check can fail.
+   */
   executeImapSync?: (
     household: Household,
     signal: AbortSignal,
-  ) => Promise<
-    Array<{
-      personId: string;
-      brokerId: string;
-      referenceId?: string;
-      messageId?: string;
-      subject: string;
-      body: string;
-      sender: string;
-      classification: "confirmed" | "click_link" | "need_info" | "refused" | "bounced" | "unknown";
-      confirmationUrl?: string;
-      receivedAt?: string;
-    }>
-  >;
+  ) => AsyncIterable<PipelineReply>;
   /** Visits an already-validated HTTPS broker confirmation URL safely. */
   executeConfirmLink?: (
     validatedUrl: string,
@@ -1009,12 +1013,13 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
         return { summaryCode: "IMAP_NOT_CONFIGURED" };
       }
       const household = await deps.getHousehold();
-      const replies = await deps.executeImapSync(household, signal);
-      const syncedAt = now();
-      const syncedIso = syncedAt.toISOString();
       const policy = getApprovalPolicy();
+      let replyCount = 0;
 
-      for (const reply of replies) {
+      for await (const reply of deps.executeImapSync(household, signal)) {
+        replyCount += 1;
+        const syncedAt = now();
+        const syncedIso = syncedAt.toISOString();
         deps.db.recordEmailMessage({
           personId: reply.personId,
           brokerId: reply.brokerId,
@@ -1082,7 +1087,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
         }
       }
 
-      return { summaryCode: replies.length > 0 ? "IMAP_REPLIES_PROCESSED" : "IMAP_NO_NEW_REPLIES" };
+      return { summaryCode: replyCount > 0 ? "IMAP_REPLIES_PROCESSED" : "IMAP_NO_NEW_REPLIES" };
     },
 
     async confirm_link(job: EngineJobRecord, signal: AbortSignal) {

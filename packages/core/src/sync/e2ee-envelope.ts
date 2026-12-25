@@ -5,8 +5,10 @@ import {
   type EncryptedEnvelope,
   type ScryptKdfParams,
 } from "../people/crypto.js";
+import { mergeReplyReviews, undoRejectedReplies } from "../people/reply-review-commands.js";
 import {
   HouseholdSchema,
+  type BrokerEmailRequest,
   type BrokerExclusion,
   type CustomBroker,
   type Household,
@@ -217,13 +219,40 @@ function compareIsoDesc(a?: string, b?: string): number {
   return na - nb;
 }
 
+/** How far opening a confirmation link got, lowest first. */
+const LINK_PROGRESS = ["pending", "failed", "blocked", "confirmed"] as const;
+
+/**
+ * Positive when `a` is the newer copy of the same request. Copies with the same
+ * date can still differ: opening a confirmation link keeps the date, and undoing
+ * a reply clears details. The last step only makes every device pick the same copy.
+ */
+function compareRequests(a: BrokerEmailRequest, b: BrokerEmailRequest): number {
+  const linkProgress = ({ confirmationLinkStatus: status }: BrokerEmailRequest) =>
+    status ? LINK_PROGRESS.indexOf(status) : -1;
+  const asText = (request: BrokerEmailRequest) =>
+    JSON.stringify(Object.entries(request).sort(([x], [y]) => (x < y ? -1 : 1)));
+  return (
+    compareIsoDesc(a.lastUpdatedAt, b.lastUpdatedAt) ||
+    linkProgress(a) - linkProgress(b) ||
+    Object.keys(a).length - Object.keys(b).length ||
+    (asText(a) > asText(b) ? 1 : -1)
+  );
+}
+
 function mergePersonRecords(local: PersonRecord, remote: PersonRecord): PersonRecord {
   const mergedHistory: PersonRecord["brokerRunHistory"] = { ...local.brokerRunHistory };
   for (const [brokerId, remoteEntry] of Object.entries(remote.brokerRunHistory)) {
     const localEntry = mergedHistory[brokerId];
-    if (!localEntry || compareIsoDesc(remoteEntry.lastRunAt, localEntry.lastRunAt) >= 0) {
-      mergedHistory[brokerId] = remoteEntry;
-    }
+    const winner =
+      !localEntry || compareIsoDesc(remoteEntry.lastRunAt, localEntry.lastRunAt) >= 0 ? remoteEntry : localEntry;
+    const other = winner === remoteEntry ? localEntry : remoteEntry;
+    // A reply changes the request without a new broker run, so the run date cannot tell which copy is newer.
+    const hasNewerRequest =
+      other?.emailRequest !== undefined &&
+      other.emailRequest.ref === winner.emailRequest?.ref &&
+      compareRequests(other.emailRequest, winner.emailRequest) > 0;
+    mergedHistory[brokerId] = hasNewerRequest ? { ...winner, emailRequest: other.emailRequest } : winner;
   }
 
   const dismissedMap = new Map<string, PersonRecord["dismissedCandidates"][number]>();
@@ -270,11 +299,12 @@ function mergePersonRecords(local: PersonRecord, remote: PersonRecord): PersonRe
  * checklist progress.
  */
 export function mergeHouseholds(local: Household, remote: Household): Household {
+  const replyReviews = mergeReplyReviews(local.replyReviews, remote.replyReviews);
   const peopleMap = new Map<string, PersonRecord>();
-  for (const person of local.people) {
+  for (const person of undoRejectedReplies(local, replyReviews).people) {
     peopleMap.set(person.id, person);
   }
-  for (const remotePerson of remote.people) {
+  for (const remotePerson of undoRejectedReplies(remote, replyReviews).people) {
     const existing = peopleMap.get(remotePerson.id);
     if (!existing) {
       peopleMap.set(remotePerson.id, remotePerson);
@@ -324,16 +354,18 @@ export function mergeHouseholds(local: Household, remote: Household): Household 
       ? remote.lastBackupAt
       : local.lastBackupAt;
 
-  return HouseholdSchema.parse({
+  const merged: Household = {
     people: [...peopleMap.values()],
     relationships,
     settings: local.settings ?? remote.settings,
     customBrokers: customMap.size > 0 ? [...customMap.values()] : undefined,
     excludedBrokers: exclusionMap.size > 0 ? [...exclusionMap.values()] : undefined,
+    replyReviews,
     tierBCatalogOverride: local.tierBCatalogOverride ?? remote.tierBCatalogOverride,
     privacyShieldProgress: Object.keys(shieldMap).length > 0 ? shieldMap : undefined,
     lastBackupAt,
     proofKey: local.proofKey ?? remote.proofKey,
     engineDbKey: local.engineDbKey ?? remote.engineDbKey,
-  });
+  };
+  return HouseholdSchema.parse(merged);
 }

@@ -823,7 +823,9 @@ export function initDirectoryView(deps) {
       showToast(
         res.newRepliesCount > 0
           ? `Found ${res.newRepliesCount} reply — status updated to ${res.emailRequest?.state}`
-          : "No new replies found in IMAP mailbox",
+          : res.unclearRepliesCount > 0
+            ? "A reply could be about more than one request. Choose the right one on the Dashboard."
+            : "No new replies found in IMAP mailbox",
         "info",
       );
       await loadDirectory();

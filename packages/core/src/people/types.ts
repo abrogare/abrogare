@@ -465,6 +465,59 @@ export const BrokerExclusionSchema = z.object({
 
 export type BrokerExclusion = z.infer<typeof BrokerExclusionSchema>;
 
+export const ReplyReviewCandidateSchema = z.object({
+  personId: z.string().uuid(),
+  brokerId: z.string().min(1).max(80),
+  ref: z.string().regex(/^req-[0-9a-f]{8}$/),
+});
+
+export type ReplyReviewCandidate = z.infer<typeof ReplyReviewCandidateSchema>;
+
+/**
+ * One decision about a broker reply: applied to the only request it fits, or
+ * answered by the user. Decisions are never removed or rewritten, so every
+ * device reaches the same result in whatever order they sync.
+ */
+export const ReplyDecisionSchema = z.object({
+  kind: z.enum(["applied", "assigned", "dismissed"]),
+  /** The request the reply was given to. Absent for "None of these". */
+  ref: z.string().regex(/^req-[0-9a-f]{8}$/).optional(),
+  /** Equals the request's `lastUpdatedAt` when the reply changed it. */
+  decidedAt: z.string().datetime(),
+  /** The request before this reply changed it, so a device-sync conflict can be undone. */
+  before: z
+    .object({
+      state: EmailRequestStateSchema,
+      refusalCount: z.number().int().nonnegative(),
+      lastUpdatedAt: z.string().datetime(),
+    })
+    .optional(),
+  /** A later answer replaced this one after a device-sync conflict. */
+  isReplaced: z.literal(true).optional(),
+});
+
+export type ReplyDecision = z.infer<typeof ReplyDecisionSchema>;
+
+/**
+ * What was decided about one broker reply, or that it waits for the user. It
+ * outlives the request, so the same email can never change a second one. Holds
+ * no message text, subject, or address.
+ */
+export const ReplyReviewSchema = z.object({
+  id: z.string().regex(/^reply-[0-9a-f]{32}$/),
+  /** Follows from `decisions`. Pending when there are none, or when two devices disagree. */
+  status: z.enum(["pending", "applied", "assigned", "dismissed"]),
+  candidates: z.array(ReplyReviewCandidateSchema).min(1),
+  /** The request the reply belongs to, once applied or assigned. Follows from `decisions`. */
+  assignedRef: z.string().regex(/^req-[0-9a-f]{8}$/).optional(),
+  decisions: z.array(ReplyDecisionSchema).optional(),
+  senderDomain: z.string().max(253).optional(),
+  receivedAt: z.string().datetime().optional(),
+  createdAt: z.string().datetime(),
+});
+
+export type ReplyReview = z.infer<typeof ReplyReviewSchema>;
+
 export const PrivacyShieldEntrySchema = z.object({
   completedAt: z.string().datetime(),
   notes: z.string().trim().max(240).optional(),
@@ -480,6 +533,7 @@ export const HouseholdSchema = z
     settings: HouseholdSettingsSchema.optional(),
     customBrokers: z.array(CustomBrokerSchema).optional(),
     excludedBrokers: z.array(BrokerExclusionSchema).optional(),
+    replyReviews: z.array(ReplyReviewSchema).optional(),
     tierBCatalogOverride: TierBCatalogSnapshotSchema.optional(),
     privacyShieldProgress: z.record(z.string(), PrivacyShieldEntrySchema).optional(),
     lastBackupAt: z.string().datetime().optional(),

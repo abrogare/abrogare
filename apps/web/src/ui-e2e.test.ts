@@ -10,6 +10,8 @@ import {
   LocalEncryptedFileStore,
   assertNoPiiInMcpOutput,
   findPlaywrightChromiumExecutable,
+  replyReviewId,
+  type FetchedImapReply,
 } from "@abrogare/core";
 import { start } from "./server.js";
 import { generateSelfSignedCertificate } from "./tls.js";
@@ -667,6 +669,156 @@ describe("California DROP panel person-switch race (real Chromium)", () => {
 
       expect(pageErrors).toEqual([]);
       await context.close();
+    } finally {
+      await browser?.close();
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+  }, 60_000);
+});
+
+describe("Spec 030: choosing which request a reply is about (real Chromium)", () => {
+  const PASSPHRASE = "reply-choice-e2e-passphrase-2026!!";
+  const ALICE = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const BLAKE = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const originalStorePath = process.env.ABROGARE_WEB_STORE_PATH;
+  let tempDir = "";
+  let store: LocalEncryptedFileStore;
+
+  const member = (id: string, firstName: string, ref: string) => ({
+    id,
+    firstName,
+    lastName: "Example",
+    emails: [`${firstName.toLowerCase()}@example.com`],
+    phones: [],
+    addresses: [{ street: "1 Test St", city: "Seattle", state: "WA", zip: "98101", country: "US" }],
+    dismissedCandidates: [],
+    brokerRunHistory: {
+      spokeo: {
+        lastRunAt: "2026-12-01T12:00:00.000Z",
+        lastStatus: "submitted" as const,
+        emailRequest: {
+          ref,
+          state: "sent" as const,
+          sentAt: "2026-12-01T12:00:00.000Z",
+          dueAt: "2027-01-15T12:00:00.000Z",
+          refusalCount: 0,
+          lastUpdatedAt: "2026-12-01T12:00:00.000Z",
+          replyAlias: "optout+spokeo@example.com",
+        },
+      },
+    },
+  });
+  // Both replies were sent on the same day, so only the time tells them apart.
+  const reply = (hour: number): FetchedImapReply => ({
+    seq: hour,
+    messageId: `<reply-${hour}@spokeo.example>`,
+    from: "privacy@spokeo.com",
+    to: "optout+spokeo@example.com",
+    subject: "Re: Data Deletion Request",
+    date: `10 Dec 2026 ${hour}:00:00 +0000`,
+    text: "We have deleted your listing from our database.",
+  });
+  const question = (hour: number) => ({
+    id: replyReviewId(reply(hour)),
+    status: "pending" as const,
+    candidates: [
+      { personId: ALICE, brokerId: "spokeo", ref: "req-aaaaaaaa" },
+      { personId: BLAKE, brokerId: "spokeo", ref: "req-bbbbbbbb" },
+    ],
+    senderDomain: "spokeo.com",
+    receivedAt: `2026-12-10T${hour}:00:00.000Z`,
+    createdAt: "2026-12-12T12:00:00.000Z",
+  });
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "abrogare-reply-choice-e2e-"));
+    const storePath = join(tempDir, "household.enc.json");
+    process.env.ABROGARE_WEB_STORE_PATH = storePath;
+    store = new LocalEncryptedFileStore(storePath, PASSPHRASE);
+    await store.save({
+      people: [member(ALICE, "Alice", "req-aaaaaaaa"), member(BLAKE, "Blake", "req-bbbbbbbb")],
+      relationships: [],
+      replyReviews: [question(10), question(11)],
+      settings: {
+        builtinSolverEnabled: false,
+        emailTransport: {
+          imapHost: "imap.example.com",
+          imapPort: 993,
+          username: "optout@example.com",
+          fromAddress: "optout@example.com",
+          password: "test-pw",
+        },
+      },
+    });
+  });
+
+  afterEach(async () => {
+    if (originalStorePath === undefined) delete process.env.ABROGARE_WEB_STORE_PATH;
+    else process.env.ABROGARE_WEB_STORE_PATH = originalStorePath;
+    if (tempDir) await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  it("Spec 030 AC-7: the question names no one, fits the page, and saves the user's choice", async () => {
+    const server = start(0, { fetchImapRepliesFn: async () => [reply(11), reply(10)] }, "127.0.0.1");
+    await new Promise<void>((resolveListen) => {
+      if (server.listening) resolveListen();
+      else server.once("listening", () => resolveListen());
+    });
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      browser = await chromium.launch({
+        headless: true,
+        executablePath: resolveE2eBrowserExecutable(),
+        args: process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : [],
+      });
+      const page = await browser.newPage({ locale: "en-US", timezoneId: "UTC" });
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      await page.goto(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, { waitUntil: "domcontentloaded" });
+      await page.fill("#passphrase-input", PASSPHRASE);
+      await page.click("#unlock-submit-button");
+      const rows = page.locator(".needs-you-reply");
+      await rows.first().waitFor({ timeout: 15_000 });
+      expect(await rows.count()).toBe(2);
+
+      // A name beside the question would suggest an answer.
+      expect(await rows.first().locator(".needs-you-head").innerText()).not.toMatch(/Alice|Blake|Spokeo/);
+
+      for (const width of [1280, 760, 390]) {
+        await page.setViewportSize({ width, height: 800 });
+        const list = (await page.locator("#needs-you-list").boundingBox())!;
+        for (const control of [rows.first().locator("select"), rows.first().locator("button")]) {
+          const box = (await control.boundingBox())!;
+          expect(box.x, `${width}px wide`).toBeGreaterThanOrEqual(list.x);
+          expect(box.x + box.width, `${width}px wide`).toBeLessThanOrEqual(list.x + list.width);
+        }
+      }
+
+      // A server that was rolled back ignores the choice and answers like an ordinary mailbox check.
+      const older = "**/email-sync";
+      await page.route(older, (route) => route.fulfill({ json: { fetchedCount: 2, newRepliesCount: 0 } }));
+      const unsaved = rows.filter({ hasText: "Reply sent: 12/10/2026, 11:00:00" });
+      await unsaved.locator("select").selectOption({ label: "Blake Example, Spokeo (sent 2026-12-01)" });
+      await unsaved.locator("button").click();
+      await page.getByText("Your answer was not saved.").waitFor({ timeout: 5_000 });
+      expect(await rows.count()).toBe(2);
+      await page.unroute(older);
+      await unsaved.locator("select").selectOption("");
+
+      const answer = async (hour: number, option: string) => {
+        const row = rows.filter({ hasText: `Reply sent: 12/10/2026, ${hour}:00:00` });
+        expect(await row.locator("button").isDisabled()).toBe(true);
+        await row.locator("select").selectOption({ label: option });
+        await row.locator("button").click();
+        await row.waitFor({ state: "detached", timeout: 15_000 });
+      };
+      await answer(10, "None of these");
+      await answer(11, "Blake Example, Spokeo (sent 2026-12-01)");
+
+      const saved = await store.load();
+      expect(saved.people.map((p) => p.brokerRunHistory.spokeo!.emailRequest!.state)).toEqual(["sent", "done_claimed"]);
+      expect(saved.replyReviews!.map((review) => review.status)).toEqual(["dismissed", "assigned"]);
+      expect(pageErrors).toEqual([]);
     } finally {
       await browser?.close();
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));

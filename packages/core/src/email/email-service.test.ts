@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { saveLinkResult } from "../people/reply-review-commands.js";
+import type { PeopleStore } from "../people/store.js";
 import type { BrokerEmailRequest, Household } from "../people/types.js";
+import type { ConfirmLinkClickResult } from "../verification/confirmation-link.js";
 import {
   resolveEffectiveSettings,
   sanitizeHouseholdSettingsForClient,
@@ -53,6 +56,15 @@ const SAMPLE_TRANSPORT: ResolvedEmailTransportConfig = {
   aliasStrategy: "symbolic_subaddress",
   maxEmailsPerDay: 2,
 };
+
+/** A household where this is the only request, so every reply that fits is about it. */
+function onlyRequest(request: BrokerEmailRequest) {
+  const owner = { personId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", brokerId: "spokeo" };
+  return {
+    ...owner,
+    attribution: { requests: [{ ...owner, request, complianceEmail: "privacy@spokeo.com" }], reviews: [] },
+  };
+}
 
 describe("email-service", () => {
   it("routes outbound mail with per-broker alias, Message-ID, and follow-up threading", async () => {
@@ -214,6 +226,7 @@ describe("email-service", () => {
       transport: SAMPLE_TRANSPORT,
       brokerComplianceEmail: "privacy@spokeo.com",
       existingRequest: existing,
+      ...onlyRequest(existing),
       fetchFn,
     });
 
@@ -229,6 +242,7 @@ describe("email-service", () => {
       transport: SAMPLE_TRANSPORT,
       brokerComplianceEmail: "privacy@spokeo.com",
       existingRequest: first.updatedRequest,
+      ...onlyRequest(first.updatedRequest),
       fetchFn,
     });
 
@@ -295,18 +309,15 @@ describe("email-service", () => {
       },
     ]);
 
-    const clickFn = vi.fn();
-
-    // 1. Default (autoConfirm disabled): stores ONLY trusted link as pending, never clicks
+    // 1. Stores ONLY the trusted link as pending. A mailbox check never opens it
     const pendingRes = await syncBrokerRepliesViaImap({
       transport: SAMPLE_TRANSPORT,
       brokerComplianceEmail: "privacy@spokeo.com",
       existingRequest: existing,
+      ...onlyRequest(existing),
       confirmationLinkPolicy: policy,
-      autoConfirm: { enabled: false, clickFn },
       fetchFn,
     });
-    expect(clickFn).not.toHaveBeenCalled();
     expect(pendingRes.updatedRequest.state).toBe("click_link");
     expect(pendingRes.updatedRequest.pendingConfirmationUrl).toBe(
       "https://www.spokeo.com/optout/confirm?token=safe123",
@@ -319,6 +330,7 @@ describe("email-service", () => {
       transport: SAMPLE_TRANSPORT,
       brokerComplianceEmail: "privacy@spokeo.com",
       existingRequest: existing,
+      ...onlyRequest(existing),
       confirmationLinkPolicy: policy,
       fetchFn: vi.fn().mockResolvedValue([
         {
@@ -334,45 +346,48 @@ describe("email-service", () => {
     expect(phishRes.updatedRequest.pendingConfirmationUrl).toBeUndefined();
     expect(phishRes.updatedRequest.confirmationLinkStatus).toBe("blocked");
 
-    // 3. Explicit opt-in autoConfirm succeeds -> transitions click_link -> received & records verifiedAt
-    const okClick = vi.fn().mockResolvedValue({
-      confirmed: true,
-      statusCode: 200,
-      finalUrl: "https://www.spokeo.com/optout/confirmed",
-      finalDomainTrusted: true,
-      reason: "Verified confirmation link completed on trusted domain \"spokeo.com\" (HTTP 200).",
-    });
-    const autoRes = await syncBrokerRepliesViaImap({
-      transport: SAMPLE_TRANSPORT,
-      brokerComplianceEmail: "privacy@spokeo.com",
-      existingRequest: existing,
-      confirmationLinkPolicy: policy,
-      autoConfirm: { enabled: true, clickFn: okClick },
-      now: new Date("2026-12-18T15:00:00.000Z"),
-      fetchFn,
-    });
-    expect(okClick).toHaveBeenCalledWith("https://www.spokeo.com/optout/confirm?token=safe123");
-    expect(autoRes.updatedRequest.state).toBe("received");
-    expect(autoRes.updatedRequest.confirmationLinkStatus).toBe("confirmed");
-    expect(autoRes.updatedRequest.confirmationLinkVerifiedAt).toBe("2026-12-18T15:00:00.000Z");
+    // 3. The saved result of an opened link: confirmed moves click_link -> received, and an open redirect is blocked
+    const { personId, brokerId } = onlyRequest(existing);
+    const url = "https://www.spokeo.com/optout/confirm?token=safe123";
+    const now = new Date("2026-12-18T15:00:00.000Z");
+    const openLink = async (result: ConfirmLinkClickResult, changedMeanwhile: Partial<BrokerEmailRequest> = {}) => {
+      const basedOn = pendingRes.updatedRequest;
+      const entry = { lastRunAt: existing.sentAt, lastStatus: "submitted" as const, emailRequest: { ...basedOn, ...changedMeanwhile } };
+      const people = [{ ...SAMPLE_HOUSEHOLD.people[0]!, id: personId, brokerRunHistory: { [brokerId]: entry } }];
+      let vault: Household = { people, relationships: [] };
+      const store: PeopleStore = { name: "memory", load: async () => vault, save: async (next) => void (vault = next) };
+      const returned = await saveLinkResult(store, { personId, brokerId, basedOn, url, result, now });
+      return { returned, saved: vault.people[0]!.brokerRunHistory[brokerId]!.emailRequest! };
+    };
 
-    // 4. Open-redirect failure blocks cleanly without advancing click_link state
-    const blockedClick = vi.fn().mockResolvedValue({
-      confirmed: false,
-      statusCode: 200,
-      finalUrl: "https://evil.example.invalid/phish",
-      finalDomainTrusted: false,
-      reason: "Confirmation link redirected off trusted broker domain.",
+    const success = { confirmed: true, statusCode: 200, finalUrl: `${url}&ok=1`, finalDomainTrusted: true, reason: "Confirmed." };
+    const confirmed = await openLink(success);
+    expect(confirmed.saved).toEqual({
+      ...pendingRes.updatedRequest,
+      state: "received",
+      confirmationLinkStatus: "confirmed",
+      confirmationLinkVerifiedAt: now.toISOString(),
     });
-    const blockedRes = await syncBrokerRepliesViaImap({
-      transport: SAMPLE_TRANSPORT,
-      brokerComplianceEmail: "privacy@spokeo.com",
-      existingRequest: existing,
-      confirmationLinkPolicy: policy,
-      autoConfirm: { enabled: true, clickFn: blockedClick },
-      fetchFn,
+    expect(confirmed.returned).toEqual(confirmed.saved);
+
+    const redirected = { confirmed: false, statusCode: 200, finalUrl: "https://evil.example.invalid/phish", finalDomainTrusted: false, reason: "Redirected." };
+    expect((await openLink(redirected)).saved).toEqual({ ...pendingRes.updatedRequest, confirmationLinkStatus: "blocked" });
+    expect((await openLink({ confirmed: false, reason: "Timed out." })).saved.confirmationLinkStatus).toBe("failed");
+
+    // 4. The request or its link was replaced while the link was open, so the result is not saved
+    for (const replacement of [{ pendingConfirmationUrl: "https://www.spokeo.com/optout/confirm?token=newer" }, { ref: "req-newer123" }]) {
+      const replaced = await openLink(success, replacement);
+      expect(replaced).toEqual({ returned: undefined, saved: { ...pendingRes.updatedRequest, ...replacement } });
+    }
+
+    // 5. A reply saved while the link was open is kept
+    expect((await openLink(success, { state: "done_claimed" })).saved).toMatchObject({
+      state: "done_claimed",
+      confirmationLinkStatus: "confirmed",
     });
-    expect(blockedRes.updatedRequest.state).toBe("click_link");
-    expect(blockedRes.updatedRequest.confirmationLinkStatus).toBe("blocked");
+
+    // 6. A one-time link fails the second time, and stays confirmed
+    const used = { confirmed: false, statusCode: 410, finalUrl: url, finalDomainTrusted: true, reason: "Gone." };
+    expect((await openLink(used, confirmed.saved)).saved).toEqual(confirmed.saved);
   });
 });

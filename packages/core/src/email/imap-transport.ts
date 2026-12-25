@@ -29,6 +29,8 @@ export interface ImapReplyQuery {
   brokerDomain?: string;
   /** Only inspect messages on or after this date (defaults to 60 days ago). */
   sinceDate?: Date;
+  /** Only inspect messages that arrived before this date. */
+  beforeDate?: Date;
   /** Max candidate messages to fetch and inspect (default 15, hard cap 30). */
   maxMessages?: number;
   /** Optional AbortSignal to tear down the IMAPS socket immediately (e.g. on vault lock). */
@@ -53,6 +55,9 @@ export class ImapTransportError extends Error {
     this.name = "ImapTransportError";
   }
 }
+
+/** The server answered, but refused the command. The connection still works. */
+class ImapCommandRejectedError extends ImapTransportError {}
 
 const DEFAULT_IMAP_TIMEOUT_MS = 20_000;
 const IMAP_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
@@ -192,15 +197,17 @@ export function extractPlainTextFromEmailBody(
 }
 
 /**
- * Checks whether a fetched IMAP message genuinely belongs to a tracked broker
- * removal request so unrelated inbox mail is never misclassified.
+ * Drops inbox mail that has nothing to do with this request. This sees only one
+ * request, so it cannot tell which request a reply is about. `attributeReply`
+ * decides that.
  */
-export function matchReplyToRequest(
+export function isPossibleReply(
   reply: FetchedImapReply,
   query: ImapReplyQuery,
 ): boolean {
   const refLower = query.referenceId.toLowerCase();
-  if (reply.subject.toLowerCase().includes(refLower) || reply.text.toLowerCase().includes(refLower)) {
+  const placesForReference = [reply.subject, reply.text, reply.inReplyTo, reply.references];
+  if (placesForReference.some((value) => value?.toLowerCase().includes(refLower))) {
     return true;
   }
 
@@ -372,7 +379,7 @@ class ImapSession {
     const lines = raw.toString("latin1").replace(/\r\n/g, "\n").trimEnd().split("\n");
     const statusLine = lines[lines.length - 1] ?? "";
     if (!statusLine.startsWith(`${tag} OK`)) {
-      throw new ImapTransportError(`IMAP ${label} failed on ${this.host}.`);
+      throw new ImapCommandRejectedError(`IMAP ${label} failed on ${this.host}.`);
     }
     return { raw, statusLine };
   }
@@ -527,35 +534,46 @@ export async function fetchBrokerRepliesViaImap(
   try {
     await session.command(`EXAMINE ${escapeImapQuoted(mailbox)}`, "EXAMINE");
 
-    const candidateSeqs = new Set<number>();
     const searchClauses: string[] = [];
+    const dates = query.beforeDate
+      ? `SINCE ${sinceToken} BEFORE ${formatImapSearchDate(query.beforeDate)}`
+      : `SINCE ${sinceToken}`;
     if (query.replyAlias) {
-      searchClauses.push(`SINCE ${sinceToken} TO ${escapeImapQuoted(query.replyAlias)}`);
+      searchClauses.push(`${dates} TO ${escapeImapQuoted(query.replyAlias)}`);
     }
     if (query.referenceId) {
-      searchClauses.push(`SINCE ${sinceToken} TEXT ${escapeImapQuoted(query.referenceId)}`);
+      searchClauses.push(`${dates} TEXT ${escapeImapQuoted(query.referenceId)}`);
+    }
+    let threadSearch: string | undefined;
+    if (query.sentMessageId) {
+      const sentId = escapeImapQuoted(query.sentMessageId);
+      threadSearch = `${dates} OR HEADER In-Reply-To ${sentId} HEADER References ${sentId}`;
+      searchClauses.push(threadSearch);
     }
     if (query.brokerDomain) {
-      searchClauses.push(`SINCE ${sinceToken} FROM ${escapeImapQuoted(query.brokerDomain)}`);
+      searchClauses.push(`${dates} FROM ${escapeImapQuoted(query.brokerDomain)}`);
     }
     if (searchClauses.length === 0) {
-      searchClauses.push(`SINCE ${sinceToken}`);
+      searchClauses.push(dates);
     }
 
+    // Each search has its own limit, so a full one cannot hide what another one found.
+    const candidateSeqs = new Set<number>();
     for (const clause of searchClauses) {
       if (query.signal?.aborted) {
         throw new ImapTransportError("IMAP reply sync aborted.");
       }
-      const res = await session.command(`SEARCH ${clause}`, "SEARCH");
-      for (const seq of parseSearchSequenceNumbers(res.raw)) {
-        candidateSeqs.add(seq);
+      let res: Awaited<ReturnType<typeof session.command>>;
+      try {
+        res = await session.command(`SEARCH ${clause}`, "SEARCH");
+      } catch (err) {
+        // Some mail servers cannot search these headers. The other searches still work.
+        if (clause === threadSearch && err instanceof ImapCommandRejectedError) continue;
+        throw err;
       }
-      if (candidateSeqs.size >= maxMessages) break;
+      for (const seq of parseSearchSequenceNumbers(res.raw).slice(0, maxMessages)) candidateSeqs.add(seq);
     }
-
-    const sortedSeqs = Array.from(candidateSeqs)
-      .sort((a, b) => b - a)
-      .slice(0, maxMessages);
+    const sortedSeqs = [...candidateSeqs].sort((a, b) => b - a);
 
     const replies: FetchedImapReply[] = [];
     for (const seq of sortedSeqs) {
@@ -590,7 +608,7 @@ export async function fetchBrokerRepliesViaImap(
         text: plainText,
       };
 
-      if (matchReplyToRequest(reply, query)) {
+      if (isPossibleReply(reply, query)) {
         replies.push(reply);
       }
     }
