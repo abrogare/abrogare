@@ -162,6 +162,10 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
       },
       syncReplies: (personId: string, assignReplyId?: string) =>
         post(`/api/people/${personId}/brokers/spokeo/email-sync`, assignReplyId ? { assignReplyId } : undefined),
+      stageOf: async (personId: string) => {
+        const res = await app.request(`/api/people/${personId}/brokers/spokeo/timeline`, { headers: { cookie } });
+        return ((await res.json()) as { lifecycle: { stage: string } | null }).lifecycle?.stage;
+      },
       questions: async () => {
         const res = await app.request("/api/dashboard", { headers: { cookie } });
         expect(res.status).toBe(200);
@@ -329,6 +333,83 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
     expect((await opened).status).toBe(200);
     const request = (await store.load()).people[0]!.brokerRunHistory.spokeo!.emailRequest!;
     expect([request.state, request.confirmationLinkStatus]).toEqual(["done_claimed", "confirmed"]);
+  });
+
+  it.each(["by hand", "automatically"])("Spec 030 AC-5: a status change while a link is opened %s cannot block the vault", async (how) => {
+    const automatic = how === "automatically";
+    const initial = await store.load();
+    initial.settings!.emailTransport!.confirmLinksAutomatically = automatic;
+    await store.save(initial);
+    const url = "https://www.spokeo.com/optout/confirm?token=synthetic";
+    mailbox = [reply({ subject: "Ref: req-aaaaaaaa", text: `Please click the link to confirm your removal request:\n${url}` })];
+    const opening = checkpoint();
+    const { post, syncReplies } = await start({
+      click: async (link) => {
+        await opening.wait();
+        return { confirmed: true, statusCode: 200, finalUrl: link, finalDomainTrusted: true, reason: "Synthetic" };
+      },
+    });
+    if (!automatic) await syncReplies(ALICE);
+    const opened = automatic ? syncReplies(ALICE) : post(`/api/people/${ALICE}/brokers/spokeo/confirm-link/execute`, {});
+    await opening.reached;
+
+    const escalated = post(`/api/people/${ALICE}/brokers/spokeo/email-status`, { action: "mark_escalated" });
+    // Gives the status change time to take the vault lock before the link result needs it.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    opening.release();
+    const other = post(`/api/people/${BLAKE}/brokers/spokeo/email-status`, { action: "mark_escalated" });
+    const blocked = new Promise<string>((resolve) => setTimeout(() => resolve("blocked"), 10_000));
+    const statuses = Promise.all([opened, escalated, other]).then((all) => all.map((res) => res.status));
+    expect(await Promise.race([statuses, blocked])).toEqual([200, 200, 200]);
+
+    const request = (await store.load()).people[0]!.brokerRunHistory.spokeo!.emailRequest!;
+    expect([request.state, request.confirmationLinkStatus]).toEqual(["escalated", "confirmed"]);
+  });
+
+  it("Spec 030 AC-5: a reply to a replaced request does not change the stage of the new one", async () => {
+    const initial = await store.load();
+    initial.settings!.emailTransport!.confirmLinksAutomatically = true;
+    await store.save(initial);
+    const url = "https://www.spokeo.com/optout/confirm?token=synthetic";
+    mailbox = [reply({ subject: "Ref: req-aaaaaaaa", text: `Please click the link to confirm your removal request:\n${url}` })];
+    const opening = checkpoint();
+    const { post, syncReplies, stageOf } = await start({
+      click: async (link) => {
+        await opening.wait();
+        return { confirmed: true, statusCode: 200, finalUrl: link, finalDomainTrusted: true, reason: "Synthetic" };
+      },
+    });
+    const check = syncReplies(ALICE);
+    await opening.reached;
+    const sent = await post(`/api/people/${ALICE}/brokers/spokeo/email-status`, { action: "mark_sent", referenceId: "req-cccccccc" });
+    expect(sent.status).toBe(200);
+    opening.release();
+    expect((await check).status).toBe(200);
+
+    const request = (await store.load()).people[0]!.brokerRunHistory.spokeo!.emailRequest!;
+    expect([request.ref, request.state, request.confirmationLinkStatus]).toEqual(["req-cccccccc", "sent", undefined]);
+    expect(await stageOf(ALICE)).toBe("awaiting_broker_response");
+  });
+
+  it("Spec 030 AC-5: only the link from the saved reply can be opened by hand", async () => {
+    const url = "https://www.spokeo.com/optout/confirm?token=synthetic";
+    mailbox = [reply({ subject: "Ref: req-aaaaaaaa", text: `Please click the link to confirm your removal request:\n${url}` })];
+    const opened: string[] = [];
+    const { post, syncReplies, stageOf } = await start({
+      click: async (link) => {
+        opened.push(link);
+        return { confirmed: true, statusCode: 200, finalUrl: link, finalDomainTrusted: true, reason: "Synthetic" };
+      },
+    });
+    await syncReplies(ALICE);
+    expect(await stageOf(ALICE)).toBe("awaiting_confirmation_link");
+    const before = await store.load();
+    const other = await post(`/api/people/${ALICE}/brokers/spokeo/confirm-link/execute`, { url: `${url}-other` });
+    expect(other.status).toBe(400);
+    expect(opened).toEqual([]);
+    expect(await store.load()).toEqual(before);
+    expect((await post(`/api/people/${ALICE}/brokers/spokeo/confirm-link/execute`, { url })).status).toBe(200);
+    expect(opened).toEqual([url]);
   });
 
   it("Spec 030 AC-7: a failed save changes nothing, so a retry cannot apply the reply twice", async () => {

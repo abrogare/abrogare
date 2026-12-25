@@ -3667,7 +3667,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     const personId = c.req.param("id");
     const brokerId = c.req.param("brokerId");
 
-    return serializeEmailStatus(`${personId}:${brokerId}`, async () => {
+    const openLink = () => serializeEmailStatus(`${personId}:${brokerId}`, async () => {
       const household = await ctx.store.load();
       if (gen !== unlockGeneration || !isSessionUnlocked()) {
         return c.json({ error: "Household store is locked or not configured." }, 423);
@@ -3679,60 +3679,72 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       if (!policy) return c.json({ error: "Broker not found." }, 404);
 
       const existingReq = person.brokerRunHistory[brokerId]?.emailRequest;
-      const targetUrl =
-        (typeof body.url === "string" && body.url.trim()) ||
-        existingReq?.pendingConfirmationUrl ||
-        "";
+      const savedUrl = existingReq?.pendingConfirmationUrl;
+      const targetUrl = (typeof body.url === "string" && body.url.trim()) || savedUrl || "";
       if (!targetUrl) {
         return c.json(
           { error: "No confirmation URL provided or stored for this broker thread." },
           400,
         );
       }
-
-      const saveResult = async (result: ConfirmLinkClickResult) =>
-        existingReq &&
-        withStoreWriteLock(() =>
-          saveLinkResult(ctx.store, {
-            personId,
-            brokerId,
-            basedOn: existingReq,
-            url: targetUrl,
-            result,
-            now: new Date(now()),
-          }),
-        );
-
-      const preCheck = verifyConfirmationLinkSafety(targetUrl, policy);
-      if (!preCheck.safeToVisit) {
-        await saveResult({ confirmed: false, finalDomainTrusted: false, reason: "Unsafe link" });
+      // The result is saved on the request, so it must be about the link in its reply.
+      if (savedUrl && targetUrl !== savedUrl) {
         return c.json(
-          {
-            confirmed: false,
-            blocked: true,
-            evaluation: preCheck,
-            error: preCheck.rejectionReason || "Confirmation link failed domain safety verification.",
-          },
+          { error: "This is not the confirmation link saved for this request. Refresh and try again." },
           400,
         );
       }
 
-      const clickResult = options.confirmLinkClickFn
+      const preCheck = verifyConfirmationLinkSafety(targetUrl, policy);
+      if (!preCheck.safeToVisit) {
+        const result: ConfirmLinkClickResult = { confirmed: false, finalDomainTrusted: false, reason: "Unsafe link" };
+        return { existingReq, targetUrl, result, preCheck };
+      }
+
+      const result = options.confirmLinkClickFn
         ? await options.confirmLinkClickFn(targetUrl, policy)
         : await withBrowserPage((page) =>
             clickVerifiedConfirmationLink(page, targetUrl, policy, { allowAutoConfirm: true }),
           );
+      return { existingReq, targetUrl, result, preCheck };
+    });
 
-      if (gen !== unlockGeneration || !isSessionUnlocked()) {
-        return c.json({ error: "Household store is locked or not configured." }, 423);
-      }
+    // Other email routes take the vault lock before the request queue, so taking it
+    // inside the queue could deadlock. The save checks that nothing changed in between.
+    const opened = await openLink();
+    if (opened instanceof Response) return opened;
+    const { existingReq, targetUrl, result, preCheck } = opened;
+    if (gen !== unlockGeneration || !isSessionUnlocked()) {
+      return c.json({ error: "Household store is locked or not configured." }, 423);
+    }
+    const updatedRequest =
+      existingReq &&
+      (await withStoreWriteLock(() =>
+        saveLinkResult(ctx.store, {
+          personId,
+          brokerId,
+          basedOn: existingReq,
+          url: targetUrl,
+          result,
+          now: new Date(now()),
+        }),
+      ));
 
-      const updatedRequest = await saveResult(clickResult);
-      return c.json({
-        confirmed: clickResult.confirmed,
-        result: clickResult,
-        emailRequest: updatedRequest ?? null,
-      });
+    if (!preCheck.safeToVisit) {
+      return c.json(
+        {
+          confirmed: false,
+          blocked: true,
+          evaluation: preCheck,
+          error: preCheck.rejectionReason || "Confirmation link failed domain safety verification.",
+        },
+        400,
+      );
+    }
+    return c.json({
+      confirmed: result.confirmed,
+      result,
+      emailRequest: updatedRequest ?? null,
     });
   });
 
@@ -5345,47 +5357,57 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
     if (saved.requestSaved && saved.household && classification) {
       try {
-        await withEngineDb(ctx, saved.household, (engineDb) => {
-          engineDb.recordEmailMessage({
-            personId,
-            brokerId,
-            direction: "inbound",
-            kind:
-              classification.category === "click_link"
-                ? "confirmation_link"
-                : classification.category === "bounced"
-                  ? "bounce"
-                  : "reply",
-            referenceId: existing.ref,
-            classification: classification.category,
-            createdAt: updatedRequest.lastUpdatedAt,
-            ...(updatedRequest.lastReplyMessageId ? { messageId: updatedRequest.lastReplyMessageId } : {}),
-            ...(updatedRequest.pendingConfirmationUrl
-              ? { confirmationUrl: updatedRequest.pendingConfirmationUrl }
-              : {}),
-          });
-          const replyStage =
-            updatedRequest.state === "done_claimed" || updatedRequest.state === "no_record"
-              ? "verified_gone"
-              : updatedRequest.state === "click_link"
-                ? "awaiting_confirmation_link"
-                : updatedRequest.state === "bounced"
-                  ? "manual_blocked"
-                  : updatedRequest.state === "refused" ||
-                      updatedRequest.state === "wants_id" ||
-                      updatedRequest.state === "wants_details" ||
-                      updatedRequest.state === "escalated" ||
-                      updatedRequest.state === "final_notice_sent"
-                    ? "escalated"
-                    : "awaiting_broker_response";
-          engineDb.transitionBrokerStage(personId, brokerId, {
-            stage: replyStage,
-            slaDueAt: updatedRequest.dueAt,
-            optOutChannel: "email",
-            at: updatedRequest.lastUpdatedAt,
-            eventType: "email_reply_received",
-            summaryCode: `IMAP_${classification.category.toUpperCase()}`,
-          });
+        await withStoreWriteLock(async () => {
+          // Opening a link takes a while, so the request may have changed or been replaced since the save.
+          const latest = await ctx.store.load();
+          const current = latest.people.find((entry) => entry.id === personId)?.brokerRunHistory[brokerId]?.emailRequest;
+          await withEngineDb(
+            ctx,
+            latest,
+            (engineDb) => {
+              const handled = synced.updatedRequest;
+              engineDb.recordEmailMessage({
+                personId,
+                brokerId,
+                direction: "inbound",
+                kind:
+                  classification.category === "click_link"
+                    ? "confirmation_link"
+                    : classification.category === "bounced"
+                      ? "bounce"
+                      : "reply",
+                referenceId: existing.ref,
+                classification: classification.category,
+                createdAt: handled.lastUpdatedAt,
+                ...(handled.lastReplyMessageId ? { messageId: handled.lastReplyMessageId } : {}),
+                ...(handled.pendingConfirmationUrl ? { confirmationUrl: handled.pendingConfirmationUrl } : {}),
+              });
+              if (current?.ref !== existing.ref) return;
+              const replyStage =
+                current.state === "done_claimed" || current.state === "no_record"
+                  ? "verified_gone"
+                  : current.state === "click_link"
+                    ? "awaiting_confirmation_link"
+                    : current.state === "bounced"
+                      ? "manual_blocked"
+                      : current.state === "refused" ||
+                          current.state === "wants_id" ||
+                          current.state === "wants_details" ||
+                          current.state === "escalated" ||
+                          current.state === "final_notice_sent"
+                        ? "escalated"
+                        : "awaiting_broker_response";
+              engineDb.transitionBrokerStage(personId, brokerId, {
+                stage: replyStage,
+                slaDueAt: current.dueAt,
+                optOutChannel: "email",
+                at: current.lastUpdatedAt,
+                eventType: "email_reply_received",
+                summaryCode: `IMAP_${classification.category.toUpperCase()}`,
+              });
+            },
+            { insideStoreWriteLock: true },
+          );
         });
       } catch {
         // Non-fatal: vault emailRequest already persisted.
