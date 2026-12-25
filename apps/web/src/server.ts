@@ -1059,21 +1059,9 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             slaDueAt: law.dueAt,
           };
         },
-        executeImapSync: async (household) => {
+        executeImapSync: async function* (household) {
           const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
-          if (!runtimeMail.imapConfigured) return [];
-          const results: Array<{
-            personId: string;
-            brokerId: string;
-            referenceId?: string;
-            messageId?: string;
-            subject: string;
-            body: string;
-            sender: string;
-            classification: "confirmed" | "click_link" | "need_info" | "refused" | "bounced" | "unknown";
-            confirmationUrl?: string;
-            receivedAt?: string;
-          }> = [];
+          if (!runtimeMail.imapConfigured) return;
           const attributionFor = (current: Household) =>
             buildReplyAttributionContext(
               current,
@@ -1125,7 +1113,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
                           : cat === "bounced"
                             ? "bounced"
                             : "unknown";
-                results.push({
+                yield {
                   personId: person.id,
                   brokerId,
                   referenceId: existing.ref,
@@ -1135,11 +1123,10 @@ export function buildServer(options: WebServerOptions = {}): Hono {
                   classification: mappedClass,
                   ...(firstConfirmUrl ? { confirmationUrl: firstConfirmUrl } : {}),
                   receivedAt: new Date(now()).toISOString(),
-                });
+                };
               }
             }
           }
-          return results;
         },
         executeConfirmLink: async (validatedUrl, adapter) => {
           const household = await ctx.store.load();

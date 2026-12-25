@@ -166,6 +166,10 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
         const res = await app.request(`/api/people/${personId}/brokers/spokeo/timeline`, { headers: { cookie } });
         return ((await res.json()) as { lifecycle: { stage: string } | null }).lifecycle?.stage;
       },
+      jobTypes: async (personId: string) => {
+        const res = await app.request(`/api/engine/queue?personId=${personId}`, { headers: { cookie } });
+        return ((await res.json()) as { jobs: Array<{ jobType: string }> }).jobs.map((job) => job.jobType);
+      },
       questions: async () => {
         const res = await app.request("/api/dashboard", { headers: { cookie } });
         expect(res.status).toBe(200);
@@ -221,6 +225,27 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
       states: ["done_claimed", "done_claimed"],
       reviews: [["applied", "req-aaaaaaaa"], ["applied", "req-bbbbbbbb"]],
     });
+  });
+
+  it("Spec 030 AC-5: the background worker follows up on a saved reply when a later mailbox check fails", async () => {
+    const link = reply({
+      subject: "Ref: req-aaaaaaaa",
+      text: "Please click the link to confirm your removal request:\nhttps://www.spokeo.com/optout/confirm?token=synthetic",
+    });
+    delete link.messageId;
+    let fetches = 0;
+    const { post, stageOf, jobTypes } = await start({
+      worker: true,
+      fetch: async () => {
+        if (++fetches === 1) return [link];
+        throw new Error("Synthetic mailbox failure");
+      },
+    });
+    await post("/api/engine/jobs", { personId: ALICE, brokerId: "spokeo", jobType: "imap_sync" });
+    await expect.poll(() => fetches, { timeout: 20_000, interval: 100 }).toBeGreaterThan(1);
+    expect((await saved()).reviews).toEqual([["applied", "req-aaaaaaaa"]]);
+    await expect.poll(() => jobTypes(ALICE), { timeout: 5_000, interval: 100 }).toContain("confirm_link");
+    expect(await stageOf(ALICE)).toBe("awaiting_confirmation_link");
   });
 
   it("Spec 030 AC-5: the background worker does not overwrite an answer saved while it was fetching", async () => {

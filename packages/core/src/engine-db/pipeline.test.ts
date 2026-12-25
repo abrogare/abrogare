@@ -453,8 +453,8 @@ describe("Spec 023: Autonomous Removal Pipeline, Channel Router, Minimal-PII & S
           recipient: a.complianceEmail!,
         };
       },
-      executeImapSync: async () => [
-        {
+      executeImapSync: async function* () {
+        yield {
           personId: person.id,
           brokerId: "usphonebook",
           referenceId: "REF-1",
@@ -463,8 +463,8 @@ describe("Spec 023: Autonomous Removal Pipeline, Channel Router, Minimal-PII & S
           sender: "privacy@example.com",
           classification: "click_link",
           confirmationUrl: "https://privacy.usphonebook.com/confirm?tok=good",
-        },
-      ],
+        };
+      },
       executeConfirmLink: async (url) => {
         clickedUrls.push(url);
         return { ok: true, httpStatus: 200, summaryCode: "CONFIRM_LINK_VERIFIED" };

@@ -89,7 +89,8 @@ pr: ""
   SHALL be added to the request as it is then, and SHALL NOT replace a newer reply or
   an earlier confirmation. IF a request has a saved link, THEN only that link SHALL be
   opened by hand. A reply to a replaced request SHALL NOT change the stage of the new
-  one, and opening a link SHALL NOT block other changes to the vault.
+  one, and opening a link SHALL NOT block other changes to the vault. WHEN the background
+  worker saves a reply, it SHALL queue the next step before it checks another mailbox.
 - **AC-6:** The background worker, in-app scheduler, `email-sync` route, and MCP
   reply sync SHALL all use this rule with every known request in the household,
   including changes saved earlier in the same pass, and the sync function SHALL
@@ -169,7 +170,7 @@ pr: ""
 | AC-4 | `packages/core/src/email/reply-attribution.test.ts` | Look-alike domain and address cases |
 | AC-5 | `packages/core/src/email/reply-attribution.test.ts` | Second sync after the first request closes, is replaced, or is removed |
 | AC-5 | `packages/core/src/email/reply-sync-callers.test.ts` | Vault writes counted, and refused outside the lock. Saved request read back while its link is open |
-| AC-5 | `apps/web/src/reply-attribution-routes.test.ts` | Answer saved while the worker is fetching, and a request sent while the route is fetching, also with a one-time link. Reply saved by the worker while a link is opened by hand. Status changed or request replaced while a link is open |
+| AC-5 | `apps/web/src/reply-attribution-routes.test.ts` | Answer saved while the worker is fetching, and a request sent while the route is fetching, also with a one-time link. Reply saved by the worker while a link is opened by hand. Status changed or request replaced while a link is open. Mailbox check that fails after the worker saved a reply |
 | AC-6 | `apps/web/src/reply-attribution-routes.test.ts` | Same two-member vault through the worker and the route |
 | AC-6 | `packages/core/src/email/reply-sync-callers.test.ts` | Same two-member vault through the scheduler and MCP |
 | AC-7 | `apps/web/src/reply-attribution-routes.test.ts` | Vault read back after each choice, failed save, and overlapping save |
