@@ -5491,6 +5491,10 @@ async function saveReplyAnswer(replyId, choice) {
     `/api/people/${encodeURIComponent(choice.personId)}/brokers/${encodeURIComponent(choice.brokerId)}/email-sync`,
     { method: "POST", body: JSON.stringify({ assignReplyId: replyId }) },
   );
+  // An older server ignores the choice and answers like an ordinary mailbox check.
+  if (result.assignment !== "applied" && result.assignment !== "recorded") {
+    throw new Error("Your answer was not saved. Reload this page and try again.");
+  }
   const request = `${choice.personName}'s ${choice.brokerName} request`;
   showToast(
     result.assignment === "applied"

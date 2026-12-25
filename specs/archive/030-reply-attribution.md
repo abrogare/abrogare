@@ -95,7 +95,8 @@ pr: ""
 - **AC-7:** WHEN a question is pending, THE SYSTEM SHALL show it once under Needs
   You with the possible requests and "None of these", without suggesting one. Choosing a request SHALL
   apply the reply to it only. IF the email can no longer be found, the save fails, or the request
-  was replaced, THEN no request SHALL change and the question SHALL stay.
+  was replaced, THEN no request SHALL change and the question SHALL stay. The Dashboard
+  SHALL say an answer was saved only if the server confirms it.
 - **AC-8:** IF the chosen request is already done or has a newer reply, THEN THE
   SYSTEM SHALL record the choice without changing the request's state. This holds
   even when the newer email is no longer in the mailbox.

@@ -794,6 +794,17 @@ describe("Spec 030: choosing which request a reply is about (real Chromium)", ()
         }
       }
 
+      // A server that was rolled back ignores the choice and answers like an ordinary mailbox check.
+      const older = "**/email-sync";
+      await page.route(older, (route) => route.fulfill({ json: { fetchedCount: 2, newRepliesCount: 0 } }));
+      const unsaved = rows.filter({ hasText: "Reply sent: 12/10/2026, 11:00:00" });
+      await unsaved.locator("select").selectOption({ label: "Blake Example, Spokeo (sent 2026-12-01)" });
+      await unsaved.locator("button").click();
+      await page.getByText("Your answer was not saved.").waitFor({ timeout: 5_000 });
+      expect(await rows.count()).toBe(2);
+      await page.unroute(older);
+      await unsaved.locator("select").selectOption("");
+
       const answer = async (hour: number, option: string) => {
         const row = rows.filter({ hasText: `Reply sent: 12/10/2026, ${hour}:00:00` });
         expect(await row.locator("button").isDisabled()).toBe(true);
