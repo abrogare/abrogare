@@ -3667,7 +3667,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     const personId = c.req.param("id");
     const brokerId = c.req.param("brokerId");
 
-    const openLink = () => serializeEmailStatus(`${personId}:${brokerId}`, async () => {
+    const findLink = () => serializeEmailStatus(`${personId}:${brokerId}`, async () => {
       const household = await ctx.store.load();
       if (gen !== unlockGeneration || !isSessionUnlocked()) {
         return c.json({ error: "Household store is locked or not configured." }, 423);
@@ -3695,25 +3695,24 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         );
       }
 
-      const preCheck = verifyConfirmationLinkSafety(targetUrl, policy);
-      if (!preCheck.safeToVisit) {
-        const result: ConfirmLinkClickResult = { confirmed: false, finalDomainTrusted: false, reason: "Unsafe link" };
-        return { existingReq, targetUrl, result, preCheck };
-      }
+      return { existingReq, targetUrl, policy };
+    });
 
-      const result = options.confirmLinkClickFn
+    // Other email routes hold the vault lock while they wait for the request queue. Opening
+    // the link or saving inside the queue would block every vault change, or deadlock.
+    // The save checks that nothing changed in between.
+    const found = await findLink();
+    if (found instanceof Response) return found;
+    const { existingReq, targetUrl, policy } = found;
+    const preCheck = verifyConfirmationLinkSafety(targetUrl, policy);
+    let result: ConfirmLinkClickResult = { confirmed: false, finalDomainTrusted: false, reason: "Unsafe link" };
+    if (preCheck.safeToVisit) {
+      result = options.confirmLinkClickFn
         ? await options.confirmLinkClickFn(targetUrl, policy)
         : await withBrowserPage((page) =>
             clickVerifiedConfirmationLink(page, targetUrl, policy, { allowAutoConfirm: true }),
           );
-      return { existingReq, targetUrl, result, preCheck };
-    });
-
-    // Other email routes take the vault lock before the request queue, so taking it
-    // inside the queue could deadlock. The save checks that nothing changed in between.
-    const opened = await openLink();
-    if (opened instanceof Response) return opened;
-    const { existingReq, targetUrl, result, preCheck } = opened;
+    }
     if (gen !== unlockGeneration || !isSessionUnlocked()) {
       return c.json({ error: "Household store is locked or not configured." }, 423);
     }

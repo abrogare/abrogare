@@ -353,14 +353,14 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
     const opened = automatic ? syncReplies(ALICE) : post(`/api/people/${ALICE}/brokers/spokeo/confirm-link/execute`, {});
     await opening.reached;
 
-    const escalated = post(`/api/people/${ALICE}/brokers/spokeo/email-status`, { action: "mark_escalated" });
-    // Gives the status change time to take the vault lock before the link result needs it.
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    opening.release();
-    const other = post(`/api/people/${BLAKE}/brokers/spokeo/email-status`, { action: "mark_escalated" });
+    // Both changes must finish while the link is still open.
+    const changes = Promise.all(
+      [ALICE, BLAKE].map((id) => post(`/api/people/${id}/brokers/spokeo/email-status`, { action: "mark_escalated" })),
+    ).then((all) => all.map((res) => res.status));
     const blocked = new Promise<string>((resolve) => setTimeout(() => resolve("blocked"), 10_000));
-    const statuses = Promise.all([opened, escalated, other]).then((all) => all.map((res) => res.status));
-    expect(await Promise.race([statuses, blocked])).toEqual([200, 200, 200]);
+    expect(await Promise.race([changes, blocked])).toEqual([200, 200]);
+    opening.release();
+    expect((await opened).status).toBe(200);
 
     const request = (await store.load()).people[0]!.brokerRunHistory.spokeo!.emailRequest!;
     expect([request.state, request.confirmationLinkStatus]).toEqual(["escalated", "confirmed"]);
