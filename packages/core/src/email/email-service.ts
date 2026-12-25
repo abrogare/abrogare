@@ -285,8 +285,8 @@ function repliesAfterLastHandled(
 /**
  * Polls IMAPS read-only for replies about an existing broker email request,
  * leaves replies about any other request alone, skips replies already handled,
- * and runs the newest remaining one through `classifyBrokerReply()`. Save the
- * result with `saveReplySync()`.
+ * and applies the newest remaining one that settles something. Save the result
+ * with `saveReplySync()`.
  */
 export async function syncBrokerRepliesViaImap(
   input: SyncBrokerRepliesInput,
@@ -325,7 +325,30 @@ export async function syncBrokerRepliesViaImap(
   });
 
   const { fetched, unclearReplies } = selectRepliesForRequest(candidates, { ...input, attribution });
-  const unseen = repliesAfterLastHandled(fetched, input.existingRequest, attribution.reviews);
+  const textOf = (msg: FetchedImapReply) => (msg.subject ? `${msg.subject}\n\n${msg.text}` : msg.text);
+  const classify = (msg: FetchedImapReply) =>
+    classifyBrokerReply(textOf(msg), {
+      brokerComplianceEmail: input.brokerComplianceEmail,
+      priorRefusalCount: input.existingRequest.refusalCount,
+    });
+  const linksIn = (msg: FetchedImapReply) =>
+    input.confirmationLinkPolicy ? extractConfirmationLinks(textOf(msg), input.confirmationLinkPolicy) : [];
+  // "We received your request" must not hide an older refusal, confirmation, or link.
+  const settlesNothing = (msg: FetchedImapReply) =>
+    ["received", "unclear"].includes(classify(msg).category) && !linksIn(msg).some((link) => link.safeToVisit);
+
+  const isChosen = (msg: FetchedImapReply) => replyReviewId(msg) === input.assignReplyId;
+  const skippedIds = new Set(
+    input.assignReplyId
+      ? fetched.filter((msg) => !isChosen(msg) && settlesNothing(msg)).map(replyReviewId)
+      : [],
+  );
+  const relevant = fetched.filter((msg) => !skippedIds.has(replyReviewId(msg)));
+  const unseen = repliesAfterLastHandled(
+    relevant,
+    input.existingRequest,
+    attribution.reviews.filter((review) => !skippedIds.has(review.id)),
+  );
   const recordedIds = new Set(attribution.reviews.map((review) => review.id));
   // An answer settles one reply. The next mailbox check handles the others.
   const newlyMatched = input.assignReplyId
@@ -333,9 +356,9 @@ export async function syncBrokerRepliesViaImap(
     : fetched.map(describeReply).filter((reply) => !recordedIds.has(reply.id));
 
   if (input.assignReplyId) {
-    const chosen = fetched.findIndex((msg) => replyReviewId(msg) === input.assignReplyId);
+    const chosen = relevant.findIndex(isChosen);
     const appliesNow =
-      chosen === 0 && unseen[0] === fetched[0] && !isEmailRequestDone(input.existingRequest);
+      chosen === 0 && unseen[0] === relevant[0] && !isEmailRequestDone(input.existingRequest);
     if (!appliesNow) {
       return {
         fetchedCount: fetched.length,
@@ -363,12 +386,13 @@ export async function syncBrokerRepliesViaImap(
     };
   }
 
-  const newest = unseen[0]!;
-  const combinedReply = newest.subject ? `${newest.subject}\n\n${newest.text}` : newest.text;
-  const classification = classifyBrokerReply(combinedReply, {
-    brokerComplianceEmail: input.brokerComplianceEmail,
-    priorRefusalCount: input.existingRequest.refusalCount,
-  });
+  const applied = input.assignReplyId
+    ? unseen[0]!
+    : (unseen.find((msg) => !settlesNothing(msg)) ?? unseen[0]!);
+  const classification = classify(applied);
+  const brokerTicketId =
+    classification.brokerTicketId ??
+    (input.assignReplyId ? undefined : unseen.map((msg) => classify(msg).brokerTicketId).find(Boolean));
 
   const nextState: EmailRequestState =
     classification.category === "unclear" || classification.category === "moved"
@@ -383,17 +407,17 @@ export async function syncBrokerRepliesViaImap(
   let updatedRequest: BrokerEmailRequest = {
     ...input.existingRequest,
     state: nextState,
-    ...(classification.brokerTicketId ? { brokerTicketId: classification.brokerTicketId } : {}),
+    ...(brokerTicketId ? { brokerTicketId } : {}),
     refusalCount:
       input.existingRequest.refusalCount + (classification.isRefusalOrPushback ? 1 : 0),
-    ...(newest.messageId ? { lastReplyMessageId: newest.messageId } : {}),
+    ...(applied.messageId ? { lastReplyMessageId: applied.messageId } : {}),
     lastUpdatedAt: updatedAt,
   };
 
   let confirmationLinks: EvaluatedConfirmationLink[] | undefined;
 
   if (input.confirmationLinkPolicy) {
-    const inspected = extractConfirmationLinks(combinedReply, input.confirmationLinkPolicy);
+    const inspected = linksIn(applied);
     if (inspected.length > 0) {
       confirmationLinks = inspected;
       const safeLink = inspected.find((link) => link.safeToVisit);
@@ -419,12 +443,12 @@ export async function syncBrokerRepliesViaImap(
     newRepliesCount: input.assignReplyId ? 1 : unseen.length,
     newlyMatched,
     attribution,
-    appliedReplyId: replyReviewId(newest),
+    appliedReplyId: replyReviewId(applied),
     unclearReplies,
     ...(input.assignReplyId ? { assignment: "applied" as const } : {}),
-    latestMessageId: newest.messageId,
-    latestDate: newest.date,
-    latestSubject: newest.subject,
+    latestMessageId: applied.messageId,
+    latestDate: applied.date,
+    latestSubject: applied.subject,
     classification,
     updatedRequest,
     ...(confirmationLinks ? { confirmationLinks } : {}),

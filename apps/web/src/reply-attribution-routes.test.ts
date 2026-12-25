@@ -233,17 +233,23 @@ describe("reply attribution routes (Spec 030)", { timeout: 30_000 }, () => {
       text: "Please click the link to confirm your removal request:\nhttps://www.spokeo.com/optout/confirm?token=synthetic",
     });
     delete link.messageId;
+    const received = reply({
+      messageId: "<received@spokeo.example>",
+      subject: "Ref: req-aaaaaaaa",
+      date: "Fri, 11 Dec 2026 12:00:00 +0000",
+      text: "We have received your request.",
+    });
     let fetches = 0;
     const { post, stageOf, jobTypes } = await start({
       worker: true,
       fetch: async () => {
-        if (++fetches === 1) return [link];
+        if (++fetches === 1) return [received, link];
         throw new Error("Synthetic mailbox failure");
       },
     });
     await post("/api/engine/jobs", { personId: ALICE, brokerId: "spokeo", jobType: "imap_sync" });
     await expect.poll(() => fetches, { timeout: 20_000, interval: 100 }).toBeGreaterThan(1);
-    expect((await saved()).reviews).toEqual([["applied", "req-aaaaaaaa"]]);
+    expect((await saved()).reviews).toEqual([["applied", "req-aaaaaaaa"], ["applied", "req-aaaaaaaa"]]);
     await expect.poll(() => jobTypes(ALICE), { timeout: 5_000, interval: 100 }).toContain("confirm_link");
     expect(await stageOf(ALICE)).toBe("awaiting_confirmation_link");
   });

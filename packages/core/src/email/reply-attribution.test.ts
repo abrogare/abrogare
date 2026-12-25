@@ -10,6 +10,7 @@ import type { PeopleStore } from "../people/store.js";
 import { buildHouseholdDashboard } from "../dashboard/summary.js";
 import { mergeHouseholds } from "../sync/e2ee-envelope.js";
 import { attributeReply, buildReplyAttributionContext, replyReviewId } from "./reply-attribution.js";
+import { classifyBrokerReply } from "./reply-classifier.js";
 
 const ALICE = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const BLAKE = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -629,6 +630,31 @@ describe("reply attribution (Spec 030)", () => {
     expect(chosen.assignment).toBe("recorded");
     expect(spokeoStates(store.current())).toEqual(["sent", "wants_id"]);
   });
+
+  it.each([
+    ["received", "We have received your request. Ticket number: AB-1234", "AB-1234"],
+    ["unclear", "Thanks for being a customer.", undefined],
+  ])(
+    "Spec 030 AC-8: a newer reply that settles nothing (%s) does not hide an older one",
+    async (category, text, ticket) => {
+      expect(classifyBrokerReply(text).category).toBe(category);
+      const newer = { messageId: "<newer@spokeo.example>", date: "Fri, 11 Dec 2026 12:00:00 +0000", text };
+      const store = memoryStore(household());
+      const named = [reply({ ...newer, subject: "Ref: req-bbbbbbbb" }), reply({ subject: "Ref: req-bbbbbbbb" })];
+      await syncAndSave(store, BLAKE, named);
+      expect(spokeoStates(store.current())).toEqual(["sent", "done_claimed"]);
+      expect(requestOf(store.current(), BLAKE, "spokeo").brokerTicketId).toBe(ticket);
+
+      // The user answers the newer question first.
+      const asked = memoryStore(household());
+      const unnamed = [reply(newer), reply()];
+      await syncAndSave(asked, BLAKE, unnamed);
+      await syncAndSave(asked, BLAKE, unnamed, { assignReplyId: replyReviewId(unnamed[0]!) });
+      const older = await syncAndSave(asked, BLAKE, unnamed, { assignReplyId: replyReviewId(unnamed[1]!) });
+      expect(older.assignment).toBe("applied");
+      expect(spokeoStates(asked.current())).toEqual(["sent", "done_claimed"]);
+    },
+  );
 
   it("Spec 030 AC-7: Needs You shows one question with every possible request until it is moot", async () => {
     const store = memoryStore(household());

@@ -102,7 +102,9 @@ pr: ""
   SHALL say an answer was saved only if the server confirms it.
 - **AC-8:** IF the chosen request is already done or has a newer reply, THEN THE
   SYSTEM SHALL record the choice without changing the request's state. This holds
-  even when the newer email is no longer in the mailbox.
+  even when the newer email is no longer in the mailbox. A newer email SHALL NOT
+  hide an older reply found in the same check, or chosen by the user, if it only
+  acknowledges the request or is unclear, and has no safe confirmation link.
 - **AC-9:** Reply records SHALL hold only a one-way message id, internal request
   ids, the sender's domain, dates, and the request's earlier state and refusal
   count, all inside the encrypted vault. MCP output SHALL expose only a count.
@@ -176,7 +178,7 @@ pr: ""
 | AC-7 | `apps/web/src/reply-attribution-routes.test.ts` | Vault read back after each choice, failed save, and overlapping save |
 | AC-7 | `packages/core/src/email/imap-transport.test.ts` | Chosen email behind 39 newer ones on a local IMAP server |
 | AC-7 | `apps/web/src/ui-e2e.test.ts` | Real Chromium at three widths, then the vault read back |
-| AC-8 | `packages/core/src/email/reply-attribution.test.ts` | Older reply chosen after a newer one |
+| AC-8 | `packages/core/src/email/reply-attribution.test.ts` | Older reply chosen after a newer one. Acknowledgement or unclear email newer than a deletion notice |
 | AC-9 | `apps/web/src/reply-attribution-routes.test.ts` | Saved record searched for reply text and addresses |
 | AC-9 | `packages/core/src/email/reply-sync-callers.test.ts` | Exact MCP output compared |
 | AC-10 | `packages/core/src/email/reply-attribution.test.ts` | Real vault merge of two and three devices, in every order and repeated |
