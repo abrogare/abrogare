@@ -2972,6 +2972,9 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     checkIdleTimeout();
     const source = resolveUnlockSource();
     const locked = !isSessionUnlocked();
+    // False when another browser has since unlocked the vault, even though it isn't locked.
+    const sessionActive =
+      !locked && tokensEqual(parseCookieValue(c.req.header("cookie"), SESSION_COOKIE_NAME), sessionToken);
     const idleDeadline =
       !locked && sessionIdleTimeoutMs > 0 && lastActivityAt !== null
         ? lastActivityAt + sessionIdleTimeoutMs
@@ -2985,6 +2988,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       return c.json({
         source: source.kind,
         locked,
+        sessionActive,
         storeConfigured: true,
         storeExists: true,
         storeLabel: `Bitwarden Secrets Manager (${source.secretId.slice(0, 8)}...)`,
@@ -2998,6 +3002,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     return c.json({
       source: source.kind,
       locked,
+      sessionActive,
       storeConfigured: Boolean(storePath),
       storeExists: await storeExists(),
       storeLabel: storePath ?? null,

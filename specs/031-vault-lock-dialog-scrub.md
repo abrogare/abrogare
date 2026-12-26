@@ -81,16 +81,23 @@ pr: ""
   idle timeout, THE SYSTEM SHALL return `idleRemainingMs`, the server-clock
   milliseconds until expiry (≥ 0). IF the session is locked or the timeout is
   disabled, THEN THE SYSTEM SHALL return `null`. Calling the endpoint SHALL NOT
-  extend the deadline.
+  extend the deadline. (An active interactive broker run pauses idle expiry, as
+  before, so the deadline moves while one is running.) The endpoint SHALL also
+  return `sessionActive`: whether the caller's own session cookie is the live
+  session.
 - **AC-2:** WHILE the tab shows an unlocked session, THE SYSTEM SHALL re-check
   `/api/unlock/status` no later than `idleRemainingMs` + 1 s after each status
   response, and at least every 60 s. It SHALL also re-check when the tab
   becomes visible (`visibilitychange`, `pageshow`). IF a check fails after the
   last known deadline has passed, THEN THE SYSTEM SHALL treat the vault as
-  locked.
+  locked. A `200` answer without a boolean `locked` counts as a failed check.
 - **AC-3:** WHEN any check or API response shows the vault locked (idle
-  expiry, a lock from another tab or client, or 401/423), THE SYSTEM SHALL run
-  the same cleanup as manual Lock, with no further user action.
+  expiry, a lock from another tab or client, a session taken over by another
+  browser, or 401/423), THE SYSTEM SHALL run the same cleanup as manual Lock,
+  with no further user action. WHEN the server confirms a manual Lock, THE
+  SYSTEM SHALL show the lock screen even if the next status check fails. IF the
+  Lock request itself fails, THEN THE SYSTEM SHALL say so and SHALL NOT show the
+  lock screen.
 - **AC-4:** WHEN cleanup runs, THE SYSTEM SHALL hide every `.modal-backdrop`
   and clear what each dialog holds:
   - person editor: fields, addresses, id, and the `Edit <name>` heading;
@@ -110,7 +117,10 @@ pr: ""
   and a proof image fetched before the lock SHALL NOT be shown after it. A stale
   "unlocked" status answer SHALL NOT bring the app back after a lock.
 - **AC-6:** WHEN the vault is unlocked again after cleanup, THE SYSTEM SHALL
-  reopen dialogs empty and fully usable, with no uncaught page errors.
+  reopen dialogs empty and fully usable, with no uncaught page errors. A check
+  that was sent before the lock SHALL NOT lock the new session. Settings SHALL
+  NOT save until the stored values have loaded, because cleanup leaves the form
+  on blanks and defaults.
 
 ## Boundaries & Failure Modes
 

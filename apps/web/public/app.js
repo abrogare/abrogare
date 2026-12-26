@@ -750,13 +750,27 @@ function noteUnlockedStatus(status) {
   scheduleLockCheck();
 }
 
+/** Reports `locked` for this browser: a vault that another browser has taken over counts too. */
+async function fetchUnlockStatus(options) {
+  const status = await api("/api/unlock/status", options);
+  // A proxy or sign-in page can answer 200 as well. That proves nothing about the vault.
+  if (typeof status.locked !== "boolean") throw new Error("Abrogare didn't answer the lock check.");
+  return { ...status, locked: status.locked || status.sessionActive === false };
+}
+
 async function checkVaultLock() {
   if (appShell.hidden) return;
+  const epoch = lockEpoch;
   let status = null;
   try {
-    status = await api("/api/unlock/status", { signal: AbortSignal.timeout(LOCK_CHECK_TIMEOUT_MS) });
+    status = await fetchUnlockStatus({ signal: AbortSignal.timeout(LOCK_CHECK_TIMEOUT_MS) });
   } catch {
-    // Unreachable. Before the deadline that proves nothing, so try again later.
+    // No usable answer. Before the deadline that proves nothing, so try again later.
+  }
+  if (epoch !== lockEpoch) {
+    // The tab was locked, and maybe unlocked again, since this was asked. The answer is out of date.
+    scheduleLockCheck();
+    return;
   }
   if (status && !status.locked) {
     noteUnlockedStatus(status);
@@ -778,7 +792,7 @@ window.addEventListener("pageshow", () => void checkVaultLock());
 async function handleSessionLost(httpStatus) {
   clearLockedSessionUi();
   try {
-    // On 401 another browser holds the session, so the vault itself still reports "unlocked".
+    // A 401 is final: if the status said otherwise, the tab would keep refreshing and failing.
     await refreshUnlockStatus({ sessionLost: httpStatus === 401 });
   } catch {
     showLockScreen(lastUnlockStatus);
@@ -855,7 +869,7 @@ function showLockScreen(status) {
 async function refreshUnlockStatus({ sessionLost = false } = {}) {
   stopPolling();
   const epoch = lockEpoch;
-  const status = await api("/api/unlock/status");
+  const status = await fetchUnlockStatus();
   if (sessionLost || status.locked) {
     showLockScreen(status);
     return;
@@ -936,8 +950,21 @@ bwsUnlockButton.addEventListener("click", async () => {
 
 lockButton.addEventListener("click", async () => {
   clearLockedSessionUi();
-  await api("/api/lock", { method: "POST" });
-  await refreshUnlockStatus();
+  try {
+    await api("/api/lock", { method: "POST" });
+  } catch (err) {
+    // On 401 or 423 the tab is already on its way to the lock screen.
+    if (err.status !== 401 && err.status !== 423) {
+      showToast("The vault couldn't be locked. Try again.", "danger");
+    }
+    return;
+  }
+  try {
+    await refreshUnlockStatus();
+  } catch {
+    // The server confirmed the lock, so a failed status check must not leave the app on screen.
+    showLockScreen(lastUnlockStatus);
+  }
   showToast("Vault locked and memory cleared.", "info");
 });
 
@@ -5033,6 +5060,7 @@ async function openSettingsModal() {
     void loadMcpSettingsCard();
     void loadUpdatesSettingsCard();
     if (settingsForm) settingsForm.dataset.loaded = "true";
+    settingsError.hidden = true;
   } catch (err) {
     settingsError.textContent = err.message;
     settingsError.hidden = false;
@@ -5328,6 +5356,12 @@ if (settingsForm) {
     ev.preventDefault();
     settingsError.hidden = true;
     settingsFeedback.hidden = true;
+    // Until the saved values arrive the form holds blanks and defaults, and saving would overwrite them.
+    if (settingsForm.dataset.loaded !== "true") {
+      settingsError.textContent = "Your settings haven't loaded yet. Wait a moment, or close Settings and open it again.";
+      settingsError.hidden = false;
+      return;
+    }
     const timeoutSec = Number(settingFlaresolverrTimeout.value || 90);
     const idleMin = Number(settingIdleMinutes.value === "" ? 15 : settingIdleMinutes.value);
     const minDelaySec = Number(

@@ -52,7 +52,7 @@ All `ABROGARE_*` variables also honor legacy `OPTOUTOS_*` aliases where document
 | Method & Path | Auth Required | Response |
 |---|---|---|
 | `GET /api/health` | None | `200 { status: "ok", service: "abrogare-web" }` — zero-PII liveness probe that never reports lock state |
-| `GET /api/unlock/status` | None | `200 { source, locked, storeConfigured, storeExists, storeLabel, idleTimeoutMinutes, expiresAt, idleRemainingMs }`. `idleRemainingMs` is the time left before idle auto-lock, or `null` when locked or when the idle timeout is off. Polling it does not extend the session |
+| `GET /api/unlock/status` | None | `200 { source, locked, sessionActive, storeConfigured, storeExists, storeLabel, idleTimeoutMinutes, expiresAt, idleRemainingMs }`. `sessionActive` is `true` only when the request carries the live session cookie, so it is `false` after another browser takes over the session. `idleRemainingMs` is the time left before idle auto-lock, or `null` when locked or when the idle timeout is off. Polling it does not extend the session. An interactive broker run pauses the idle timer while it is active |
 | `POST /api/unlock` | Origin check | Body `{ passphrase }` (plus `confirmPassphrase` on first setup), or no passphrase in Bitwarden mode; sets the `HttpOnly; SameSite=Strict` session cookie (`200`), or returns `401`/`429` |
 | `POST /api/lock` | Session (while unlocked) + Origin check | Wipes the in-memory vault session, zeroes credentials, disarms the background scheduler, and expires the session cookie (`200 { locked: true }`) |
 | `GET /api/system/status` | Optional (`?probe=1` requires unlocked session) | Non-PII solver availability, broker/catalog counts, active cooldowns (unlocked only), and scheduler status |

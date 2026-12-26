@@ -189,7 +189,11 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
 
   async function newContext(): Promise<BrowserContext> {
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
-    cleanups.push(() => context.close());
+    cleanups.push(async () => {
+      // Handlers still running when a test ends would otherwise fail on the closed browser.
+      for (const page of context.pages()) await page.unrouteAll({ behavior: "ignoreErrors" });
+      await context.close();
+    });
     return context;
   }
 
@@ -300,16 +304,24 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     expect((await inspect(page)).open).toEqual(["person-modal-backdrop"]);
   }, 60_000);
 
-  it("Spec 031 AC-2: keeps the tab open while the server is briefly unreachable, then locks once the deadline passes", async () => {
+  it.each([
+    { failure: "is unreachable", url: "**/api/**", answer: (route: Route) => route.abort() },
+    {
+      failure: "is hidden behind a page that isn't Abrogare's",
+      url: "**/api/unlock/status",
+      answer: (route: Route) => route.fulfill({ contentType: "text/html", body: "<h1>Sign in to the network</h1>" }),
+    },
+  ])("Spec 031 AC-2: keeps the tab open while the server $failure, then locks once the deadline passes", async ({ url, answer }) => {
     const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES), { fakeClock: true });
     await clickMemberButton(page, "Edit");
-    await page.route("**/api/**", (route) => route.abort());
+    await page.route(url, answer);
 
     for (let minute = 1; minute <= 14; minute += 1) {
-      const failed = page.waitForEvent("requestfailed");
+      const settled = Promise.race([page.waitForEvent("requestfinished"), page.waitForEvent("requestfailed")]);
       await page.clock.runFor(60_000);
-      await failed;
-      await page.waitForLoadState("networkidle");
+      await settled;
+      // The page must handle the answer and set its next timer before the clock moves on.
+      await page.waitForTimeout(100);
     }
     expect((await inspect(page)).open).toEqual(["person-modal-backdrop"]);
 
@@ -429,6 +441,98 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
 
     await waitForLockScreen(page);
     expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
+  }, 60_000);
+
+  it("Spec 031 AC-3: manual Lock shows the lock screen even when the next status check fails", async () => {
+    const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
+    await page.route("**/api/unlock/status", (route) => route.abort());
+    await page.click("#lock-button");
+
+    await waitForLockScreen(page);
+    expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it("Spec 031 AC-3: a Lock request that fails says so instead of showing a lock that did not happen", async () => {
+    const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
+    await clickMemberButton(page, "Edit");
+    await page.route("**/api/lock", (route) => route.abort(), { times: 1 });
+    await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
+
+    await page.locator("#toast-container", { hasText: "couldn't be locked" }).waitFor({ timeout: 5_000 });
+    expect(await inspect(page)).toMatchObject({ lockScreen: false, shell: true, open: [] });
+
+    await page.click("#lock-button");
+    await waitForLockScreen(page);
+    expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it("Spec 031 AC-3: an idle tab locks when another browser has taken over the session", async () => {
+    const baseUrl = await serve(FIFTEEN_MINUTES);
+    const { page, pageErrors } = await openTab(baseUrl, { fakeClock: true });
+    await clickMemberButton(page, "Edit");
+
+    // Locked and unlocked again between two checks, so the vault itself never looks locked to this tab.
+    const other = (await newContext()).request;
+    const headers = { Origin: baseUrl };
+    expect((await other.post(`${baseUrl}/api/unlock`, { data: { passphrase: PASS }, headers })).status()).toBe(200);
+    expect((await other.post(`${baseUrl}/api/lock`, { headers })).status()).toBe(200);
+    expect((await other.post(`${baseUrl}/api/unlock`, { data: { passphrase: PASS }, headers })).status()).toBe(200);
+
+    await page.clock.runFor(60_000);
+    await waitForLockScreen(page, 5_000);
+    expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it("Spec 031 AC-6: a slow locked answer does not lock a session that was unlocked again", async () => {
+    const baseUrl = await serve(FIFTEEN_MINUTES);
+    const context = await newContext();
+    const { page, pageErrors } = await openTab(baseUrl, { context });
+    const { page: otherTab } = await openTab(baseUrl, { context, unlocked: true });
+    await otherTab.click("#lock-button");
+    await waitForLockScreen(otherTab);
+
+    const slowCheck = await holdResponse(page, "**/api/unlock/status");
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await slowCheck.held;
+    await page.evaluate(() => (document.querySelector('[data-nav="household"]') as HTMLElement).click());
+    await waitForLockScreen(page);
+    await submitPassphrase(page);
+    await clickMemberButton(page, "Edit");
+    await slowCheck.release();
+    await page.waitForTimeout(500);
+
+    // Other requests can bring the app back, but a wrongly closed editor stays closed.
+    expect(await inspect(page)).toMatchObject({ lockScreen: false, shell: true, open: ["person-modal-backdrop"] });
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it("Spec 031 AC-6: Settings can't be saved over with blank values before they load after an unlock", async () => {
+    const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
+    await page.click("#lock-button");
+    await waitForLockScreen(page);
+    await submitPassphrase(page);
+    let saves = 0;
+    page.on("request", (req) => {
+      if (req.method() === "PUT" && req.url().endsWith("/api/settings")) saves += 1;
+    });
+
+    const settings = await holdResponse(page, "**/api/settings");
+    await page.click("#open-settings-button");
+    await settings.held;
+    await page.click("#settings-save-button");
+    await page.waitForSelector("#settings-error:not([hidden])", { timeout: 5_000 });
+    expect(saves).toBe(0);
+
+    await settings.release();
+    await page.waitForSelector('#settings-form[data-loaded="true"]');
+    expect(await page.isHidden("#settings-error")).toBe(true);
+    await page.click("#settings-save-button");
+    await page.waitForSelector("#settings-modal-backdrop", { state: "hidden" });
+    expect(saves).toBe(1);
+    expect(pageErrors).toEqual([]);
   }, 60_000);
 
   it("Spec 031 AC-5: a stale unlocked answer does not bring the app back after a lock", async () => {
@@ -623,6 +727,8 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     // The proof button only appears for a broker with recorded evidence.
     await page.route(`**/api/people/${PERSON_ID}/dashboard`, async (route) => {
       const response = await route.fetch();
+      // A lock can cut this request off, and then the answer isn't a list.
+      if (!response.ok()) return route.fulfill({ response });
       const rows = (await response.json()) as Record<string, unknown>[];
       await route.fulfill({
         response,

@@ -211,6 +211,32 @@ describe("Web security hardening (DISA ASD STIG V6R5 + CIS controls)", () => {
     expect(await readRemaining(neverIdle)).toMatchObject({ locked: false, idleRemainingMs: null });
   });
 
+  it("Spec 031 AC-1: tells a browser whether its own session is the active one", async () => {
+    const app = buildServer({ sessionIdleTimeoutMs: 15 * 60 * 1000 });
+    const passphrase = "session-active-pass";
+    const unlock = async (): Promise<string> =>
+      extractSessionCookie(
+        await app.request("/api/unlock", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ passphrase, confirmPassphrase: passphrase }),
+        }),
+      );
+    const status = async (cookie?: string): Promise<unknown> =>
+      (await app.request("/api/unlock/status", cookie ? { headers: { Cookie: cookie } } : {})).json();
+
+    const first = await unlock();
+    expect(await status(first)).toMatchObject({ locked: false, sessionActive: true });
+    expect(await status()).toMatchObject({ locked: false, sessionActive: false });
+
+    const second = await unlock();
+    expect(await status(first)).toMatchObject({ locked: false, sessionActive: false });
+    expect(await status(second)).toMatchObject({ locked: false, sessionActive: true });
+
+    await app.request("/api/lock", { method: "POST", headers: { Cookie: second } });
+    expect(await status(second)).toMatchObject({ locked: true, sessionActive: false });
+  });
+
   it("Spec 031 AC-1: reports the remaining idle time for a Bitwarden vault", async () => {
     process.env.BWS_ACCESS_TOKEN = "token-value";
     process.env.ABROGARE_BWS_SECRET_ID = "secret-123";
