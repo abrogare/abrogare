@@ -357,17 +357,28 @@ let emailSendInFlight = false;
 let emailSyncInFlight = false;
 
 // ==================== API HELPER ====================
+/** Goes up on every lock. Work that started under an older value must not touch the page. */
+let lockEpoch = 0;
+
 async function api(path, options) {
   const opts = options || {};
+  const epoch = lockEpoch;
   const res = await fetch(path, {
     credentials: "same-origin",
     ...opts,
     headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
   });
   const body = await res.json().catch(() => ({}));
+  const isUnlockCall = path === "/api/unlock" || path === "/api/unlock/status";
+  if (!isUnlockCall && epoch !== lockEpoch) {
+    const err = new Error("The vault was locked before this finished.");
+    err.status = 423;
+    throw err;
+  }
   if (!res.ok) {
-    if ((res.status === 401 || res.status === 423) && path !== "/api/unlock" && path !== "/api/unlock/status") {
-      void refreshUnlockStatus();
+    // On the lock screen there is no session left to lose, and reacting again would loop.
+    if ((res.status === 401 || res.status === 423) && !isUnlockCall && !appShell.hidden) {
+      void handleSessionLost(res.status);
     }
     const err = new Error(body.error || `Request failed (${res.status})`);
     err.status = res.status;
@@ -638,110 +649,239 @@ togglePassphraseBtn.addEventListener("click", () => {
   togglePassphraseBtn.textContent = showing ? "Show" : "Hide";
 });
 
-async function refreshUnlockStatus() {
+// ==================== VAULT LOCK ====================
+const LOCK_CHECK_MAX_MS = 60_000;
+const LOCK_CHECK_GRACE_MS = 250;
+const LOCK_CHECK_TIMEOUT_MS = 10_000;
+let lockCheckTimer = null;
+let idleDeadline = null;
+let lastUnlockStatus = null;
+
+/** Closes every dialog and empties it, so no household data stays behind the lock screen. */
+function clearDialogs() {
+  closePersonEditor();
+  personEditorHeading.textContent = "Add Household Member";
+  addressesContainer.replaceChildren();
+
+  closeConfirmModal();
+  confirmModalMessage.textContent = "";
+
+  closeReviewModal();
+  reviewModalTitle.textContent = "";
+  reviewModalSubtitle.textContent = "";
+  for (const img of reviewModalBody.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+  reviewModalBody.replaceChildren();
+
+  closeEngineQueueModal();
+  if (engineQueueStats) engineQueueStats.replaceChildren();
+  if (engineQueueList) engineQueueList.replaceChildren();
+
+  closeSettingsModal();
+  if (settingsForm) settingsForm.dataset.loaded = "false";
+  const mcpTokenPreview = document.getElementById("setting-mcp-token-preview");
+  if (mcpTokenPreview) mcpTokenPreview.textContent = "";
+  const mcpSnippets = document.getElementById("mcp-snippets-wrap");
+  if (mcpSnippets) mcpSnippets.hidden = true;
+
+  for (const message of [
+    personFormError,
+    settingsError,
+    settingsFeedback,
+    emailTestFeedback,
+    document.getElementById("mcp-feedback"),
+  ]) {
+    if (!message) continue;
+    message.textContent = "";
+    message.hidden = true;
+  }
+
+  // Covers every dialog, so one added later is closed and emptied too.
+  for (const dialog of document.querySelectorAll(".modal-backdrop")) {
+    dialog.hidden = true;
+    for (const form of dialog.querySelectorAll("form")) form.reset();
+    for (const field of dialog.querySelectorAll("input, textarea")) {
+      if (field.type !== "checkbox" && field.type !== "radio") field.value = "";
+    }
+  }
+  // The alias example repeats the From address, so redraw it from the emptied fields.
+  updateEmailAliasControls();
+}
+
+/** The one cleanup for manual Lock, a lock from elsewhere, and idle expiry. */
+function clearLockedSessionUi() {
+  lockEpoch += 1;
   stopPolling();
-  const status = await api("/api/unlock/status");
+  stopSchedulerPolling();
+  currentPersonId = null;
+  latestResultsByBroker.clear();
+  cachedDashboard = null;
+  // Only when a session was on screen, so a first visit still opens on the overview.
+  if (!appShell.hidden) activeView = "household";
+  if (navCountNeedsYou) {
+    navCountNeedsYou.textContent = "0";
+    navCountNeedsYou.className = "nav-badge";
+  }
+  if (directoryController) directoryController.clearAndReset();
+  if (consumerUxController) consumerUxController.reset();
+  clearDialogs();
+  toastContainer.replaceChildren();
+  const lockedSchedStatus = document.getElementById("setting-scheduler-status-text");
+  if (lockedSchedStatus) lockedSchedStatus.textContent = "Scheduler is off.";
+  const lockedSchedRow = document.getElementById("status-scheduler");
+  if (lockedSchedRow) setStatusRow(lockedSchedRow, "dot-muted", "Off");
+}
 
-  if (status.locked) {
-    cachedDashboard = null;
-    if (navCountNeedsYou) {
-      navCountNeedsYou.textContent = "0";
-      navCountNeedsYou.className = "nav-badge";
-    }
-    activeReviewBrokerId = null;
-    clearEmailModalState();
-    if (directoryController) directoryController.clearAndReset();
-    if (consumerUxController) consumerUxController.reset();
-    if (settingsModalBackdrop) settingsModalBackdrop.hidden = true;
-    if (schedulerPollTimer) {
-      clearTimeout(schedulerPollTimer);
-      schedulerPollTimer = null;
-    }
-    const lockedSchedStatus = document.getElementById("setting-scheduler-status-text");
-    if (lockedSchedStatus) lockedSchedStatus.textContent = "Scheduler is off.";
-    const lockedSchedRow = document.getElementById("status-scheduler");
-    if (lockedSchedRow) setStatusRow(lockedSchedRow, "dot-muted", "Off");
-    reviewModalBackdrop.hidden = true;
-    unlockScreen.hidden = false;
-    appShell.hidden = true;
-    lockButton.hidden = true;
-    unlockError.hidden = true;
+/** Nothing tells an idle tab that the vault locked, so it asks at the deadline and every minute. */
+function scheduleLockCheck() {
+  clearTimeout(lockCheckTimer);
+  lockCheckTimer = null;
+  if (appShell.hidden) return;
+  const untilDeadline =
+    idleDeadline === null || idleDeadline <= Date.now()
+      ? LOCK_CHECK_MAX_MS
+      : idleDeadline - Date.now() + LOCK_CHECK_GRACE_MS;
+  lockCheckTimer = setTimeout(() => void checkVaultLock(), Math.min(LOCK_CHECK_MAX_MS, untilDeadline));
+}
 
-    const isBws = status.source === "bws";
-    isFirstTimeSetup = !isBws && status.storeConfigured && !status.storeExists;
+function noteUnlockedStatus(status) {
+  lastUnlockStatus = status;
+  idleDeadline =
+    typeof status.idleRemainingMs === "number" ? Date.now() + status.idleRemainingMs : null;
+  scheduleLockCheck();
+}
 
-    unlockModeBadge.className = `badge ${isBws ? "badge-emerald" : isFirstTimeSetup ? "badge-sky" : "badge-emerald"}`;
-    unlockModeBadge.textContent = isBws
-      ? "BITWARDEN SECRETS MANAGER"
-      : isFirstTimeSetup
-        ? "FIRST-TIME SETUP · NEW VAULT"
-        : "AES-256-GCM LOCAL VAULT";
-
-    unlockHeading.textContent = isBws
-      ? "Unlock Household Vault"
-      : isFirstTimeSetup
-        ? "Create Your Encrypted Vault"
-        : "Unlock Household Vault";
-
-    unlockSourceNote.textContent = isBws
-      ? "One-click unlock using your configured Bitwarden secret."
-      : isFirstTimeSetup
-        ? "Create a new passphrase to encrypt your local household store. Auto-locks after 15 min idle."
-        : "Enter the passphrase you created for this local household store. Auto-locks after 15 min idle.";
-
-    if (status.storeLabel) {
-      unlockStoreKind.textContent = isBws ? "Secret ID" : "Local File";
-      const displayLabel = isBws
-        ? status.storeLabel.replace(/^Bitwarden Secrets Manager\s*\((.+)\)$/i, "$1")
-        : status.storeLabel;
-      unlockStoreLabel.textContent = displayLabel;
-      unlockStoreLabel.title = status.storeLabel;
-      unlockStoreChip.hidden = false;
-    } else {
-      unlockStoreChip.hidden = true;
-    }
-
-    bwsUnlockBox.hidden = !isBws;
-    const bwsLanSecretRow = document.getElementById("bws-lan-secret-row");
-    const bwsLanSecretInput = document.getElementById("bws-lan-secret-input");
-    if (bwsLanSecretRow) {
-      bwsLanSecretRow.hidden = !(isBws && status.bwsLanUnlockSecretRequired);
-    }
-    if (bwsLanSecretInput) {
-      bwsLanSecretInput.value = "";
-    }
-    firstTimeCallout.hidden = !isFirstTimeSetup;
-    storeUnconfiguredWarning.hidden = isBws || status.storeConfigured;
-    unlockForm.hidden = isBws || !status.storeConfigured;
-    strengthMeter.hidden = !isFirstTimeSetup;
-    confirmPassphraseRow.hidden = !isFirstTimeSetup;
-    confirmPassphraseInput.required = isFirstTimeSetup;
-    firstTimeWarning.hidden = !isFirstTimeSetup;
-    passphraseLabel.textContent = isFirstTimeSetup ? "Choose a new passphrase" : "Passphrase";
-    passphraseInput.placeholder = isFirstTimeSetup ? "Create a strong passphrase…" : "Enter your passphrase…";
-    unlockSubmitButton.textContent = isFirstTimeSetup ? "Create & Unlock Vault" : "Unlock Vault";
-    updatePassphraseFeedback();
-    void refreshSystemStatus({ probe: false });
+async function checkVaultLock() {
+  if (appShell.hidden) return;
+  let status = null;
+  try {
+    status = await api("/api/unlock/status", { signal: AbortSignal.timeout(LOCK_CHECK_TIMEOUT_MS) });
+  } catch {
+    // Unreachable. Before the deadline that proves nothing, so try again later.
+  }
+  if (status && !status.locked) {
+    noteUnlockedStatus(status);
+  } else if (status) {
+    showLockScreen(status);
+  } else if (idleDeadline !== null && Date.now() >= idleDeadline) {
+    showLockScreen(lastUnlockStatus);
   } else {
-    unlockScreen.hidden = true;
-    appShell.hidden = false;
-    lockButton.hidden = false;
-    sidebarVaultLabel.textContent =
-      status.source === "bws" ? "Bitwarden Vault" : "Local AES-256-GCM";
+    scheduleLockCheck();
+  }
+}
 
-    await Promise.all([refreshHousehold(), refreshOverview(), refreshSystemStatus({ probe: true })]);
-    if (activeView === "brokers") {
-      setActiveView("brokers");
-      await refreshDashboard();
-    } else if (activeView === "logs") {
-      setActiveView("logs");
-      await refreshLogs();
-    } else if (activeView === "directory") {
-      setActiveView("directory");
-      if (directoryController) await directoryController.refresh();
-    } else {
-      setActiveView(activeView);
-    }
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") void checkVaultLock();
+});
+window.addEventListener("pageshow", () => void checkVaultLock());
+
+/** A 401 or 423 while the app is on screen: this tab no longer has a session. */
+async function handleSessionLost(httpStatus) {
+  clearLockedSessionUi();
+  try {
+    // On 401 another browser holds the session, so the vault itself still reports "unlocked".
+    await refreshUnlockStatus({ sessionLost: httpStatus === 401 });
+  } catch {
+    showLockScreen(lastUnlockStatus);
+  }
+}
+
+function showLockScreen(status) {
+  clearLockedSessionUi();
+  clearTimeout(lockCheckTimer);
+  lockCheckTimer = null;
+  idleDeadline = null;
+  unlockScreen.hidden = false;
+  appShell.hidden = true;
+  lockButton.hidden = true;
+  unlockError.hidden = true;
+
+  const isBws = status.source === "bws";
+  isFirstTimeSetup = !isBws && status.storeConfigured && !status.storeExists;
+
+  unlockModeBadge.className = `badge ${isBws ? "badge-emerald" : isFirstTimeSetup ? "badge-sky" : "badge-emerald"}`;
+  unlockModeBadge.textContent = isBws
+    ? "BITWARDEN SECRETS MANAGER"
+    : isFirstTimeSetup
+      ? "FIRST-TIME SETUP · NEW VAULT"
+      : "AES-256-GCM LOCAL VAULT";
+
+  unlockHeading.textContent = isBws
+    ? "Unlock Household Vault"
+    : isFirstTimeSetup
+      ? "Create Your Encrypted Vault"
+      : "Unlock Household Vault";
+
+  unlockSourceNote.textContent = isBws
+    ? "One-click unlock using your configured Bitwarden secret."
+    : isFirstTimeSetup
+      ? "Create a new passphrase to encrypt your local household store. Auto-locks after 15 min idle."
+      : "Enter the passphrase you created for this local household store. Auto-locks after 15 min idle.";
+
+  if (status.storeLabel) {
+    unlockStoreKind.textContent = isBws ? "Secret ID" : "Local File";
+    const displayLabel = isBws
+      ? status.storeLabel.replace(/^Bitwarden Secrets Manager\s*\((.+)\)$/i, "$1")
+      : status.storeLabel;
+    unlockStoreLabel.textContent = displayLabel;
+    unlockStoreLabel.title = status.storeLabel;
+    unlockStoreChip.hidden = false;
+  } else {
+    unlockStoreChip.hidden = true;
+  }
+
+  bwsUnlockBox.hidden = !isBws;
+  const bwsLanSecretRow = document.getElementById("bws-lan-secret-row");
+  const bwsLanSecretInput = document.getElementById("bws-lan-secret-input");
+  if (bwsLanSecretRow) {
+    bwsLanSecretRow.hidden = !(isBws && status.bwsLanUnlockSecretRequired);
+  }
+  if (bwsLanSecretInput) {
+    bwsLanSecretInput.value = "";
+  }
+  firstTimeCallout.hidden = !isFirstTimeSetup;
+  storeUnconfiguredWarning.hidden = isBws || status.storeConfigured;
+  unlockForm.hidden = isBws || !status.storeConfigured;
+  strengthMeter.hidden = !isFirstTimeSetup;
+  confirmPassphraseRow.hidden = !isFirstTimeSetup;
+  confirmPassphraseInput.required = isFirstTimeSetup;
+  firstTimeWarning.hidden = !isFirstTimeSetup;
+  passphraseLabel.textContent = isFirstTimeSetup ? "Choose a new passphrase" : "Passphrase";
+  passphraseInput.placeholder = isFirstTimeSetup ? "Create a strong passphrase…" : "Enter your passphrase…";
+  unlockSubmitButton.textContent = isFirstTimeSetup ? "Create & Unlock Vault" : "Unlock Vault";
+  updatePassphraseFeedback();
+  void refreshSystemStatus({ probe: false });
+}
+
+async function refreshUnlockStatus({ sessionLost = false } = {}) {
+  stopPolling();
+  const epoch = lockEpoch;
+  const status = await api("/api/unlock/status");
+  if (sessionLost || status.locked) {
+    showLockScreen(status);
+    return;
+  }
+  // A lock that landed while this check was in flight wins over its stale "unlocked".
+  if (epoch !== lockEpoch) return;
+
+  unlockScreen.hidden = true;
+  appShell.hidden = false;
+  lockButton.hidden = false;
+  sidebarVaultLabel.textContent =
+    status.source === "bws" ? "Bitwarden Vault" : "Local AES-256-GCM";
+  noteUnlockedStatus(status);
+
+  await Promise.all([refreshHousehold(), refreshOverview(), refreshSystemStatus({ probe: true })]);
+  if (activeView === "brokers") {
+    setActiveView("brokers");
+    await refreshDashboard();
+  } else if (activeView === "logs") {
+    setActiveView("logs");
+    await refreshLogs();
+  } else if (activeView === "directory") {
+    setActiveView("directory");
+    if (directoryController) await directoryController.refresh();
+  } else {
+    setActiveView(activeView);
   }
 }
 
@@ -795,26 +935,10 @@ bwsUnlockButton.addEventListener("click", async () => {
 });
 
 lockButton.addEventListener("click", async () => {
-  stopPolling();
-  currentPersonId = null;
-  latestResultsByBroker.clear();
-  activeReviewBrokerId = null;
-  clearEmailModalState();
-  if (directoryController) directoryController.clearAndReset();
-  if (settingsModalBackdrop) settingsModalBackdrop.hidden = true;
-  if (schedulerPollTimer) {
-    clearTimeout(schedulerPollTimer);
-    schedulerPollTimer = null;
-  }
-  const lockedSchedStatus = document.getElementById("setting-scheduler-status-text");
-  if (lockedSchedStatus) lockedSchedStatus.textContent = "Scheduler is off.";
-  const lockedSchedRow = document.getElementById("status-scheduler");
-  if (lockedSchedRow) setStatusRow(lockedSchedRow, "dot-muted", "Off");
-  reviewModalBackdrop.hidden = true;
-  activeView = "household";
+  clearLockedSessionUi();
   await api("/api/lock", { method: "POST" });
-  showToast("Vault locked and memory cleared.", "info");
   await refreshUnlockStatus();
+  showToast("Vault locked and memory cleared.", "info");
 });
 
 // ==================== HELPERS ====================
@@ -2084,6 +2208,7 @@ function createProofViewerWidget(personId, brokerId) {
     }
     viewProofsBtn.disabled = true;
     viewProofsBtn.textContent = "Decrypting…";
+    const epoch = lockEpoch;
     try {
       const res = await api(
         `/api/people/${encodeURIComponent(personId)}/brokers/${encodeURIComponent(brokerId)}/proofs`,
@@ -2121,8 +2246,13 @@ function createProofViewerWidget(personId, brokerId) {
               `/api/people/${encodeURIComponent(personId)}/brokers/${encodeURIComponent(brokerId)}/proofs/${encodeURIComponent(meta.kind)}`,
               { credentials: "same-origin" },
             );
-            if (imgRes.ok) {
-              const blob = await imgRes.blob();
+            const blob = imgRes.ok ? await imgRes.blob() : null;
+            if (epoch !== lockEpoch) {
+              for (const u of activeProofBlobUrls) URL.revokeObjectURL(u);
+              activeProofBlobUrls = [];
+              return;
+            }
+            if (blob) {
               const objUrl = URL.createObjectURL(blob);
               activeProofBlobUrls.push(objUrl);
               const img = document.createElement("img");
@@ -5419,7 +5549,9 @@ async function handleNeedsYouAction(item) {
   }
   // Tier A broker -> jump to Brokers & Runs and open Review / Email modal directly
   setActiveView("brokers");
+  const epoch = lockEpoch;
   await refreshDashboard();
+  if (epoch !== lockEpoch) return;
   const hasTierARow = currentDashboardRows.some((r) => r.brokerId === item.brokerId);
   if (hasTierARow) {
     openReviewModal(item.brokerId);

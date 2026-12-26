@@ -102,6 +102,8 @@ export function initDirectoryView(deps) {
     selectedCsvText: "",
     selectedCsvName: "",
     loadEpoch: 0,
+    // Goes up only when the vault locks. loadEpoch also changes on every list reload.
+    resetEpoch: 0,
   };
 
   let searchTimer = null;
@@ -630,7 +632,9 @@ export function initDirectoryView(deps) {
       showToast("Add or select a household member first.", "danger");
       return;
     }
+    const epoch = state.resetEpoch;
     await ensureJurisdictions();
+    if (epoch !== state.resetEpoch) return;
     state.activeEmailBroker = item;
     state.activeDraftResponse = null;
 
@@ -682,6 +686,7 @@ export function initDirectoryView(deps) {
     emailPreviewWrap.hidden = true;
     emailErrorEl.hidden = true;
     emailGenerateBtn.disabled = true;
+    const epoch = state.resetEpoch;
     try {
       const kind = emailKindSelect.value;
       const body = {
@@ -732,6 +737,8 @@ export function initDirectoryView(deps) {
       );
       emailPreviewWrap.hidden = false;
     } catch (err) {
+      // api() rejects a response that outlived a lock. Leave the cleared dialog alone.
+      if (epoch !== state.resetEpoch) return;
       emailErrorEl.textContent = err instanceof Error ? err.message : String(err);
       emailErrorEl.hidden = false;
     } finally {
@@ -1004,6 +1011,7 @@ export function initDirectoryView(deps) {
   });
 
   function clearAndReset() {
+    state.resetEpoch += 1;
     state.loadEpoch += 1;
     if (searchTimer !== null) {
       clearTimeout(searchTimer);

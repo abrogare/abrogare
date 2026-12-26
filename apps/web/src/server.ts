@@ -2972,10 +2972,13 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     checkIdleTimeout();
     const source = resolveUnlockSource();
     const locked = !isSessionUnlocked();
-    const expiresAt =
+    const idleDeadline =
       !locked && sessionIdleTimeoutMs > 0 && lastActivityAt !== null
-        ? new Date(lastActivityAt + sessionIdleTimeoutMs).toISOString()
+        ? lastActivityAt + sessionIdleTimeoutMs
         : null;
+    const expiresAt = idleDeadline === null ? null : new Date(idleDeadline).toISOString();
+    // Relative, so the browser can schedule its next check without trusting its own clock.
+    const idleRemainingMs = idleDeadline === null ? null : Math.max(0, idleDeadline - now());
     if (source.kind === "bws") {
       const isNonLoopbackLan = Boolean(allowedOrigin && !isLoopbackOriginUrl(allowedOrigin));
       const allowUnauthBwsLan = readAppEnv("ALLOW_UNAUTHENTICATED_BWS_LAN") === "1";
@@ -2988,6 +2991,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         bwsLanUnlockSecretRequired: isNonLoopbackLan && !allowUnauthBwsLan,
         idleTimeoutMinutes,
         expiresAt,
+        idleRemainingMs,
       });
     }
     const storePath = readAppEnv("WEB_STORE_PATH");
@@ -2999,6 +3003,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       storeLabel: storePath ?? null,
       idleTimeoutMinutes,
       expiresAt,
+      idleRemainingMs,
     });
   });
 

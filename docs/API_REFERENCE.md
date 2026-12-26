@@ -51,10 +51,10 @@ All `ABROGARE_*` variables also honor legacy `OPTOUTOS_*` aliases where document
 
 | Method & Path | Auth Required | Response |
 |---|---|---|
-| `GET /api/health` | None | `200 { ok: true, version, unlocked }` — zero-PII liveness probe |
-| `GET /api/auth/status` | None | `200 { configured, unlocked, backend, idleMinutes, desktopMode }` |
-| `POST /api/auth/unlock` | Origin check | Body `{ passphrase }` or BWS trigger; sets `HttpOnly; SameSite=Strict` session cookie (`200`) or `401`/`429` |
-| `POST /api/auth/lock` | Session + Origin | Wipes in-memory vault session, zeroes credentials, disarms background scheduler (`200`) |
+| `GET /api/health` | None | `200 { status: "ok", service: "abrogare-web" }` — zero-PII liveness probe that never reports lock state |
+| `GET /api/unlock/status` | None | `200 { source, locked, storeConfigured, storeExists, storeLabel, idleTimeoutMinutes, expiresAt, idleRemainingMs }`. `idleRemainingMs` is the time left before idle auto-lock, or `null` when locked or when the idle timeout is off. Polling it does not extend the session |
+| `POST /api/unlock` | Origin check | Body `{ passphrase }` (plus `confirmPassphrase` on first setup), or no passphrase in Bitwarden mode; sets the `HttpOnly; SameSite=Strict` session cookie (`200`), or returns `401`/`429` |
+| `POST /api/lock` | Session (while unlocked) + Origin check | Wipes the in-memory vault session, zeroes credentials, disarms the background scheduler, and expires the session cookie (`200 { locked: true }`) |
 | `GET /api/system/status` | Optional (`?probe=1` requires unlocked session) | Non-PII solver availability, broker/catalog counts, active cooldowns (unlocked only), and scheduler status |
 
 ### Vault-Protected Endpoints (`423 Locked` while locked, `401` without valid session cookie)

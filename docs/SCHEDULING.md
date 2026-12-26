@@ -107,7 +107,9 @@ UI to configure:
     the interactive browser session immediately (all `/api/people`,
     `/api/dashboard`, `/api/settings`, `/api/scheduler/run-now`, and email/run
     routes fail closed with `423 Locked` so a walk-up viewer on your browser tab
-    cannot read PII). When `keepRunningWhenLocked` is `true` (default), the
+    cannot read PII). The open tab notices the lock by itself, at the idle
+    deadline or within 60 seconds, and closes and clears every dialog. Unsaved
+    edits in a dialog are discarded. When `keepRunningWhenLocked` is `true` (default), the
     server keeps only the scheduled search-only tick loop armed in RAM so
     unattended re-scans continue without disabling UI auto-lock.
   - Clicking **Lock** (`POST /api/lock`) is always a hard security stop: it
