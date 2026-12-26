@@ -285,6 +285,20 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     expect((await inspect(page)).open).toEqual(["person-modal-backdrop"]);
   }, 60_000);
 
+  it("Spec 031 AC-2: a slow answer does not stretch the 60 s between checks", async () => {
+    const { page } = await openTab(await serve(FIFTEEN_MINUTES), { fakeClock: true });
+    const slowCheck = await holdResponse(page, "**/api/unlock/status");
+    await page.clock.runFor(60_000);
+    await slowCheck.held;
+    await page.clock.runFor(9_000);
+    await slowCheck.release();
+    await page.waitForTimeout(100);
+
+    const next = page.waitForRequest("**/api/unlock/status", { timeout: 5_000 });
+    await page.clock.runFor(51_000);
+    await next;
+  }, 60_000);
+
   it("Spec 031 AC-2: re-checks within 1 s of the deadline and follows a deadline that other activity moved", async () => {
     const { page } = await openTab(await serve(FIFTEEN_MINUTES), { fakeClock: true });
     const answers = [5_000, 8_000, 30_000];
@@ -453,6 +467,71 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
+  it("Spec 031 AC-3: locking a new vault right after its first save asks for the passphrase, not for a new vault", async () => {
+    await rm(join(tempDir, "household.enc.json"));
+    const page = await (await newContext()).newPage();
+    await page.goto(await serve(FIFTEEN_MINUTES), { waitUntil: "domcontentloaded" });
+    await page.fill("#passphrase-input", PASS);
+    await page.fill("#confirm-passphrase-input", PASS);
+    await page.click("#unlock-submit-button");
+    await page.waitForSelector("#app-shell:not([hidden])", { timeout: 15_000 });
+    await page.waitForLoadState("networkidle");
+    // The first save creates the vault file, after this tab last asked for the status.
+    const saved = await page.evaluate(async () => {
+      const res = await fetch("/api/people", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ firstName: "Canaryzqfirst", lastName: "Canaryzqlast" }),
+      });
+      return res.ok;
+    });
+    expect(saved).toBe(true);
+
+    await page.click("#lock-button");
+    await waitForLockScreen(page);
+    await page.waitForSelector("#confirm-passphrase-row", { state: "hidden", timeout: 5_000 });
+    expect(await page.textContent("#unlock-submit-button")).toBe("Unlock Vault");
+    expect(await page.textContent("#toast-container")).toContain("Vault locked");
+    await submitPassphrase(page);
+  }, 60_000);
+
+  it("Spec 031 AC-3: manual Lock shows the lock screen without waiting for a status check that hangs", async () => {
+    const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
+    const hanging = gate();
+    await page.route("**/api/unlock/status", async (route) => {
+      await hanging.opened;
+      await route.continue();
+    });
+    await page.click("#lock-button");
+
+    await waitForLockScreen(page, 5_000);
+    expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
+    hanging.open();
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it("Spec 031 AC-3: Lock says the vault is still open when another browser has taken over the session", async () => {
+    const baseUrl = await serve(FIFTEEN_MINUTES);
+    const { page, pageErrors } = await openTab(baseUrl);
+    const other = await (await newContext()).request.post(`${baseUrl}/api/unlock`, {
+      data: { passphrase: PASS },
+      headers: { Origin: baseUrl },
+    });
+    expect(other.status()).toBe(200);
+    await page.click("#lock-button");
+
+    await waitForLockScreen(page);
+    await page.waitForLoadState("networkidle");
+    expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
+    expect(await page.locator("#unlock-error:not([hidden])").textContent({ timeout: 5_000 })).toContain("wasn't locked");
+
+    await submitPassphrase(page);
+    await page.click("#lock-button");
+    await waitForLockScreen(page);
+    expect(await page.isHidden("#unlock-error")).toBe(true);
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
   it("Spec 031 AC-3: a Lock request that fails says so instead of showing a lock that did not happen", async () => {
     const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
     await clickMemberButton(page, "Edit");
@@ -506,6 +585,53 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
 
     // Other requests can bring the app back, but a wrongly closed editor stays closed.
     expect(await inspect(page)).toMatchObject({ lockScreen: false, shell: true, open: ["person-modal-backdrop"] });
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it("Spec 031 AC-6: a slow check started by a lost session does not lock a session that was unlocked again", async () => {
+    const baseUrl = await serve(FIFTEEN_MINUTES);
+    const context = await newContext();
+    const { page, pageErrors } = await openTab(baseUrl, { context });
+    const { page: otherTab } = await openTab(baseUrl, { context, unlocked: true });
+    await otherTab.click("#lock-button");
+    await waitForLockScreen(otherTab);
+
+    const slowCheck = await holdResponse(page, "**/api/unlock/status");
+    await page.evaluate(() => (document.querySelector('[data-nav="household"]') as HTMLElement).click());
+    await slowCheck.held;
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await waitForLockScreen(page);
+    await submitPassphrase(page);
+    await clickMemberButton(page, "Edit");
+    await slowCheck.release();
+    await page.waitForTimeout(500);
+
+    expect(await inspect(page)).toMatchObject({ lockScreen: false, shell: true, open: ["person-modal-backdrop"] });
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it("Spec 031 AC-6: a draft request from before the lock does not re-enable Generate during a newer one", async () => {
+    const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
+    // Playwright lets held requests through once no routes are left, so keep one that never matches.
+    await page.route("**/never-requested", (route) => route.continue());
+    const oldDraft = await holdResponse(page, "**/email-draft");
+    await openDirectoryDraftDialog(page);
+    await generateDirectoryDraft(page);
+    await oldDraft.held;
+    await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
+    await waitForLockScreen(page);
+    await submitPassphrase(page);
+
+    const newDraft = await holdResponse(page, "**/email-draft");
+    await openDirectoryDraftDialog(page);
+    await generateDirectoryDraft(page);
+    await newDraft.held;
+    await oldDraft.release();
+    expect(await page.isDisabled("#registry-email-generate-btn")).toBe(true);
+
+    await newDraft.release();
+    await page.waitForSelector("#registry-email-preview-wrap:not([hidden])");
+    expect(await page.isDisabled("#registry-email-generate-btn")).toBe(false);
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
@@ -624,6 +750,77 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     await page.click("#open-settings-button");
     await page.waitForSelector('#settings-form[data-loaded="true"]');
     expect(await page.inputValue("#setting-mail-username")).toBe(`${CANARY}@example.com`);
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it("Spec 031 AC-5: a letter that was sent but not saved still warns against sending it again after the lock", async () => {
+    const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
+    await page.route("**/email-draft", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as Record<string, unknown>;
+      await route.fulfill({ response, json: { ...body, emailTransport: { smtpConfigured: true } } });
+    });
+    const sending = gate();
+    const sent = gate();
+    await page.route("**/email-send", async (route) => {
+      sending.open();
+      await sent.opened;
+      await route.fulfill({
+        status: 500,
+        json: { error: "The email was sent, but it could not be saved. Do not send it again.", emailSent: true },
+      });
+    });
+    await openDirectoryDraftDialog(page);
+    await generateDirectoryDraft(page);
+    await page.click("#registry-email-send-smtp-btn");
+    await sending.opened;
+    await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
+    await waitForLockScreen(page);
+    sent.open();
+
+    // On the lock screen itself, because a toast would be gone before someone who stepped away is back.
+    const warning = page.locator("#unlock-error:not([hidden])", { hasText: "Do not send it again" });
+    await warning.waitFor({ timeout: 5_000 });
+    expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
+    expect(await page.textContent("#registry-email-error")).not.toContain("Do not send it again");
+
+    await submitPassphrase(page);
+    await page.click("#lock-button");
+    await waitForLockScreen(page);
+    expect(await page.isHidden("#unlock-error")).toBe(true);
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it("Spec 031 AC-5: a CSV file that finishes loading after the lock is not kept", async () => {
+    const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
+    await page.evaluate(() => {
+      const readText = File.prototype.text;
+      const reads = window as unknown as { finishRead: () => void; readDone: Promise<void> };
+      reads.readDone = new Promise((done) => {
+        File.prototype.text = async function (this: File) {
+          await new Promise<void>((resolve) => {
+            reads.finishRead = resolve;
+          });
+          setTimeout(done, 0);
+          return readText.call(this);
+        };
+      });
+    });
+    await page.setInputFiles("#import-cppa-file-input", {
+      name: "brokers.csv",
+      mimeType: "text/csv",
+      buffer: Buffer.from("name\nExample Broker\n"),
+    });
+    await page.click("#lock-button");
+    await waitForLockScreen(page);
+    await page.evaluate(async () => {
+      const reads = window as unknown as { finishRead: () => void; readDone: Promise<void> };
+      reads.finishRead();
+      await reads.readDone;
+    });
+    await page.waitForTimeout(200);
+
+    expect(await page.isDisabled("#import-cppa-submit-btn")).toBe(true);
     expect(pageErrors).toEqual([]);
   }, 60_000);
 

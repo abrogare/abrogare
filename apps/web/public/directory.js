@@ -742,7 +742,8 @@ export function initDirectoryView(deps) {
       emailErrorEl.textContent = err instanceof Error ? err.message : String(err);
       emailErrorEl.hidden = false;
     } finally {
-      updateEmailGenerateEnabled();
+      // After a lock, a newer draft request may be using the button.
+      if (epoch === state.resetEpoch) updateEmailGenerateEnabled();
     }
   });
 
@@ -765,6 +766,7 @@ export function initDirectoryView(deps) {
     if (!item || !draft || !personId) return;
     emailErrorEl.hidden = true;
     emailSendSmtpBtn.disabled = true;
+    const epoch = state.resetEpoch;
     try {
       // Send what the preview shows, even if the menus have changed since.
       const body = {
@@ -782,6 +784,8 @@ export function initDirectoryView(deps) {
       closeRegistryEmailModal();
       await loadDirectory();
     } catch (err) {
+      // A lock has closed this dialog, and `api` keeps the one message that still matters.
+      if (epoch !== state.resetEpoch) return;
       emailErrorEl.textContent = err instanceof Error ? err.message : String(err);
       emailErrorEl.hidden = false;
     } finally {
@@ -877,7 +881,10 @@ export function initDirectoryView(deps) {
       importSubmitBtn.disabled = true;
       return;
     }
-    state.selectedCsvText = await file.text();
+    const text = await file.text();
+    // A lock or another choice since then has replaced this file.
+    if (importFileInput.files?.[0] !== file) return;
+    state.selectedCsvText = text;
     state.selectedCsvName = file.name;
     importSubmitBtn.disabled = false;
   });

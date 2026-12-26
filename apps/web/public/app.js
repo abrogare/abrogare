@@ -359,6 +359,14 @@ let emailSyncInFlight = false;
 // ==================== API HELPER ====================
 /** Goes up on every lock. Work that started under an older value must not touch the page. */
 let lockEpoch = 0;
+/** A letter went out but couldn't be saved, and a lock closed the dialog that would have said so. */
+let unsavedLetterWarning = "";
+
+/** Stays on the lock screen until the next unlock, because a toast is gone in seconds. */
+function showUnsavedLetterWarning() {
+  unlockError.textContent = unsavedLetterWarning;
+  unlockError.hidden = unsavedLetterWarning === "";
+}
 
 async function api(path, options) {
   const opts = options || {};
@@ -371,6 +379,12 @@ async function api(path, options) {
   const body = await res.json().catch(() => ({}));
   const isUnlockCall = path === "/api/unlock" || path === "/api/unlock/status";
   if (!isUnlockCall && epoch !== lockEpoch) {
+    // A late answer is dropped, but not this warning: without it, the user could send the letter twice.
+    if (body.emailSent === true) {
+      unsavedLetterWarning = body.error;
+      if (unlockScreen.hidden) showToast(unsavedLetterWarning, "danger");
+      else showUnsavedLetterWarning();
+    }
     const err = new Error("The vault was locked before this finished.");
     err.status = 423;
     throw err;
@@ -654,6 +668,7 @@ const LOCK_CHECK_MAX_MS = 60_000;
 const LOCK_CHECK_GRACE_MS = 250;
 const LOCK_CHECK_TIMEOUT_MS = 10_000;
 let lockCheckTimer = null;
+let lockCheckAskedAt = 0;
 let idleDeadline = null;
 let lastUnlockStatus = null;
 
@@ -736,11 +751,15 @@ function scheduleLockCheck() {
   clearTimeout(lockCheckTimer);
   lockCheckTimer = null;
   if (appShell.hidden) return;
+  const now = Date.now();
+  // Counted from when the last check was sent, so a slow answer doesn't stretch the interval.
+  const untilNextCheck = Math.max(0, lockCheckAskedAt + LOCK_CHECK_MAX_MS - now);
   const untilDeadline =
-    idleDeadline === null || idleDeadline <= Date.now()
-      ? LOCK_CHECK_MAX_MS
-      : idleDeadline - Date.now() + LOCK_CHECK_GRACE_MS;
-  lockCheckTimer = setTimeout(() => void checkVaultLock(), Math.min(LOCK_CHECK_MAX_MS, untilDeadline));
+    idleDeadline === null || idleDeadline <= now ? LOCK_CHECK_MAX_MS : idleDeadline - now + LOCK_CHECK_GRACE_MS;
+  lockCheckTimer = setTimeout(
+    () => void checkVaultLock(),
+    Math.min(LOCK_CHECK_MAX_MS, untilNextCheck, untilDeadline),
+  );
 }
 
 function noteUnlockedStatus(status) {
@@ -751,8 +770,9 @@ function noteUnlockedStatus(status) {
 }
 
 /** Reports `locked` for this browser: a vault that another browser has taken over counts too. */
-async function fetchUnlockStatus(options) {
-  const status = await api("/api/unlock/status", options);
+async function fetchUnlockStatus() {
+  lockCheckAskedAt = Date.now();
+  const status = await api("/api/unlock/status", { signal: AbortSignal.timeout(LOCK_CHECK_TIMEOUT_MS) });
   // A proxy or sign-in page can answer 200 as well. That proves nothing about the vault.
   if (typeof status.locked !== "boolean") throw new Error("Abrogare didn't answer the lock check.");
   return { ...status, locked: status.locked || status.sessionActive === false };
@@ -763,7 +783,7 @@ async function checkVaultLock() {
   const epoch = lockEpoch;
   let status = null;
   try {
-    status = await fetchUnlockStatus({ signal: AbortSignal.timeout(LOCK_CHECK_TIMEOUT_MS) });
+    status = await fetchUnlockStatus();
   } catch {
     // No usable answer. Before the deadline that proves nothing, so try again later.
   }
@@ -777,7 +797,7 @@ async function checkVaultLock() {
   } else if (status) {
     showLockScreen(status);
   } else if (idleDeadline !== null && Date.now() >= idleDeadline) {
-    showLockScreen(lastUnlockStatus);
+    void showLockScreenNow();
   } else {
     scheduleLockCheck();
   }
@@ -790,12 +810,17 @@ window.addEventListener("pageshow", () => void checkVaultLock());
 
 /** A 401 or 423 while the app is on screen: this tab no longer has a session. */
 async function handleSessionLost(httpStatus) {
+  if (httpStatus === 401) {
+    // Another browser holds the session now, so there is nothing left to ask.
+    void showLockScreenNow();
+    return;
+  }
   clearLockedSessionUi();
+  const epoch = lockEpoch;
   try {
-    // A 401 is final: if the status said otherwise, the tab would keep refreshing and failing.
-    await refreshUnlockStatus({ sessionLost: httpStatus === 401 });
+    await refreshUnlockStatus();
   } catch {
-    showLockScreen(lastUnlockStatus);
+    if (epoch === lockEpoch) void showLockScreenNow();
   }
 }
 
@@ -807,8 +832,22 @@ function showLockScreen(status) {
   unlockScreen.hidden = false;
   appShell.hidden = true;
   lockButton.hidden = true;
-  unlockError.hidden = true;
+  showUnsavedLetterWarning();
+  renderUnlockForm(status);
+  void refreshSystemStatus({ probe: false });
+}
 
+/** Locks the tab without waiting for the server, using the last status it gave. */
+async function showLockScreenNow() {
+  showLockScreen(lastUnlockStatus);
+  if (!isFirstTimeSetup) return;
+  // The first save creates the vault file, and the last status may be older than that.
+  const epoch = lockEpoch;
+  const status = await fetchUnlockStatus().catch(() => null);
+  if (status?.storeExists && epoch === lockEpoch && appShell.hidden) renderUnlockForm(status);
+}
+
+function renderUnlockForm(status) {
   const isBws = status.source === "bws";
   isFirstTimeSetup = !isBws && status.storeConfigured && !status.storeExists;
 
@@ -863,22 +902,25 @@ function showLockScreen(status) {
   passphraseInput.placeholder = isFirstTimeSetup ? "Create a strong passphrase…" : "Enter your passphrase…";
   unlockSubmitButton.textContent = isFirstTimeSetup ? "Create & Unlock Vault" : "Unlock Vault";
   updatePassphraseFeedback();
-  void refreshSystemStatus({ probe: false });
 }
 
-async function refreshUnlockStatus({ sessionLost = false } = {}) {
+async function refreshUnlockStatus() {
   stopPolling();
   const epoch = lockEpoch;
   const status = await fetchUnlockStatus();
-  if (sessionLost || status.locked) {
+  if (epoch !== lockEpoch) {
+    // The tab was locked, and maybe unlocked again, since this was asked. If the app is on screen, ask again.
+    void checkVaultLock();
+    return;
+  }
+  if (status.locked) {
     showLockScreen(status);
     return;
   }
-  // A lock that landed while this check was in flight wins over its stale "unlocked".
-  if (epoch !== lockEpoch) return;
 
   unlockScreen.hidden = true;
   appShell.hidden = false;
+  unsavedLetterWarning = "";
   lockButton.hidden = false;
   sidebarVaultLabel.textContent =
     status.source === "bws" ? "Bitwarden Vault" : "Local AES-256-GCM";
@@ -953,18 +995,18 @@ lockButton.addEventListener("click", async () => {
   try {
     await api("/api/lock", { method: "POST" });
   } catch (err) {
-    // On 401 or 423 the tab is already on its way to the lock screen.
-    if (err.status !== 401 && err.status !== 423) {
+    if (err.status === 401) {
+      // The lock screen is already up, but it must not look as if the vault itself was locked.
+      unlockError.textContent =
+        "The vault wasn't locked. This browser is no longer signed in, and the vault may still be open in another one. To lock it, unlock it here first.";
+      unlockError.hidden = false;
+    } else if (err.status !== 423) {
       showToast("The vault couldn't be locked. Try again.", "danger");
     }
     return;
   }
-  try {
-    await refreshUnlockStatus();
-  } catch {
-    // The server confirmed the lock, so a failed status check must not leave the app on screen.
-    showLockScreen(lastUnlockStatus);
-  }
+  // The server confirmed the lock, so don't keep the app on screen while asking for the status.
+  void showLockScreenNow();
   showToast("Vault locked and memory cleared.", "info");
 });
 

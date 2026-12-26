@@ -5125,6 +5125,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             {
               error:
                 "The email was sent, but it could not be saved to your vault. Do not send it again. Mark it as sent instead.",
+              emailSent: true,
             },
             500,
           );

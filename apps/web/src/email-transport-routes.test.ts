@@ -403,7 +403,10 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
       body: JSON.stringify({ kind: "initial", candidateId: "cand-1" }),
     });
     expect(res.status).toBe(500);
-    expect(((await res.json()) as { error: string }).error).toMatch(/was sent.*Do not send it again/);
+    const body = (await res.json()) as { error: string; emailSent: boolean };
+    expect(body.error).toMatch(/was sent.*Do not send it again/);
+    // The page shows this warning even when the vault locked while the letter was sending.
+    expect(body.emailSent).toBe(true);
   });
 
   it("masks SMTP/IMAP passwords in GET/PUT /api/settings and tests via /api/settings/test-email", async () => {
