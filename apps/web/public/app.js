@@ -178,7 +178,7 @@ const passphraseMatchHint = el("passphrase-match-hint");
 const firstTimeWarning = el("first-time-warning");
 const unlockSubmitButton = el("unlock-submit-button");
 const unlockError = el("unlock-error");
-const unlockLetterWarning = el("unlock-letter-warning");
+const unlockLetterNotice = el("unlock-letter-notice");
 const unlockBrokerCount = el("unlock-broker-count");
 
 const appShell = el("app-shell");
@@ -360,9 +360,11 @@ let emailSyncInFlight = false;
 // ==================== API HELPER ====================
 /** Goes up on every lock. Work that started under an older value must not touch the page. */
 let lockEpoch = 0;
-/** A letter went out but couldn't be saved, and a lock closed the dialog that would have said so. */
-let unsavedLetterWarning = "";
-/** The last such warning from the server, whether or not a lock was involved. */
+/** What the lock screen says about a letter whose dialog a lock closed: a warning, or that it was saved. */
+let letterNotice = "";
+const LETTER_SAVED_NOTICE =
+  "The letter you were sending when the vault locked was sent and saved. You don't need to send it again.";
+/** The last sent-but-not-saved warning from the server, whether or not a lock was involved. */
 let lastLetterWarning = "";
 /** The review dialog's draft that the last warning was about. That dialog shows it only in a toast. */
 let unsavedLetterDraft = null;
@@ -374,13 +376,24 @@ function keepOpenLetterWarning() {
   );
   const openInDirectory = directoryError?.textContent === lastLetterWarning;
   const openInReview = activeEmailDraft !== null && activeEmailDraft === unsavedLetterDraft;
-  if (lastLetterWarning && (openInDirectory || openInReview)) unsavedLetterWarning = lastLetterWarning;
+  if (lastLetterWarning && (openInDirectory || openInReview)) letterNotice = lastLetterWarning;
 }
 
 /** Stays on the lock screen until the next unlock, because a toast is gone in seconds. */
-function showUnsavedLetterWarning() {
-  unlockLetterWarning.textContent = unsavedLetterWarning;
-  unlockLetterWarning.hidden = unsavedLetterWarning === "";
+function showLetterNotice() {
+  unlockLetterNotice.textContent = letterNotice;
+  unlockLetterNotice.className = `callout ${letterNotice === LETTER_SAVED_NOTICE ? "callout-emerald" : "callout-danger"}`;
+  unlockLetterNotice.hidden = letterNotice === "";
+}
+
+/** A lock came before the answer about a letter. Without the answer, the user could send the letter twice. */
+function reportLateLetter(warning) {
+  const onLockScreen = !unlockScreen.hidden;
+  // Good news is only for this lock screen, and never replaces a warning about another letter.
+  if (warning) letterNotice = warning;
+  else if (onLockScreen && !letterNotice) letterNotice = LETTER_SAVED_NOTICE;
+  if (onLockScreen) showLetterNotice();
+  else showToast(warning || LETTER_SAVED_NOTICE, warning ? "danger" : "emerald");
 }
 
 async function api(path, options) {
@@ -394,20 +407,19 @@ async function api(path, options) {
   const body = await res.json().catch(() => ({}));
   const isUnlockCall = path === "/api/unlock" || path === "/api/unlock/status";
   if (body.emailSent === true) lastLetterWarning = body.error;
-  if (!isUnlockCall && epoch !== lockEpoch) {
-    // A late answer is dropped, but not this warning: without it, the user could send the letter twice.
-    if (body.emailSent === true) {
-      unsavedLetterWarning = body.error;
-      if (unlockScreen.hidden) showToast(unsavedLetterWarning, "danger");
-      else showUnsavedLetterWarning();
-    }
+  // The Lock button handles late answers itself, because it must still say if the vault wasn't locked.
+  if (!isUnlockCall && path !== "/api/lock" && epoch !== lockEpoch) {
+    // A late answer is dropped, except for what it says about a letter.
+    if (body.emailSent === true) reportLateLetter(body.error);
+    else if (res.ok && body.sent && path.endsWith("/email-send")) reportLateLetter("");
     const err = new Error("The vault was locked before this finished.");
     err.status = 423;
     throw err;
   }
   if (!res.ok) {
     // On the lock screen there is no session left to lose, and reacting again would loop.
-    if ((res.status === 401 || res.status === 423) && !isUnlockCall && !appShell.hidden) {
+    // An answer from before the last lock says nothing about the session that is open now.
+    if ((res.status === 401 || res.status === 423) && !isUnlockCall && !appShell.hidden && epoch === lockEpoch) {
       void handleSessionLost(res.status);
     }
     const err = new Error(body.error || `Request failed (${res.status})`);
@@ -850,7 +862,7 @@ function showLockScreen(status) {
   appShell.hidden = true;
   lockButton.hidden = true;
   unlockError.hidden = true;
-  showUnsavedLetterWarning();
+  showLetterNotice();
   renderUnlockForm(status);
   void refreshSystemStatus({ probe: false });
 }
@@ -938,7 +950,7 @@ async function refreshUnlockStatus() {
 
   unlockScreen.hidden = true;
   appShell.hidden = false;
-  unsavedLetterWarning = "";
+  letterNotice = "";
   lockButton.hidden = false;
   sidebarVaultLabel.textContent =
     status.source === "bws" ? "Bitwarden Vault" : "Local AES-256-GCM";
@@ -1009,9 +1021,12 @@ bwsUnlockButton.addEventListener("click", async () => {
 });
 
 lockButton.addEventListener("click", async () => {
+  const epoch = lockEpoch;
   // Nothing is cleared until the server confirms: if the request fails, the vault is still open.
   try {
-    await api("/api/lock", { method: "POST" });
+    const answer = await api("/api/lock", { method: "POST" });
+    // A proxy or sign-in page can answer 200 as well, without the request ever reaching the server.
+    if (answer.locked !== true) throw new Error("Abrogare didn't confirm the lock.");
   } catch (err) {
     if (err.status === 401) {
       // The lock screen is already up, but it must not look as if the vault itself was locked.
@@ -1023,8 +1038,13 @@ lockButton.addEventListener("click", async () => {
     }
     return;
   }
+  if (epoch !== lockEpoch && !appShell.hidden) {
+    // The tab was locked some other way and unlocked again while this request was pending.
+    void checkVaultLock();
+    return;
+  }
   // The server confirmed the lock, so don't keep the app on screen while asking for the status.
-  void showLockScreenNow();
+  if (!appShell.hidden) void showLockScreenNow();
   showToast("Vault locked and memory cleared.", "info");
 });
 
@@ -2188,6 +2208,7 @@ async function sendDraftViaSmtp() {
   );
   if (!ok) return;
   const sentDraft = activeEmailDraft;
+  const epoch = lockEpoch;
   emailSendInFlight = true;
   renderReviewModal();
   try {
@@ -2212,6 +2233,8 @@ async function sendDraftViaSmtp() {
     await refreshDashboard();
     renderReviewModal();
   } catch (err) {
+    // A lock has closed this dialog, and `api` keeps the one message that still matters.
+    if (epoch !== lockEpoch) return;
     emailSendInFlight = false;
     if (lastLetterWarning && err.message === lastLetterWarning) unsavedLetterDraft = sentDraft;
     showToast(err.message, "danger");

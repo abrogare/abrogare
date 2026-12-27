@@ -96,10 +96,11 @@ pr: ""
   browser, or 401/423), THE SYSTEM SHALL run the same cleanup as manual Lock,
   with no further user action. WHEN the server confirms a manual Lock, THE
   SYSTEM SHALL show the lock screen without waiting for a status check. IF the
-  Lock request itself fails, THEN THE SYSTEM SHALL say so, SHALL NOT show the
-  lock screen, and SHALL keep open dialogs and their unsaved edits. IF it fails
-  with 401, because another browser holds the session, THEN THE SYSTEM SHALL
-  show the lock screen and say that the vault was not locked.
+  Lock request itself fails, or its answer doesn't confirm the lock, THEN THE
+  SYSTEM SHALL say so, SHALL NOT show the lock screen, and SHALL keep open
+  dialogs and their unsaved edits. IF it fails with 401, because another browser
+  holds the session, THEN THE SYSTEM SHALL show the lock screen and say that the
+  vault was not locked, even when a status check locked the tab first.
 - **AC-4:** WHEN cleanup runs, THE SYSTEM SHALL hide every `.modal-backdrop`
   and clear what each dialog holds:
   - person editor: fields, addresses, id, and the `Edit <name>` heading;
@@ -118,15 +119,17 @@ pr: ""
   dialog whose opener was still waiting when the lock happened SHALL NOT open,
   and a proof image fetched before the lock SHALL NOT be shown after it. A stale
   "unlocked" status answer SHALL NOT bring the app back after a lock. The one
-  exception is the server's warning that a letter was sent but not saved: IF it
-  arrives after the lock, or its dialog is still open when the lock closes it,
-  THEN THE SYSTEM SHALL keep it on the lock screen until the next unlock,
-  without household data, so the letter is not sent twice.
+  exception is what the server says about a letter, so it is not sent twice. IF
+  the warning that a letter was sent but not saved arrives after the lock, or its
+  dialog is still open when the lock closes it, THEN THE SYSTEM SHALL keep it on
+  the lock screen until the next unlock. IF the answer that a letter was sent and
+  saved arrives while the lock screen is showing, THEN THE SYSTEM SHALL say so
+  there. Neither message SHALL contain household data.
 - **AC-6:** WHEN the vault is unlocked again after cleanup, THE SYSTEM SHALL
   reopen dialogs empty and fully usable, with no uncaught page errors. A check
-  that was sent before the lock SHALL NOT lock the new session. Settings SHALL
-  NOT save until the stored values have loaded, because cleanup leaves the form
-  on blanks and defaults.
+  or Lock request that was sent before the lock SHALL NOT lock the new session.
+  Settings SHALL NOT save until the stored values have loaded, because cleanup
+  leaves the form on blanks and defaults.
 
 ## Boundaries & Failure Modes
 

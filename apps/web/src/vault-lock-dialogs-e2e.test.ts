@@ -532,11 +532,91 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
-  it("Spec 031 AC-3: a Lock request that fails says so and keeps unsaved edits, because nothing was locked", async () => {
+  it("Spec 031 AC-3: Lock still says the vault is open when a check notices the other browser first", async () => {
+    const baseUrl = await serve(FIFTEEN_MINUTES);
+    const { page, pageErrors } = await openTab(baseUrl);
+    const other = await (await newContext()).request.post(`${baseUrl}/api/unlock`, {
+      data: { passphrase: PASS },
+      headers: { Origin: baseUrl },
+    });
+    expect(other.status()).toBe(200);
+    const refused = gate();
+    const released = gate();
+    await page.route("**/api/lock", async (route) => {
+      const response = await route.fetch();
+      expect(response.status()).toBe(401);
+      refused.open();
+      await released.opened;
+      await route.fulfill({ response });
+    });
+    await page.click("#lock-button");
+    await refused.opened;
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await waitForLockScreen(page);
+    released.open();
+
+    expect(await page.locator("#unlock-error:not([hidden])").textContent({ timeout: 5_000 })).toContain("wasn't locked");
+    expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it.each([
+    { answer: "refused", takenOver: true },
+    { answer: "confirmed", takenOver: false },
+  ])("Spec 031 AC-6: a $answer Lock that arrives after the next unlock does not lock the new session", async ({ takenOver }) => {
+    const baseUrl = await serve(FIFTEEN_MINUTES);
+    const { page, pageErrors } = await openTab(baseUrl);
+    if (takenOver) {
+      const other = await (await newContext()).request.post(`${baseUrl}/api/unlock`, {
+        data: { passphrase: PASS },
+        headers: { Origin: baseUrl },
+      });
+      expect(other.status()).toBe(200);
+    }
+    const answered = gate();
+    const released = gate();
+    const delivered = gate();
+    await page.route("**/api/lock", async (route) => {
+      const response = await route.fetch();
+      expect(response.status()).toBe(takenOver ? 401 : 200);
+      // Without its cookie, which would sign the new session out when it arrives late.
+      const { "set-cookie": _cookie, ...headers } = response.headers();
+      answered.open();
+      await released.opened;
+      await route.fulfill({ status: response.status(), headers, body: await response.text() });
+      delivered.open();
+    });
+    await page.click("#lock-button");
+    await answered.opened;
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await waitForLockScreen(page);
+    await submitPassphrase(page);
+    // The button is enabled again once the unlock has loaded everything.
+    await page.waitForSelector("#unlock-submit-button:not([disabled])", { state: "attached" });
+    await clickMemberButton(page, "Edit");
+    await page.fill("#first-name-input", "Unsavedzq");
+    released.open();
+    await delivered.opened;
+    await page.waitForTimeout(500);
+
+    expect(await inspect(page)).toMatchObject({ lockScreen: false, shell: true, open: ["person-modal-backdrop"] });
+    expect(await page.inputValue("#first-name-input")).toBe("Unsavedzq");
+    expect(await page.textContent("#toast-container")).not.toContain("Vault locked");
+    expect(await page.isHidden("#unlock-error")).toBe(true);
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it.each([
+    { failure: "never arrives", answer: (route: Route) => route.abort() },
+    {
+      failure: "is answered by a network sign-in page",
+      answer: (route: Route) => route.fulfill({ status: 200, contentType: "text/html", body: "<h1>Sign in</h1>" }),
+    },
+  ])("Spec 031 AC-3: a Lock request that $failure says so and keeps unsaved edits, because nothing was locked", async ({ answer }) => {
     const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
     await clickMemberButton(page, "Edit");
     await page.fill("#first-name-input", "Unsavedzq");
-    await page.route("**/api/lock", (route) => route.abort(), { times: 1 });
+    await page.route("**/api/lock", answer, { times: 1 });
     await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
 
     await page.locator("#toast-container", { hasText: "couldn't be locked" }).waitFor({ timeout: 5_000 });
@@ -770,7 +850,7 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     sent.open();
 
     // On the lock screen itself, because a toast would be gone before someone who stepped away is back.
-    const warning = page.locator("#unlock-letter-warning:not([hidden])", { hasText: "Do not send it again" });
+    const warning = page.locator("#unlock-letter-notice:not([hidden])", { hasText: "Do not send it again" });
     await warning.waitFor({ timeout: 5_000 });
     expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
     expect(await page.textContent("#registry-email-error")).not.toContain("Do not send it again");
@@ -784,9 +864,60 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     await submitPassphrase(page);
     await page.click("#lock-button");
     await waitForLockScreen(page);
-    expect(await page.isHidden("#unlock-letter-warning")).toBe(true);
+    expect(await page.isHidden("#unlock-letter-notice")).toBe(true);
     expect(pageErrors).toEqual([]);
   }, 60_000);
+
+  it.each(["the Broker Directory", "the review dialog"])(
+    "Spec 031 AC-5: a letter from %s that was sent and saved is confirmed on the lock screen when the vault locks first",
+    async (source) => {
+      const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
+      page.on("dialog", (dialog) => void dialog.accept());
+      await page.route("**/email-draft", async (route) => {
+        const response = await route.fetch();
+        const body = (await response.json()) as Record<string, unknown>;
+        await route.fulfill({ response, json: { ...body, emailTransport: { smtpConfigured: true } } });
+      });
+      const sending = gate();
+      const sent = gate();
+      await page.route("**/email-send", async (route) => {
+        sending.open();
+        await sent.opened;
+        await route.fulfill({
+          status: 200,
+          json: { sent: { transport: "smtp", messageId: "<synthetic@example.com>", replyAlias: "canaryzq@example.com" } },
+        });
+      });
+      if (source === "the Broker Directory") {
+        await openDirectoryDraftDialog(page);
+        await generateDirectoryDraft(page);
+        await page.click("#registry-email-send-smtp-btn");
+      } else {
+        await page.evaluate(() => (document.querySelector('[data-nav="overview"]') as HTMLElement).click());
+        await page.locator("#needs-you-list button", { hasText: "Review" }).first().click();
+        await page.locator("#review-modal-body button", { hasText: "Draft Deletion Email" }).first().click();
+        await page.locator("#review-modal-body button", { hasText: "Send via SMTP" }).click();
+      }
+      await sending.opened;
+      await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
+      await waitForLockScreen(page);
+      sent.open();
+
+      const notice = page.locator("#unlock-letter-notice:not([hidden])");
+      expect(await notice.textContent({ timeout: 5_000 })).toBe(
+        "The letter you were sending when the vault locked was sent and saved. You don't need to send it again.",
+      );
+      expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
+      expect(await page.locator("#toast-container", { hasText: "locked before this finished" }).count()).toBe(0);
+
+      await submitPassphrase(page);
+      await page.click("#lock-button");
+      await waitForLockScreen(page);
+      expect(await page.isHidden("#unlock-letter-notice")).toBe(true);
+      expect(pageErrors).toEqual([]);
+    },
+    60_000,
+  );
 
   it.each([
     { outcome: "moves to the lock screen after its toast is gone", closed: false },
@@ -818,8 +949,8 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
     await waitForLockScreen(page);
     expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
-    expect(await page.isHidden("#unlock-letter-warning")).toBe(closed);
-    if (!closed) expect(await page.textContent("#unlock-letter-warning")).toContain("Do not send it again");
+    expect(await page.isHidden("#unlock-letter-notice")).toBe(closed);
+    if (!closed) expect(await page.textContent("#unlock-letter-notice")).toContain("Do not send it again");
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
@@ -849,8 +980,8 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
     await waitForLockScreen(page);
     expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
-    expect(await page.isHidden("#unlock-letter-warning")).toBe(closed);
-    if (!closed) expect(await page.textContent("#unlock-letter-warning")).toContain("Do not send it again");
+    expect(await page.isHidden("#unlock-letter-notice")).toBe(closed);
+    if (!closed) expect(await page.textContent("#unlock-letter-notice")).toContain("Do not send it again");
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
