@@ -361,6 +361,14 @@ let emailSyncInFlight = false;
 let lockEpoch = 0;
 /** A letter went out but couldn't be saved, and a lock closed the dialog that would have said so. */
 let unsavedLetterWarning = "";
+/** The last such warning from the server, whether or not a lock was involved. */
+let lastLetterWarning = "";
+
+/** A lock is about to close the send dialog, so a warning still open in it moves to the lock screen. */
+function keepOpenLetterWarning() {
+  const open = document.querySelector("#registry-email-modal-backdrop:not([hidden]) #registry-email-error:not([hidden])");
+  if (lastLetterWarning && open?.textContent === lastLetterWarning) unsavedLetterWarning = lastLetterWarning;
+}
 
 /** Stays on the lock screen until the next unlock, because a toast is gone in seconds. */
 function showUnsavedLetterWarning() {
@@ -378,6 +386,7 @@ async function api(path, options) {
   });
   const body = await res.json().catch(() => ({}));
   const isUnlockCall = path === "/api/unlock" || path === "/api/unlock/status";
+  if (body.emailSent === true) lastLetterWarning = body.error;
   if (!isUnlockCall && epoch !== lockEpoch) {
     // A late answer is dropped, but not this warning: without it, the user could send the letter twice.
     if (body.emailSent === true) {
@@ -725,6 +734,7 @@ function clearDialogs() {
 /** The one cleanup for manual Lock, a lock from elsewhere, and idle expiry. */
 function clearLockedSessionUi() {
   lockEpoch += 1;
+  keepOpenLetterWarning();
   stopPolling();
   stopSchedulerPolling();
   currentPersonId = null;
@@ -991,7 +1001,7 @@ bwsUnlockButton.addEventListener("click", async () => {
 });
 
 lockButton.addEventListener("click", async () => {
-  clearLockedSessionUi();
+  // Nothing is cleared until the server confirms: if the request fails, the vault is still open.
   try {
     await api("/api/lock", { method: "POST" });
   } catch (err) {

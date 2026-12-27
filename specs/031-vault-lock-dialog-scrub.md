@@ -96,10 +96,10 @@ pr: ""
   browser, or 401/423), THE SYSTEM SHALL run the same cleanup as manual Lock,
   with no further user action. WHEN the server confirms a manual Lock, THE
   SYSTEM SHALL show the lock screen without waiting for a status check. IF the
-  Lock request itself fails, THEN THE SYSTEM SHALL say so and SHALL NOT show the
-  lock screen. IF it fails with 401, because another browser holds the session,
-  THEN THE SYSTEM SHALL show the lock screen and say that the vault was not
-  locked.
+  Lock request itself fails, THEN THE SYSTEM SHALL say so, SHALL NOT show the
+  lock screen, and SHALL keep open dialogs and their unsaved edits. IF it fails
+  with 401, because another browser holds the session, THEN THE SYSTEM SHALL
+  show the lock screen and say that the vault was not locked.
 - **AC-4:** WHEN cleanup runs, THE SYSTEM SHALL hide every `.modal-backdrop`
   and clear what each dialog holds:
   - person editor: fields, addresses, id, and the `Edit <name>` heading;
@@ -118,9 +118,10 @@ pr: ""
   dialog whose opener was still waiting when the lock happened SHALL NOT open,
   and a proof image fetched before the lock SHALL NOT be shown after it. A stale
   "unlocked" status answer SHALL NOT bring the app back after a lock. The one
-  exception is the server's warning that a letter was sent but not saved: THE
-  SYSTEM SHALL keep it on the lock screen until the next unlock, without
-  household data, so the letter is not sent twice.
+  exception is the server's warning that a letter was sent but not saved: IF it
+  arrives after the lock, or its dialog is still open when the lock closes it,
+  THEN THE SYSTEM SHALL keep it on the lock screen until the next unlock,
+  without household data, so the letter is not sent twice.
 - **AC-6:** WHEN the vault is unlocked again after cleanup, THE SYSTEM SHALL
   reopen dialogs empty and fully usable, with no uncaught page errors. A check
   that was sent before the lock SHALL NOT lock the new session. Settings SHALL

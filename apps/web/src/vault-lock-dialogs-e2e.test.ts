@@ -532,18 +532,21 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
-  it("Spec 031 AC-3: a Lock request that fails says so instead of showing a lock that did not happen", async () => {
+  it("Spec 031 AC-3: a Lock request that fails says so and keeps unsaved edits, because nothing was locked", async () => {
     const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
     await clickMemberButton(page, "Edit");
+    await page.fill("#first-name-input", "Unsavedzq");
     await page.route("**/api/lock", (route) => route.abort(), { times: 1 });
     await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
 
     await page.locator("#toast-container", { hasText: "couldn't be locked" }).waitFor({ timeout: 5_000 });
-    expect(await inspect(page)).toMatchObject({ lockScreen: false, shell: true, open: [] });
+    expect(await inspect(page)).toMatchObject({ lockScreen: false, shell: true, open: ["person-modal-backdrop"] });
+    expect(await page.inputValue("#first-name-input")).toBe("Unsavedzq");
 
-    await page.click("#lock-button");
+    await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
     await waitForLockScreen(page);
     expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
+    expect(await page.inputValue("#first-name-input")).toBe("");
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
@@ -663,24 +666,12 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
 
   it("Spec 031 AC-5: a stale unlocked answer does not bring the app back after a lock", async () => {
     const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
-    const people = await holdResponse(page, "**/api/people");
-    const lockSent = gate();
-    const lockReleased = gate();
-    await page.route("**/api/lock", async (route) => {
-      lockSent.open();
-      await lockReleased.opened;
-      await route.continue();
-    });
-    await page.evaluate(() => (document.querySelector('[data-nav="household"]') as HTMLElement).click());
-    await people.held;
-    await page.click("#lock-button");
-    await lockSent.opened;
-
-    // The late list fails as locked, so the page asks for the status before the server has locked.
+    // As if another tab had locked and unlocked the vault again: one request fails as locked, but the status is unlocked.
+    await page.route("**/api/people", (route) => route.fulfill({ status: 423, json: { error: "Locked." } }), { times: 1 });
     const staleStatus = await holdResponse(page, "**/api/unlock/status");
-    await people.release();
+    await page.evaluate(() => (document.querySelector('[data-nav="household"]') as HTMLElement).click());
     await staleStatus.held;
-    lockReleased.open();
+    await page.click("#lock-button");
     await waitForLockScreen(page);
     // Watch every change: the next 423 would lock again and hide a brief reappearance.
     await page.evaluate(() => {
@@ -788,6 +779,61 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     await page.click("#lock-button");
     await waitForLockScreen(page);
     expect(await page.isHidden("#unlock-error")).toBe(true);
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it.each([
+    { outcome: "moves to the lock screen when the lock closes its dialog", closed: false },
+    { outcome: "is not repeated once the user has closed its dialog", closed: true },
+  ])("Spec 031 AC-5: a sent-but-not-saved warning $outcome", async ({ closed }) => {
+    const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
+    await page.route("**/email-draft", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as Record<string, unknown>;
+      await route.fulfill({ response, json: { ...body, emailTransport: { smtpConfigured: true } } });
+    });
+    await page.route("**/email-send", (route) =>
+      route.fulfill({
+        status: 500,
+        json: { error: "The email was sent, but it could not be saved. Do not send it again.", emailSent: true },
+      }),
+    );
+    await openDirectoryDraftDialog(page);
+    await generateDirectoryDraft(page);
+    await page.click("#registry-email-send-smtp-btn");
+    await page.locator("#registry-email-error:not([hidden])", { hasText: "Do not send it again" }).waitFor();
+    if (closed) await page.click("#registry-email-close");
+    expect(await page.isHidden("#registry-email-modal-backdrop")).toBe(closed);
+
+    await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
+    await waitForLockScreen(page);
+    expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
+    expect(await page.isHidden("#unlock-error")).toBe(closed);
+    if (!closed) expect(await page.textContent("#unlock-error")).toContain("Do not send it again");
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it("Spec 031 AC-6: a CSV import works after a lock and unlock", async () => {
+    const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
+    await page.click("#lock-button");
+    await waitForLockScreen(page);
+    await submitPassphrase(page);
+
+    await page.evaluate(() => (document.querySelector('[data-nav="directory"]') as HTMLElement).click());
+    await page.click("#dir-import-cppa-button");
+    await page.setInputFiles("#import-cppa-file-input", {
+      name: "registry.csv",
+      mimeType: "text/csv",
+      buffer: Buffer.from(
+        [
+          "Broker ID,Data broker name:,Doing Business As (DBA),Data broker primary website:,Data broker primary contact email address:,Data broker's primary website that contains details on how consumers can exercise their CA Consumer Privacy rights:",
+          "7777,Imported Test Broker Inc.,Imported Brand,imported-broker.example.com,privacy@imported-broker.example.com,https://imported-broker.example.com/privacy",
+        ].join("\n"),
+      ),
+    });
+    await page.click("#import-cppa-submit-btn", { timeout: 5_000 });
+    const result = page.locator("#import-cppa-success:not([hidden])");
+    expect(await result.textContent({ timeout: 10_000 })).toBe("Imported 1 brokers (1 emailable).");
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
