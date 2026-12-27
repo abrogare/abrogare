@@ -178,6 +178,7 @@ const passphraseMatchHint = el("passphrase-match-hint");
 const firstTimeWarning = el("first-time-warning");
 const unlockSubmitButton = el("unlock-submit-button");
 const unlockError = el("unlock-error");
+const unlockLetterWarning = el("unlock-letter-warning");
 const unlockBrokerCount = el("unlock-broker-count");
 
 const appShell = el("app-shell");
@@ -363,17 +364,23 @@ let lockEpoch = 0;
 let unsavedLetterWarning = "";
 /** The last such warning from the server, whether or not a lock was involved. */
 let lastLetterWarning = "";
+/** The review dialog's draft that the last warning was about. That dialog shows it only in a toast. */
+let unsavedLetterDraft = null;
 
-/** A lock is about to close the send dialog, so a warning still open in it moves to the lock screen. */
+/** A lock is about to close the send dialogs, so a warning that still applies to one moves to the lock screen. */
 function keepOpenLetterWarning() {
-  const open = document.querySelector("#registry-email-modal-backdrop:not([hidden]) #registry-email-error:not([hidden])");
-  if (lastLetterWarning && open?.textContent === lastLetterWarning) unsavedLetterWarning = lastLetterWarning;
+  const directoryError = document.querySelector(
+    "#registry-email-modal-backdrop:not([hidden]) #registry-email-error:not([hidden])",
+  );
+  const openInDirectory = directoryError?.textContent === lastLetterWarning;
+  const openInReview = activeEmailDraft !== null && activeEmailDraft === unsavedLetterDraft;
+  if (lastLetterWarning && (openInDirectory || openInReview)) unsavedLetterWarning = lastLetterWarning;
 }
 
 /** Stays on the lock screen until the next unlock, because a toast is gone in seconds. */
 function showUnsavedLetterWarning() {
-  unlockError.textContent = unsavedLetterWarning;
-  unlockError.hidden = unsavedLetterWarning === "";
+  unlockLetterWarning.textContent = unsavedLetterWarning;
+  unlockLetterWarning.hidden = unsavedLetterWarning === "";
 }
 
 async function api(path, options) {
@@ -842,6 +849,7 @@ function showLockScreen(status) {
   unlockScreen.hidden = false;
   appShell.hidden = true;
   lockButton.hidden = true;
+  unlockError.hidden = true;
   showUnsavedLetterWarning();
   renderUnlockForm(status);
   void refreshSystemStatus({ probe: false });
@@ -2075,6 +2083,7 @@ function copyTextWithToast(text, label = "Copied to clipboard.") {
 function clearEmailModalState() {
   emailDraftRequestSeq += 1;
   activeEmailDraft = null;
+  unsavedLetterDraft = null;
   activeEmailDraftKind = null;
   activeEmailDraftCandidateId = null;
   activeEmailTransportMeta = null;
@@ -2204,6 +2213,7 @@ async function sendDraftViaSmtp() {
     renderReviewModal();
   } catch (err) {
     emailSendInFlight = false;
+    if (lastLetterWarning && err.message === lastLetterWarning) unsavedLetterDraft = sentDraft;
     showToast(err.message, "danger");
     renderReviewModal();
   }

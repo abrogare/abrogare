@@ -770,15 +770,63 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     sent.open();
 
     // On the lock screen itself, because a toast would be gone before someone who stepped away is back.
-    const warning = page.locator("#unlock-error:not([hidden])", { hasText: "Do not send it again" });
+    const warning = page.locator("#unlock-letter-warning:not([hidden])", { hasText: "Do not send it again" });
     await warning.waitFor({ timeout: 5_000 });
     expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
     expect(await page.textContent("#registry-email-error")).not.toContain("Do not send it again");
 
+    // A mistyped passphrase isn't an unlock, so its error appears next to the warning.
+    await page.fill("#passphrase-input", `${PASS}-mistyped`);
+    await page.click("#unlock-submit-button");
+    await page.waitForSelector("#unlock-error:not([hidden])");
+    expect(await warning.isVisible()).toBe(true);
+
     await submitPassphrase(page);
     await page.click("#lock-button");
     await waitForLockScreen(page);
-    expect(await page.isHidden("#unlock-error")).toBe(true);
+    expect(await page.isHidden("#unlock-letter-warning")).toBe(true);
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it("Spec 031 AC-5: a sent-but-not-saved warning from the review dialog moves to the lock screen after its toast is gone", async () => {
+    const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
+    page.on("dialog", (dialog) => void dialog.accept());
+    await page.route("**/email-draft", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as Record<string, unknown>;
+      await route.fulfill({ response, json: { ...body, emailTransport: { smtpConfigured: true } } });
+    });
+    await page.route("**/email-send", (route) =>
+      route.fulfill({
+        status: 500,
+        json: { error: "The email was sent, but it could not be saved. Do not send it again.", emailSent: true },
+      }),
+    );
+    const sendFromReview = async (): Promise<void> => {
+      await page.evaluate(() => (document.querySelector('[data-nav="overview"]') as HTMLElement).click());
+      await page.locator("#needs-you-list button", { hasText: "Review" }).first().click();
+      await page.locator("#review-modal-body button", { hasText: "Draft Deletion Email" }).first().click();
+      await page.locator("#review-modal-body button", { hasText: "Send via SMTP" }).click();
+      const toast = page.locator("#toast-container .toast", { hasText: "Do not send it again" });
+      await toast.waitFor();
+      await toast.waitFor({ state: "detached" });
+    };
+    const lock = async (): Promise<void> => {
+      await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
+      await waitForLockScreen(page);
+      expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
+    };
+
+    await sendFromReview();
+    await lock();
+    expect(await page.textContent("#unlock-letter-warning:not([hidden])")).toContain("Do not send it again");
+
+    // Not repeated once the user has closed the dialog.
+    await submitPassphrase(page);
+    await sendFromReview();
+    await page.click("#review-modal-done");
+    await lock();
+    expect(await page.isHidden("#unlock-letter-warning")).toBe(true);
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
@@ -808,8 +856,8 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
     await waitForLockScreen(page);
     expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
-    expect(await page.isHidden("#unlock-error")).toBe(closed);
-    if (!closed) expect(await page.textContent("#unlock-error")).toContain("Do not send it again");
+    expect(await page.isHidden("#unlock-letter-warning")).toBe(closed);
+    if (!closed) expect(await page.textContent("#unlock-letter-warning")).toContain("Do not send it again");
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
@@ -847,8 +895,10 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
           await new Promise<void>((resolve) => {
             reads.finishRead = resolve;
           });
+          const text = await readText.call(this);
+          // Runs after the page has handled the text that is returned here.
           setTimeout(done, 0);
-          return readText.call(this);
+          return text;
         };
       });
     });
@@ -864,7 +914,6 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
       reads.finishRead();
       await reads.readDone;
     });
-    await page.waitForTimeout(200);
 
     expect(await page.isDisabled("#import-cppa-submit-btn")).toBe(true);
     expect(pageErrors).toEqual([]);
