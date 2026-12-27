@@ -560,6 +560,33 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
+  it("Spec 031 AC-3: a Lock answer that arrives after a check locked the tab changes nothing on the lock screen", async () => {
+    const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
+    const answered = gate();
+    const released = gate();
+    await page.route("**/api/lock", async (route) => {
+      const response = await route.fetch();
+      answered.open();
+      await released.opened;
+      await route.fulfill({ response });
+    });
+    await page.click("#lock-button");
+    await answered.opened;
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await waitForLockScreen(page);
+    await page.fill("#passphrase-input", "half-typed");
+    const late = page.waitForResponse("**/api/lock");
+    released.open();
+    await (await late).finished();
+    await page.waitForTimeout(250);
+
+    expect(await page.inputValue("#passphrase-input")).toBe("half-typed");
+    // By now another tab could have unlocked the vault, so the old answer must not claim that it is locked.
+    expect(await page.textContent("#toast-container")).not.toContain("Vault locked");
+    expect(await inspect(page)).toMatchObject({ lockScreen: true, shell: false, open: [] });
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
   it.each([
     { answer: "refused", takenOver: true },
     { answer: "confirmed", takenOver: false },
@@ -579,11 +606,11 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     await page.route("**/api/lock", async (route) => {
       const response = await route.fetch();
       expect(response.status()).toBe(takenOver ? 401 : 200);
-      // Without its cookie, which would sign the new session out when it arrives late.
-      const { "set-cookie": _cookie, ...headers } = response.headers();
+      // A confirmed Lock also deletes the session cookie, which must not hit the new session's cookie.
+      expect(response.headers()["set-cookie"] ?? "").toContain(takenOver ? "" : "Max-Age=0");
       answered.open();
       await released.opened;
-      await route.fulfill({ status: response.status(), headers, body: await response.text() });
+      await route.fulfill({ response });
       delivered.open();
     });
     await page.click("#lock-button");
@@ -593,12 +620,15 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     await submitPassphrase(page);
     // The button is enabled again once the unlock has loaded everything.
     await page.waitForSelector("#unlock-submit-button:not([disabled])", { state: "attached" });
+    // Unlocking cancels the waiting Lock request, and that is not a failure to report.
+    expect(await page.textContent("#toast-container")).not.toContain("couldn't be locked");
     await clickMemberButton(page, "Edit");
     await page.fill("#first-name-input", "Unsavedzq");
     released.open();
     await delivered.opened;
     await page.waitForTimeout(500);
 
+    expect(await page.evaluate(async () => (await fetch("/api/people")).status)).toBe(200);
     expect(await inspect(page)).toMatchObject({ lockScreen: false, shell: true, open: ["person-modal-backdrop"] });
     expect(await page.inputValue("#first-name-input")).toBe("Unsavedzq");
     expect(await page.textContent("#toast-container")).not.toContain("Vault locked");
@@ -1094,7 +1124,7 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
-  it("Spec 031 AC-4, AC-5: a lock releases decoded proof images and ignores one that arrives late", async () => {
+  it("Spec 031 AC-4, AC-5: a lock or a failed load releases decoded proof images, and a late one is ignored", async () => {
     const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
     await page.route("**/proofs", (route) =>
       route.fulfill({
@@ -1173,14 +1203,25 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
 
     // Control: both images do render in a session that stays unlocked, until the next lock.
-    await submitPassphrase(page);
-    await page.evaluate(() => (document.querySelector('[data-nav="overview"]') as HTMLElement).click());
-    await openProofs();
+    const unlockAndOpenProofs = async (): Promise<void> => {
+      await submitPassphrase(page);
+      // The button is enabled again once the unlock has loaded everything.
+      await page.waitForSelector("#unlock-submit-button:not([disabled])", { state: "attached" });
+      await page.evaluate(() => (document.querySelector('[data-nav="overview"]') as HTMLElement).click());
+      await openProofs();
+    };
+    await unlockAndOpenProofs();
     await page.waitForSelector("#review-modal-body img", { state: "attached" });
     expect(await images()).toEqual({ created: 3, live: 2 });
     await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
     await waitForLockScreen(page);
     expect(await images()).toEqual({ created: 3, live: 0 });
+
+    // The first image loads and the second one fails, so neither is ever shown.
+    await page.route("**/proofs/after_verified_gone", (route) => route.abort());
+    await unlockAndOpenProofs();
+    await page.waitForSelector("#review-modal-body [data-view-proof-broker]:not([disabled])");
+    expect(await images()).toEqual({ created: 4, live: 0 });
     expect(pageErrors).toEqual([]);
   }, 60_000);
 

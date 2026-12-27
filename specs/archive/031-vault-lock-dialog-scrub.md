@@ -127,9 +127,9 @@ pr: ""
   there. Neither message SHALL contain household data.
 - **AC-6:** WHEN the vault is unlocked again after cleanup, THE SYSTEM SHALL
   reopen dialogs empty and fully usable, with no uncaught page errors. A check
-  or Lock request that was sent before the lock SHALL NOT lock the new session.
-  Settings SHALL NOT save until the stored values have loaded, because cleanup
-  leaves the form on blanks and defaults.
+  or Lock request that was sent before the lock SHALL NOT lock or sign out the
+  new session. Settings SHALL NOT save until the stored values have loaded,
+  because cleanup leaves the form on blanks and defaults.
 
 ## Boundaries & Failure Modes
 

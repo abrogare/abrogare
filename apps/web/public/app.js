@@ -396,9 +396,14 @@ function reportLateLetter(warning) {
   else showToast(warning || LETTER_SAVED_NOTICE, warning ? "danger" : "emerald");
 }
 
+/** The last Lock request, in case it is still waiting for an answer. */
+let lastLockRequest = null;
+
 async function api(path, options) {
   const opts = options || {};
   const epoch = lockEpoch;
+  // A Lock answer deletes the session cookie. After this unlock, that would be the new session's cookie.
+  if (path === "/api/unlock") lastLockRequest?.abort();
   const res = await fetch(path, {
     credentials: "same-origin",
     ...opts,
@@ -418,8 +423,7 @@ async function api(path, options) {
   }
   if (!res.ok) {
     // On the lock screen there is no session left to lose, and reacting again would loop.
-    // An answer from before the last lock says nothing about the session that is open now.
-    if ((res.status === 401 || res.status === 423) && !isUnlockCall && !appShell.hidden && epoch === lockEpoch) {
+    if ((res.status === 401 || res.status === 423) && !isUnlockCall && !appShell.hidden) {
       void handleSessionLost(res.status);
     }
     const err = new Error(body.error || `Request failed (${res.status})`);
@@ -1022,12 +1026,17 @@ bwsUnlockButton.addEventListener("click", async () => {
 
 lockButton.addEventListener("click", async () => {
   const epoch = lockEpoch;
+  // If Lock is clicked twice, only the newest request reports back.
+  lastLockRequest?.abort();
+  const request = new AbortController();
+  lastLockRequest = request;
   // Nothing is cleared until the server confirms: if the request fails, the vault is still open.
   try {
-    const answer = await api("/api/lock", { method: "POST" });
+    const answer = await api("/api/lock", { method: "POST", signal: request.signal });
     // A proxy or sign-in page can answer 200 as well, without the request ever reaching the server.
     if (answer.locked !== true) throw new Error("Abrogare didn't confirm the lock.");
   } catch (err) {
+    if (request.signal.aborted) return;
     if (err.status === 401) {
       // The lock screen is already up, but it must not look as if the vault itself was locked.
       unlockError.textContent =
@@ -1038,13 +1047,13 @@ lockButton.addEventListener("click", async () => {
     }
     return;
   }
-  if (epoch !== lockEpoch && !appShell.hidden) {
-    // The tab was locked some other way and unlocked again while this request was pending.
+  if (epoch !== lockEpoch) {
+    // Something else locked this tab first. Another tab may have unlocked the vault since, so don't say it's locked.
     void checkVaultLock();
     return;
   }
   // The server confirmed the lock, so don't keep the app on screen while asking for the status.
-  if (!appShell.hidden) void showLockScreenNow();
+  void showLockScreenNow();
   showToast("Vault locked and memory cleared.", "info");
 });
 
@@ -2381,6 +2390,9 @@ function createProofViewerWidget(personId, brokerId) {
       proofContainer.hidden = false;
       viewProofsBtn.textContent = "Hide Encrypted Proofs";
     } catch (err) {
+      // The images loaded before the failure are never shown, so dialog cleanup wouldn't find them.
+      for (const u of activeProofBlobUrls) URL.revokeObjectURL(u);
+      activeProofBlobUrls = [];
       showToast(err.message || "Could not load encrypted proofs.", "danger");
       viewProofsBtn.textContent = "View Encrypted Proofs";
     } finally {
