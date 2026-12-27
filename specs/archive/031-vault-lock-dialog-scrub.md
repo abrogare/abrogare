@@ -1,10 +1,10 @@
 ---
 id: "031"
 title: "Close and clear PII-bearing dialogs when the vault locks"
-status: approved # draft | approved | implemented | superseded
+status: implemented # draft | approved | implemented | superseded
 lane: full
 created: "2026-12-22"
-updated: "2026-12-25"
+updated: "2026-12-27"
 pr: ""
 ---
 
