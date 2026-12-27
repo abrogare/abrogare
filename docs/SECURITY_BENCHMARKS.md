@@ -25,7 +25,7 @@ Abrogare targets practical compliance with applicable controls from the **CIS Do
 | STIG ID | Severity | Requirement | Status | Implementation in Abrogare |
 |---|---|---|---|---|
 | **V-222388** | CAT II | Invalidate session identifiers upon logout | **Implemented** | `POST /api/lock` wipes passphrase, `sessionToken`, `bwsUnlocked`, and in-memory `runJobs`, and expires `abrogare_session` (`Max-Age=0`). |
-| **V-222389** | CAT II | Terminate inactive sessions after 15 minutes | **Implemented** | Sliding inactivity auto-lock defaults to `15` minutes (`ABROGARE_SESSION_IDLE_MINUTES`); pauses only while a broker run is actively executing. |
+| **V-222389** | CAT II | Terminate inactive sessions after 15 minutes | **Implemented** | Sliding inactivity auto-lock defaults to `15` minutes (`ABROGARE_SESSION_IDLE_MINUTES`); pauses only while a broker run is actively executing. An open browser tab checks for a lock at the deadline and at least every 60 seconds, then closes and clears every dialog without any user action. |
 | **V-222445** | CAT II | Log session termination events without exposing PII | **Implemented** | Auto-lock emits a non-PII stderr audit notice (`Session auto-locked after 15m of inactivity`); `.runs.jsonl` never stores names, emails, phones, or URLs. |
 | **V-222543** | CAT II | Use strong memory-hard KDF & FIPS-grade encryption at rest | **Implemented** | AES-256-GCM with fresh 12-byte nonces and `scrypt` (`N=32768, r=8, p=1` = 32 MiB/derivation, OWASP minimum); legacy `N=16384` stores decrypt and upgrade transparently on next save. |
 | **V-222576** | CAT II | Protect session cookies with `HttpOnly` | **Implemented** | `abrogare_session` is issued with `HttpOnly; SameSite=Strict; Path=/api`. |

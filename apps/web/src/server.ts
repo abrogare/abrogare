@@ -2972,33 +2972,43 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     checkIdleTimeout();
     const source = resolveUnlockSource();
     const locked = !isSessionUnlocked();
-    const expiresAt =
+    // False when another browser has since unlocked the vault, even though it isn't locked.
+    const sessionActive =
+      !locked && tokensEqual(parseCookieValue(c.req.header("cookie"), SESSION_COOKIE_NAME), sessionToken);
+    const idleDeadline =
       !locked && sessionIdleTimeoutMs > 0 && lastActivityAt !== null
-        ? new Date(lastActivityAt + sessionIdleTimeoutMs).toISOString()
+        ? lastActivityAt + sessionIdleTimeoutMs
         : null;
+    const expiresAt = idleDeadline === null ? null : new Date(idleDeadline).toISOString();
+    // Relative, so the browser can schedule its next check without trusting its own clock.
+    const idleRemainingMs = idleDeadline === null ? null : Math.max(0, idleDeadline - now());
     if (source.kind === "bws") {
       const isNonLoopbackLan = Boolean(allowedOrigin && !isLoopbackOriginUrl(allowedOrigin));
       const allowUnauthBwsLan = readAppEnv("ALLOW_UNAUTHENTICATED_BWS_LAN") === "1";
       return c.json({
         source: source.kind,
         locked,
+        sessionActive,
         storeConfigured: true,
         storeExists: true,
         storeLabel: `Bitwarden Secrets Manager (${source.secretId.slice(0, 8)}...)`,
         bwsLanUnlockSecretRequired: isNonLoopbackLan && !allowUnauthBwsLan,
         idleTimeoutMinutes,
         expiresAt,
+        idleRemainingMs,
       });
     }
     const storePath = readAppEnv("WEB_STORE_PATH");
     return c.json({
       source: source.kind,
       locked,
+      sessionActive,
       storeConfigured: Boolean(storePath),
       storeExists: await storeExists(),
       storeLabel: storePath ?? null,
       idleTimeoutMinutes,
       expiresAt,
+      idleRemainingMs,
     });
   });
 
@@ -5115,6 +5125,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             {
               error:
                 "The email was sent, but it could not be saved to your vault. Do not send it again. Mark it as sent instead.",
+              emailSent: true,
             },
             500,
           );

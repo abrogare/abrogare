@@ -174,6 +174,95 @@ describe("Web security hardening (DISA ASD STIG V6R5 + CIS controls)", () => {
     expect(afterExpiry.status).toBe(423);
   });
 
+  it("Spec 031 AC-1: reports the remaining idle time without extending it", async () => {
+    const idleMs = 15 * 60 * 1000;
+    let clock = 1_700_000_000_000;
+    const app = buildServer({ sessionIdleTimeoutMs: idleMs, now: () => clock });
+    const readRemaining = async (target = app): Promise<{ locked: boolean; idleRemainingMs?: number | null }> =>
+      (await (await target.request("/api/unlock/status")).json()) as {
+        locked: boolean;
+        idleRemainingMs?: number | null;
+      };
+    const unlock = async (target = app): Promise<string> =>
+      extractSessionCookie(
+        await target.request("/api/unlock", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ passphrase: "idle-remaining-pass", confirmPassphrase: "idle-remaining-pass" }),
+        }),
+      );
+
+    expect(await readRemaining()).toMatchObject({ locked: true, idleRemainingMs: null });
+
+    const cookie = await unlock();
+    expect(await readRemaining()).toMatchObject({ locked: false, idleRemainingMs: idleMs });
+
+    // Polling, even with the session cookie, leaves the deadline where it was.
+    for (let minute = 1; minute <= 14; minute += 1) {
+      clock += 60_000;
+      const res = await app.request("/api/unlock/status", { headers: { Cookie: cookie } });
+      expect(await res.json()).toMatchObject({ locked: false, idleRemainingMs: idleMs - minute * 60_000 });
+    }
+    clock += 60_000;
+    expect(await readRemaining()).toMatchObject({ locked: true, idleRemainingMs: null });
+
+    const neverIdle = buildServer({ sessionIdleTimeoutMs: 0, now: () => clock });
+    await unlock(neverIdle);
+    expect(await readRemaining(neverIdle)).toMatchObject({ locked: false, idleRemainingMs: null });
+  });
+
+  it("Spec 031 AC-1: tells a browser whether its own session is the active one", async () => {
+    const app = buildServer({ sessionIdleTimeoutMs: 15 * 60 * 1000 });
+    const passphrase = "session-active-pass";
+    const unlock = async (): Promise<string> =>
+      extractSessionCookie(
+        await app.request("/api/unlock", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ passphrase, confirmPassphrase: passphrase }),
+        }),
+      );
+    const status = async (cookie?: string): Promise<unknown> =>
+      (await app.request("/api/unlock/status", cookie ? { headers: { Cookie: cookie } } : {})).json();
+
+    const first = await unlock();
+    expect(await status(first)).toMatchObject({ locked: false, sessionActive: true });
+    expect(await status()).toMatchObject({ locked: false, sessionActive: false });
+
+    const second = await unlock();
+    expect(await status(first)).toMatchObject({ locked: false, sessionActive: false });
+    expect(await status(second)).toMatchObject({ locked: false, sessionActive: true });
+
+    await app.request("/api/lock", { method: "POST", headers: { Cookie: second } });
+    expect(await status(second)).toMatchObject({ locked: true, sessionActive: false });
+  });
+
+  it("Spec 031 AC-1: reports the remaining idle time for a Bitwarden vault", async () => {
+    process.env.BWS_ACCESS_TOKEN = "token-value";
+    process.env.ABROGARE_BWS_SECRET_ID = "secret-123";
+    let clock = 1_700_000_000_000;
+    const app = buildServer({
+      sessionIdleTimeoutMs: 60_000,
+      now: () => clock,
+      createBwsStore: () => ({
+        name: "mock-bws",
+        load: async () => ({ people: [], relationships: [] }),
+        save: async () => {},
+      }),
+    });
+    const status = async (): Promise<unknown> => (await app.request("/api/unlock/status")).json();
+
+    expect(await status()).toMatchObject({ source: "bws", locked: true, idleRemainingMs: null });
+    const res = await app.request("/api/unlock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(res.status).toBe(200);
+    clock += 45_000;
+    expect(await status()).toMatchObject({ source: "bws", locked: false, idleRemainingMs: 15_000 });
+  });
+
   it("refuses unauthenticated BWS unlock on non-loopback LAN origins unless ABROGARE_WEB_UNLOCK_SECRET is verified", async () => {
     process.env.BWS_ACCESS_TOKEN = "token-value";
     process.env.ABROGARE_BWS_SECRET_ID = "secret-123";
