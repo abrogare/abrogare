@@ -788,7 +788,10 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
-  it("Spec 031 AC-5: a sent-but-not-saved warning from the review dialog moves to the lock screen after its toast is gone", async () => {
+  it.each([
+    { outcome: "moves to the lock screen after its toast is gone", closed: false },
+    { outcome: "is not repeated once the user has closed the dialog", closed: true },
+  ])("Spec 031 AC-5: a sent-but-not-saved warning from the review dialog $outcome", async ({ closed }) => {
     const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
     page.on("dialog", (dialog) => void dialog.accept());
     await page.route("**/email-draft", async (route) => {
@@ -802,31 +805,21 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
         json: { error: "The email was sent, but it could not be saved. Do not send it again.", emailSent: true },
       }),
     );
-    const sendFromReview = async (): Promise<void> => {
-      await page.evaluate(() => (document.querySelector('[data-nav="overview"]') as HTMLElement).click());
-      await page.locator("#needs-you-list button", { hasText: "Review" }).first().click();
-      await page.locator("#review-modal-body button", { hasText: "Draft Deletion Email" }).first().click();
-      await page.locator("#review-modal-body button", { hasText: "Send via SMTP" }).click();
-      const toast = page.locator("#toast-container .toast", { hasText: "Do not send it again" });
-      await toast.waitFor();
-      await toast.waitFor({ state: "detached" });
-    };
-    const lock = async (): Promise<void> => {
-      await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
-      await waitForLockScreen(page);
-      expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
-    };
+    await page.evaluate(() => (document.querySelector('[data-nav="overview"]') as HTMLElement).click());
+    await page.locator("#needs-you-list button", { hasText: "Review" }).first().click();
+    await page.locator("#review-modal-body button", { hasText: "Draft Deletion Email" }).first().click();
+    await page.locator("#review-modal-body button", { hasText: "Send via SMTP" }).click();
+    const toast = page.locator("#toast-container .toast", { hasText: "Do not send it again" });
+    await toast.waitFor();
+    await toast.waitFor({ state: "detached" });
+    if (closed) await page.click("#review-modal-done");
+    expect(await page.isHidden("#review-modal-backdrop")).toBe(closed);
 
-    await sendFromReview();
-    await lock();
-    expect(await page.textContent("#unlock-letter-warning:not([hidden])")).toContain("Do not send it again");
-
-    // Not repeated once the user has closed the dialog.
-    await submitPassphrase(page);
-    await sendFromReview();
-    await page.click("#review-modal-done");
-    await lock();
-    expect(await page.isHidden("#unlock-letter-warning")).toBe(true);
+    await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
+    await waitForLockScreen(page);
+    expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
+    expect(await page.isHidden("#unlock-letter-warning")).toBe(closed);
+    if (!closed) expect(await page.textContent("#unlock-letter-warning")).toContain("Do not send it again");
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
