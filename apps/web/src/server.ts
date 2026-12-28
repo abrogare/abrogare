@@ -5285,6 +5285,19 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           async (db) => {
             const opened = db.openEmailSend({ ...send, ...(replacesId ? { replacesId } : {}), now: startedAt });
             if (opened.outcome !== "opened") return opened;
+            // Another server process may have sent a letter since the checks above. It saves the
+            // vault before it closes its send, so the vault is up to date once this send is open.
+            try {
+              const latest = await ctx.store.load();
+              const current = latest.people.find((entry) => entry.id === personId)?.brokerRunHistory[brokerId];
+              if (emailRequestVersion(current?.emailRequest) !== emailRequestVersion(existing)) {
+                db.cancelEmailSend(send.id);
+                return { outcome: "outdated" as const };
+              }
+            } catch (err) {
+              db.cancelEmailSend(send.id);
+              throw err;
+            }
             return sendTrackedEmail({
               db,
               send,

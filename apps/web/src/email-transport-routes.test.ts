@@ -133,12 +133,15 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
       observedState: "CA",
       profileUrl: "https://www.spokeo.com/Jane-Doe/California/Fresno/p123",
     };
-    const app = buildServer({
-      getAdapter: (id) => (id === "spokeo" ? buildMockBroker(oldListing) : undefined),
-      withBrowserPage: async (fn) => fn({} as never),
-      sendSmtpEmailFn,
-      now: () => Date.parse("2026-12-15T12:00:00.000Z"),
-    });
+    /** Each call starts another server on the same vault, as a second process would. */
+    const startServer = () =>
+      buildServer({
+        getAdapter: (id) => (id === "spokeo" ? buildMockBroker(oldListing) : undefined),
+        withBrowserPage: async (fn) => fn({} as never),
+        sendSmtpEmailFn,
+        now: () => Date.parse("2026-12-15T12:00:00.000Z"),
+      });
+    const app = startServer();
     const personId = await unlockAndSeed(app, [
       { street: "9 Old Rd", city: "Fresno", state: "CA", zip: "93701", country: "US" },
     ]);
@@ -205,7 +208,18 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
       const rows = (await res.json()) as Array<{ brokerId: string; slaDueAt: string | null }>;
       return rows.find((row) => row.brokerId === "spokeo")?.slaDueAt;
     };
-    return { app, personId, sendSmtpEmailFn, request, preview, post, withOtherSender, storedRequest, dashboardDueAt };
+    return {
+      app,
+      startServer,
+      personId,
+      sendSmtpEmailFn,
+      request,
+      preview,
+      post,
+      withOtherSender,
+      storedRequest,
+      dashboardDueAt,
+    };
   }
 
   it("Spec 028 AC-5: an old California listing is drafted, sent, and recorded under general US terms", async () => {
@@ -461,6 +475,50 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
         expect((await errorOf(res)).error).toMatch(/out of date/);
       }
       expect(sendSmtpEmailFn).not.toHaveBeenCalled();
+    });
+
+    it("Spec 032 AC-1: a second server process does not send a letter that the first one just sent", async () => {
+      const { sendSmtpEmailFn, request, preview, personId, startServer } = await setupOldCaliforniaListing();
+      const { previewId } = await preview(letter);
+      const confirmation = { ...letter, previewId };
+
+      const secondServer = startServer();
+      const unlocked = await authed(secondServer, "/api/unlock", {
+        method: "POST",
+        body: JSON.stringify({ passphrase: "test-pass" }),
+      });
+      expect(unlocked.status).toBe(200);
+
+      // The second process reads the vault, and then waits until the first one is done.
+      const load = LocalEncryptedFileStore.prototype.load;
+      let hasRead!: () => void;
+      const read = new Promise<void>((resolve) => (hasRead = resolve));
+      let resume!: () => void;
+      const resumed = new Promise<void>((resolve) => (resume = resolve));
+      const spy = vi.spyOn(LocalEncryptedFileStore.prototype, "load").mockImplementationOnce(async function (
+        this: LocalEncryptedFileStore,
+      ) {
+        const household = await load.call(this);
+        hasRead();
+        await resumed;
+        return household;
+      });
+      try {
+        const late = authed(secondServer, `/api/people/${personId}/brokers/spokeo/email-send`, {
+          method: "POST",
+          body: JSON.stringify(confirmation),
+        });
+        await read;
+        expect((await request("email-send", confirmation)).status).toBe(200);
+        resume();
+        expect((await late).status).toBe(409);
+      } finally {
+        resume();
+        spy.mockRestore();
+      }
+      expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
+      // The refused send must not keep the broker blocked.
+      expect((await preview({ kind: "overdue_reminder" })).sendWarning).toBeUndefined();
     });
 
     it("Spec 032 AC-2: refuses to send while another sender has a letter to this broker open", async () => {
