@@ -110,8 +110,16 @@ export async function sendTrackedEmail(input: TrackedEmail): Promise<TrackedEmai
   } catch (err) {
     throw new SentEmailNotSavedError(err);
   }
-  ignoreFailure(() => db.finishEmailSend(send, { requestSaved, now: now() }));
+  ignoreFailure(() =>
+    db.finishEmailSend(send, { requestSaved, queueCopy: email.transport.imapConfigured, now: now() }),
+  );
   return { sent, letter, requestSaved };
+}
+
+export interface RecordSendOptions {
+  saveLetter: SaveLetter;
+  /** Whether to queue a copy for the Sent folder. True if a mailbox is set up. */
+  queueCopy: boolean;
 }
 
 /**
@@ -121,21 +129,21 @@ export async function sendTrackedEmail(input: TrackedEmail): Promise<TrackedEmai
 export async function settleOpenSend(
   db: EngineDatabase,
   send: OpenEmailSend,
-  saveLetter: SaveLetter,
+  opts: RecordSendOptions,
 ): Promise<boolean> {
   if (send.status !== "accepted") return false;
-  return recordOpenSend(db, send, saveLetter);
+  return recordOpenSend(db, send, opts);
 }
 
 /** Records the letter of an open send as sent. Use it only if the letter is known to have gone out. */
 export async function recordOpenSend(
   db: EngineDatabase,
   send: OpenEmailSend,
-  saveLetter: SaveLetter,
+  { saveLetter, queueCopy }: RecordSendOptions,
 ): Promise<boolean> {
   if (!send.letter) return false;
   const requestSaved = await saveLetter(send.letter);
-  db.finishEmailSend(send, { requestSaved });
+  db.finishEmailSend(send, { requestSaved, queueCopy });
   return true;
 }
 

@@ -742,7 +742,7 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
 
     /** A server with a fake mail server that answers only when the test lets it. */
     async function setup(
-      opts: { request?: BrokerEmailRequest; brokerIds?: string[]; otherPersonId?: string; maxEmailsPerDay?: number } = {},
+      opts: { request?: BrokerEmailRequest; brokerIds?: string[]; otherPersonId?: string; maxEmailsPerDay?: number; hasMailbox?: boolean } = {},
     ) {
       const store = new LocalEncryptedFileStore(storePath, PASSPHRASE);
       const seeded = await store.load();
@@ -771,6 +771,7 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
           password: "test-pw",
           aliasStrategy: "symbolic_subaddress",
           maxEmailsPerDay: opts.maxEmailsPerDay ?? 15,
+          ...(opts.hasMailbox ? { imapHost: "imap.example.com", imapPort: 993 } : {}),
         },
       };
       if (opts.otherPersonId) {
@@ -781,10 +782,17 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       const received: SmtpMessage[] = [];
       const waiting: Array<() => void> = [];
       const mail = { isHeld: false, answer: undefined as undefined | (() => void) };
+      const sentFolder = { letters: [] as SmtpMessage[], isFull: false };
       const start = () =>
         buildServer({
           enableBackgroundWorker: true,
           backgroundWorkerPollIntervalMs: 250,
+          fetchImapRepliesFn: async () => [],
+          saveSentCopyFn: async (_cfg, message) => {
+            if (sentFolder.isFull) throw new Error("Mailbox is full");
+            sentFolder.letters.push(message);
+            return "saved";
+          },
           sendSmtpEmailFn: async (_cfg, message) => {
             received.push(message);
             if (mail.isHeld) await new Promise<void>((resolve) => waiting.push(resolve));
@@ -812,6 +820,8 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       return {
         received,
         mail,
+        sentFolder,
+        post,
         release: () => {
           mail.isHeld = false;
           while (waiting.length > 0) waiting.pop()!();
@@ -1222,6 +1232,96 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       expect(worker.received).toEqual([]);
       expect((await worker.storedRequest())?.state).toBe("done_claimed");
     }, 20_000);
+
+    describe("Spec 033: the copy in the Sent folder", () => {
+      const copyJobs = (worker: Setup) =>
+        worker.withDb((db) =>
+          db.listJobs({ personId: PERSON_ID, limit: 100 }).filter((job) => job.jobType === "save_sent_copy"),
+        );
+      const waitForCopyJob = (worker: Setup) =>
+        vi.waitFor(
+          async () => {
+            const jobs = await copyJobs(worker);
+            expect(jobs).toHaveLength(1);
+            return jobs[0]!;
+          },
+          { timeout: 8000, interval: 100 },
+        );
+      const skipWait = (worker: Setup, id: string) => worker.withDb((db) => db.cancelJob(id) && db.retryJob(id));
+
+      it.each(["the user", "a job"])("Spec 033 AC-1: a letter from %s is saved once, even after a restart", async (sender) => {
+        const worker = await setup({ hasMailbox: true });
+        if (sender === "a job") await worker.queue("email_opt_out");
+        else expect((await worker.send((await worker.preview()).previewId)).status).toBe(200);
+        const { id, runAfter } = await waitForCopyJob(worker);
+        // The provider may save its own copy first.
+        expect(Date.parse(runAfter) - Date.now()).toBeGreaterThan(30_000);
+        expect(worker.sentFolder.letters).toEqual([]);
+
+        expect((await worker.lock()).status).toBe(200);
+        await worker.restart();
+        await skipWait(worker, id);
+        await waitForJob(worker, id, { status: "completed", resultSummaryCode: "SENT_COPY_SAVED" });
+        expect(worker.sentFolder.letters).toEqual(worker.received);
+        expect(worker.received).toHaveLength(1);
+        expect(await copyJobs(worker)).toHaveLength(1);
+      }, 20_000);
+
+      it("Spec 033 AC-3: a failed upload changes nothing about the letter and is tried again", async () => {
+        const worker = await setup({ hasMailbox: true });
+        worker.sentFolder.isFull = true;
+        await worker.queue("email_opt_out");
+        const { id } = await waitForCopyJob(worker);
+        const request = await worker.storedRequest();
+        await skipWait(worker, id);
+        await waitForJob(worker, id, { status: "queued", lastErrorCode: "SENT_COPY_FAILED" });
+        expect(await worker.storedRequest()).toEqual(request);
+        expect(request).toMatchObject({ state: "sent", messageId: worker.received[0]!.messageId });
+        expect(await worker.withDb((db) => db.getOpenEmailSend(PERSON_ID, "spokeo"))).toBeUndefined();
+
+        worker.sentFolder.isFull = false;
+        await skipWait(worker, id);
+        await waitForJob(worker, id, { status: "completed", resultSummaryCode: "SENT_COPY_SAVED" });
+        expect(worker.received).toHaveLength(1);
+      }, 20_000);
+
+      it("Spec 033 AC-1: a letter that the user marks as sent is saved too", async () => {
+        const worker = await setup({ hasMailbox: true });
+        worker.mail.answer = () => {
+          throw new SmtpTransportError("The connection was lost.", { mayHaveSent: true });
+        };
+        await worker.send((await worker.preview()).previewId);
+        expect(await copyJobs(worker)).toEqual([]);
+        const open = await worker.withDb((db) => db.getOpenEmailSend(PERSON_ID, "spokeo"));
+        expect(open?.status).toBe("unconfirmed");
+
+        const referenceId = open!.letter!.request.ref;
+        expect((await worker.setStatus({ action: "mark_sent", referenceId })).status).toBe(200);
+        const { id } = await waitForCopyJob(worker);
+        await skipWait(worker, id);
+        await waitForJob(worker, id, { status: "completed" });
+        expect(worker.sentFolder.letters).toEqual(worker.received);
+      }, 20_000);
+
+      it("Spec 033 AC-1: nothing is queued if no mailbox is set up", async () => {
+        const worker = await setup();
+        expect((await worker.send((await worker.preview()).previewId)).status).toBe(200);
+        expect(await copyJobs(worker)).toEqual([]);
+      });
+
+      it("Spec 033 AC-5: the job API cannot upload a message", async () => {
+        const worker = await setup({ hasMailbox: true });
+        const res = await worker.post("/api/engine/jobs", {
+          personId: PERSON_ID,
+          brokerId: "spokeo",
+          jobType: "save_sent_copy",
+          approvalPolicy: "auto",
+          payload: { message: { to: "a@example.com", from: "b@example.com", subject: "x", text: "x", messageId: "<x@example.com>" } },
+        });
+        expect(res.status).toBe(400);
+        expect(await copyJobs(worker)).toEqual([]);
+      });
+    });
 
     it("Spec 032 AC-6: a status change while a follow-up is being sent is kept", async () => {
       const worker = await setup({ request: openRequest });

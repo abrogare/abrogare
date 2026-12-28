@@ -73,6 +73,7 @@ import {
   type SaveReplySyncResult,
   emailRequestVersion,
   saveBrokerEmailRequest,
+  saveSentCopy,
   saveSentLetter,
   dismissCandidate,
   restoreDismissedCandidate,
@@ -321,6 +322,7 @@ export interface WebServerOptions {
   testSmtpFn?: (config: SmtpTransportConfig) => Promise<{ ok: true; host: string; port: number }>;
   testImapFn?: (config: ImapTransportConfig) => Promise<{ ok: true; host: string; port: number; mailbox: string }>;
   fetchImapRepliesFn?: (config: ImapTransportConfig, query: ImapReplyQuery) => Promise<FetchedImapReply[]>;
+  saveSentCopyFn?: typeof saveSentCopy;
   /**
    * When true, launches the persistent DurableJobRunner background worker
    * whenever the household vault unlocks (and stops/closes it on lock/shutdown).
@@ -896,6 +898,9 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     }
   }
 
+  const hasMailbox = (household: Household) =>
+    resolveEmailTransportRuntimeConfig(household.settings, process.env).imapConfigured;
+
   /**
    * Loads the household and the open send for one broker. If a letter was sent but not
    * saved, it is saved first and returned as `recorded`. This never sends anything.
@@ -925,7 +930,11 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       await withOwnEngineDb(
         ctx,
         household,
-        (db) => settleOpenSend(db, openSend, (letter) => saveSentLetter(ctx.store, personId, brokerId, letter)),
+        (db) =>
+          settleOpenSend(db, openSend, {
+            saveLetter: (letter) => saveSentLetter(ctx.store, personId, brokerId, letter),
+            queueCopy: hasMailbox(household),
+          }),
         opts,
       );
     } catch (err) {
@@ -1214,14 +1223,21 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         },
         settleEmailSend: async (send) => {
           try {
-            await withOwnEngineDb(ctx, await ctx.store.load(), (ownDb) =>
-              settleOpenSend(ownDb, send, (letter) =>
-                withStoreWriteLock(() => saveSentLetter(ctx.store, send.personId, send.brokerId, letter)),
-              ),
+            const household = await ctx.store.load();
+            await withOwnEngineDb(ctx, household, (ownDb) =>
+              settleOpenSend(ownDb, send, {
+                saveLetter: (letter) =>
+                  withStoreWriteLock(() => saveSentLetter(ctx.store, send.personId, send.brokerId, letter)),
+                queueCopy: hasMailbox(household),
+              }),
             );
           } catch (err) {
             throw new SentEmailNotSavedError(err);
           }
+        },
+        saveSentCopy: async (message) => {
+          const { imap } = resolveEmailTransportRuntimeConfig((await ctx.store.load()).settings, process.env);
+          return imap ? (options.saveSentCopyFn ?? saveSentCopy)(imap, message) : "no_mailbox";
         },
         executeImapSync: async function* (household) {
           const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
@@ -4890,7 +4906,11 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               await withOwnEngineDb(
                 ctx,
                 household,
-                (db) => recordOpenSend(db, openSend, (sent) => saveSentLetter(ctx.store, person.id, brokerId, sent)),
+                (db) =>
+                  recordOpenSend(db, openSend, {
+                    saveLetter: (sent) => saveSentLetter(ctx.store, person.id, brokerId, sent),
+                    queueCopy: hasMailbox(household),
+                  }),
                 { insideStoreWriteLock: true },
               );
             }
