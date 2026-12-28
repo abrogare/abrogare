@@ -96,6 +96,8 @@ pr: ""
   saved. Other reference, no request, or a later letter already saved: nothing is
   saved. The stage stays, and the sweep does not repeat a final notice that was
   already sent for the same deadline.
+- **Two server processes on one vault:** each checks the vault again after its send
+  is open, so a letter that the other one just sent makes the preview outdated.
 - **Vault locked or server stopped:** before the hand-over nothing is sent. After
   it, the answer is still recorded, and the vault is updated after the next unlock.
 - **Upgrade:** follow-ups queued by an older version carry no request version.
