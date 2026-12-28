@@ -452,7 +452,8 @@ function isSameRequest(a: BrokerEmailRequest | undefined, b: BrokerEmailRequest 
  * Saves a letter that was sent. Sending takes a while, so if the request changed
  * in the meantime, the newer status is kept and only the Message-ID is added.
  * `lastUpdatedAt` then stays the same, because device sync uses it to pick the
- * newer copy. If the request was replaced or removed, nothing is saved.
+ * newer copy. If the request was replaced or removed, or a later letter was sent
+ * and saved first, nothing is saved.
  *
  * Returns true if the vault now has the letter's status. Saving the same letter
  * again changes nothing. Run this inside the lock that guards the vault.
@@ -476,7 +477,7 @@ export async function saveSentLetter(
     await store.save(withBrokerEmailRequest(household, personId, brokerId, request));
     return true;
   }
-  if (current?.ref === request.ref) {
+  if (current?.ref === request.ref && current.messageId === basedOn?.messageId) {
     const updated = { ...current, messageId: request.messageId };
     await store.save(withOnlyEmailRequest(household, personId, brokerId, updated));
   }

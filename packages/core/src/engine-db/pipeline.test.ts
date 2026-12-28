@@ -852,6 +852,27 @@ describe("Spec 032: the worker sends each letter once", () => {
       },
     );
 
+    it.each([
+      { next: "is not repeated for the same deadline", slaDueAt: OVERDUE, ref: "req-11111111", queued: 0 },
+      { next: "can follow a later deadline", slaDueAt: "2026-12-20T00:00:00.000Z", ref: "req-11111111", queued: 1 },
+      { next: "can be sent for a new request", slaDueAt: OVERDUE, ref: "req-66666666", queued: 1 },
+    ])("Spec 032 AC-6: after a reply during a final notice, another notice $next", ({ slaDueAt, ref, queued }) => {
+      // The reply was kept, so the request changed and the stage did not move to escalated.
+      const worker = setupSweep(slaDueAt, makeRequest({ ref, state: "needs_info", lastUpdatedAt: SENT_AT }));
+      const notice: EmailSendLetter = {
+        ...letter(),
+        kind: "final_notice",
+        request: makeRequest({ state: "final_notice_sent", lastUpdatedAt: SENT_AT }),
+      };
+      const send = { id: "notice-1", ...worker.target };
+      worker.db.openEmailSend({ ...send, now: NOW });
+      worker.db.startEmailSend(send.id, notice, NOW);
+      worker.db.markEmailSendAccepted(send.id, notice);
+      worker.db.finishEmailSend(send, { requestSaved: false, now: NOW });
+
+      expect(worker.followUps()).toHaveLength(queued);
+    });
+
     it("Spec 032 AC-5: a reminder for an old request does not replace the one for the new request", () => {
       const worker = setupSweep(NOT_DUE, makeRequest({ ref: "req-66666666" }));
       const reminder = (referenceId: string) =>

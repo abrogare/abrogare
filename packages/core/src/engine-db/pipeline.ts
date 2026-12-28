@@ -454,13 +454,21 @@ export function evaluateSlaAndVerificationJobs(
       const request = person.brokerRunHistory[lc.brokerId]?.emailRequest;
       const openRequest = request && !isEmailRequestDone(request) ? request : undefined;
       const requestVersion = emailRequestVersion(openRequest);
+      const lettersSent = () =>
+        db
+          .listEmailMessages(person.id, lc.brokerId, 50)
+          .filter((m) => m.direction === "outbound" && m.referenceId === openRequest?.ref);
+      // A reply that arrives during a final notice keeps the stage, so the stage alone cannot tell.
+      const isFinalNoticeSent = (dueAt: string) =>
+        lettersSent().some((m) => m.kind === "final_notice" && Date.parse(m.createdAt) >= Date.parse(dueAt));
 
       // 1. Overdue SLA -> Final Notice + Escalation
       if (
         openRequest &&
         (lc.stage === "awaiting_broker_response" || lc.stage === "email_sent") &&
         lc.slaDueAt &&
-        Date.parse(lc.slaDueAt) <= nowMs
+        Date.parse(lc.slaDueAt) <= nowMs &&
+        !isFinalNoticeSent(lc.slaDueAt)
       ) {
         const res = db.enqueueJob({
           personId: person.id,
@@ -489,13 +497,7 @@ export function evaluateSlaAndVerificationJobs(
         lc.lastActionAt &&
         nowMs - Date.parse(lc.lastActionAt) >= followUp1Ms
       ) {
-        const emails = db.listEmailMessages(person.id, lc.brokerId, 50);
-        const alreadyFollowedUp = emails.some(
-          (m) =>
-            m.direction === "outbound" &&
-            (m.kind === "follow_up" || m.kind === "final_notice") &&
-            m.referenceId === openRequest.ref,
-        );
+        const alreadyFollowedUp = lettersSent().some((m) => m.kind === "follow_up" || m.kind === "final_notice");
         if (!alreadyFollowedUp) {
           const res = db.enqueueJob({
             personId: person.id,

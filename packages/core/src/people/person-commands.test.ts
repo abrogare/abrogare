@@ -398,6 +398,16 @@ describe("Spec 032 saveSentLetter", () => {
     expect(store.saved).toHaveLength(0);
   });
 
+  it.each([
+    { letter: "a follow-up", basedOn: before },
+    { letter: "a first letter", basedOn: undefined },
+  ])("Spec 032 AC-6: $letter that is saved late does not replace the Message-ID of a newer one", async ({ basedOn }) => {
+    const newest = { ...sent, lastUpdatedAt: "2026-12-27T12:05:00.000Z", messageId: "<letter-3@example.com>" };
+    const store = storeWith(newest);
+    expect(await saveSentLetter(store, personId, "spokeo", { request: sent, ...(basedOn ? { basedOn } : {}) })).toBe(false);
+    expect(await requestIn(store)).toEqual(newest);
+  });
+
   it("Spec 032 AC-6: saves nothing when the member was deleted", async () => {
     const store = makeMockStore({ people: [], relationships: [] });
     expect(await saveSentLetter(store, personId, "spokeo", { request: sent, basedOn: before })).toBe(false);
