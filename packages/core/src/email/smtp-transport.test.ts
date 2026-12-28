@@ -148,6 +148,47 @@ describe("smtp-transport", () => {
     expect(wireData.endsWith("\r\n.\r\n")).toBe(true);
   });
 
+  describe("the copy of a letter for the Sent folder", () => {
+    const letter = {
+      from: "optout_spokeo@example.com",
+      to: "privacy@broker.example",
+      subject: "Löschantrag — Ref req-1234abcd",
+      text: "Grüße\n.leading dot line\n..double dot\n.\nDone",
+      messageId: "<req-1234abcd.1@example.com>",
+      date: "2026-12-28T12:00:00.000Z",
+    };
+
+    it("Spec 033 AC-1: the copy is the letter as the mail server reads it", () => {
+      const { wireData, plainMessage } = buildRfc5322Message(letter);
+
+      // A mail server drops the final dot line, and one dot from each line that starts with one.
+      const lines = wireData.split("\n").slice(0, -2);
+      const received = lines.map((line) => (line.startsWith(".") ? line.slice(1) : line)).join("\n");
+      expect(plainMessage).toBe(`${received}\n`);
+      expect(plainMessage.split("\n").map((line) => line.trimEnd())).toEqual(
+        expect.arrayContaining(["Grüße", ".leading dot line", "..double dot", ".", "Done"]),
+      );
+    });
+
+    it("Spec 033 AC-1: a stored letter gives the same message later", () => {
+      vi.useFakeTimers({ now: new Date("2026-12-28T12:00:05.000Z") });
+      try {
+        const sent = buildRfc5322Message(letter);
+        vi.setSystemTime(new Date("2026-12-31T08:00:00.000Z"));
+        const copy = buildRfc5322Message(JSON.parse(JSON.stringify(letter)) as typeof letter);
+
+        expect(copy).toEqual(sent);
+        expect(copy.plainMessage).toContain("Date: Mon, 28 Dec 2026 12:00:00 GMT");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("refuses a date that is not a date", () => {
+      expect(() => buildRfc5322Message({ ...letter, date: "yesterday" })).toThrow(SmtpTransportError);
+    });
+  });
+
   it("rejects header injection before touching the network", () => {
     expect(() =>
       buildRfc5322Message({

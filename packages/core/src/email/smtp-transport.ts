@@ -32,6 +32,8 @@ export interface SmtpMessage {
   subject: string;
   text: string;
   messageId?: string;
+  /** ISO date for the Date header. Set it if the same message must be built again later. */
+  date?: string;
   inReplyTo?: string;
   references?: string[];
 }
@@ -105,10 +107,14 @@ function encodeHeaderText(value: string): string {
   return `=?UTF-8?B?${encoded}?=`;
 }
 
-/** Normalizes line endings to CRLF and applies RFC 5321 Section 4.5.2 dot-stuffing. */
+/**
+ * Builds a message in two forms: `plainMessage` is the email itself, and `wireData` is
+ * the same email as SMTP sends it, with extra dots (RFC 5321 Section 4.5.2) and an end mark.
+ */
 export function buildRfc5322Message(message: SmtpMessage): {
   messageId: string;
   wireData: string;
+  plainMessage: string;
 } {
   const from = message.from.trim();
   const to = message.to.trim();
@@ -137,9 +143,13 @@ export function buildRfc5322Message(message: SmtpMessage): {
   const references = (message.references ?? [])
     .filter((entry) => entry.trim().length > 0)
     .map((entry) => assertValidMessageId(entry, "References"));
+  const date = message.date ? new Date(message.date) : new Date();
+  if (Number.isNaN(date.getTime())) {
+    throw new SmtpTransportError("Invalid SMTP message date.");
+  }
 
   const headers: string[] = [
-    `Date: ${new Date().toUTCString()}`,
+    `Date: ${date.toUTCString()}`,
     `From: <${from}>`,
     `To: <${to}>`,
     ...(replyTo && replyTo.toLowerCase() !== from.toLowerCase() ? [`Reply-To: <${replyTo}>`] : []),
@@ -154,13 +164,10 @@ export function buildRfc5322Message(message: SmtpMessage): {
   ];
 
   const normalizedBody = message.text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  const crlfBody = normalizedBody
-    .split("\n")
-    .map((line) => (line.startsWith(".") ? `.${line}` : line))
-    .join("\r\n");
-
-  const wireData = `${headers.join("\r\n")}\r\n\r\n${crlfBody}\r\n.\r\n`;
-  return { messageId, wireData };
+  const lines = [...headers, "", ...normalizedBody.split("\n")];
+  const plainMessage = lines.map((line) => `${line}\r\n`).join("");
+  const dotStuffed = lines.map((line) => `${line.startsWith(".") ? "." : ""}${line}\r\n`).join("");
+  return { messageId, wireData: `${dotStuffed}.\r\n`, plainMessage };
 }
 
 class SmtpLineSession {

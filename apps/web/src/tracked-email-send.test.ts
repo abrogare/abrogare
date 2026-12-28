@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  buildRfc5322Message,
   EmailRateLimitError,
   EngineDatabase,
   ensureHouseholdEngineDbKey,
@@ -129,6 +130,21 @@ const savedRequest = (): BrokerEmailRequest | undefined =>
   household.people[0]?.brokerRunHistory.spokeo?.emailRequest;
 
 describe("Spec 032 sendTrackedEmail", () => {
+  it("Spec 033 AC-1: the stored letter builds the same message that was sent", async () => {
+    let sentMessage = "";
+    let stored: SmtpMessage | undefined;
+    await sendTrackedEmail(
+      trackedEmail(async (message) => {
+        sentMessage = buildRfc5322Message(message).plainMessage;
+        stored = openSend()?.letter?.message;
+        return accept(message);
+      }),
+    );
+
+    expect(stored?.date).toBe(NOW.toISOString());
+    expect(buildRfc5322Message(stored!).plainMessage).toBe(sentMessage);
+  });
+
   it("Spec 032 AC-1: stores the exact letter before it is handed over, then records it once", async () => {
     let handedOver: SmtpMessage | undefined;
     const sendFn = vi.fn(async (message: SmtpMessage) => {

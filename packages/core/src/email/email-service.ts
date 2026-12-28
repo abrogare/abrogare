@@ -177,6 +177,7 @@ export async function sendRemovalEmailViaTransport(
     subject: input.draft.subject,
     text: input.draft.body,
     messageId,
+    date: new Date(nowMs).toISOString(),
     inReplyTo,
     references,
   };
