@@ -9,7 +9,7 @@ All notable releases of **Abrogare** are documented in this ledger.
 
 ### Fixed
 - One confirmation or queued job sends at most one email to a broker, also when a manual and a background send overlap (#171, #174).
-- A queued follow-up is dropped if its request was answered, resolved, or replaced, and a send no longer overwrites a newer status (#169).
+- A queued follow-up is dropped if its request was answered, resolved, or replaced, and a send no longer overwrites a newer status (#169). Follow-ups that an older version queued are not sent. If their request is still open, they show as failed in the queue, and reminders that are still due are queued again.
 - If the mail server gives no clear answer, Abrogare says that the letter may have been sent and asks before sending it again.
 - A reminder sent for an old request no longer blocks the reminder for the request that replaced it.
 

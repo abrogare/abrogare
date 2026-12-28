@@ -87,7 +87,7 @@ All `ABROGARE_*` variables also honor legacy `OPTOUTOS_*` aliases where document
 | `502` with `emailMayHaveSent: true` | The mail server gave no clear answer | Request a new draft and show its `sendWarning`. Do not send again without asking the user |
 | `500` with `emailSent: true` | The letter was sent but not saved to the vault. Each later draft, send, or status change tries to save it again. If the engine database could not record the answer either, nothing is saved automatically: after five minutes, `email-draft` returns a `sendWarning` instead | Do not send again. If the warning appears, let the user record the letter with `email-status` |
 
-For `email_follow_up` jobs, `POST /api/engine/jobs` records which version of the request the job is for and ignores any `requestVersion` from the caller. If the request changes before the job runs, the job sends nothing and ends with `FOLLOW_UP_OUTDATED`.
+For `email_follow_up` jobs, `POST /api/engine/jobs` records which version of the request the job is for and ignores any `requestVersion` from the caller. If the request changes before the job runs, the job sends nothing and ends with `FOLLOW_UP_OUTDATED`. A follow-up that Abrogare 0.2.1 or older queued has no such version. If its request is still open, it sends nothing and fails with `FOLLOW_UP_UNVERIFIED`. **Retry** does not help: check whether the letter was already sent, and queue a new job if it is still needed.
 
 ---
 

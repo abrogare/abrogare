@@ -842,23 +842,26 @@ describe("Spec 032: the worker sends each letter once", () => {
   );
 
   it.each([
-    { change: "did not change", msAfterJob: undefined, code: "FINAL_NOTICE_SENT", emailed: ["final_notice"] },
-    { change: "changed since", msAfterJob: 1, code: "FOLLOW_UP_OUTDATED", emailed: [] },
-  ])(
-    "Spec 032 AC-5: a follow-up from an older version ends as $code if its request $change",
-    async ({ msAfterJob, code, emailed }) => {
-      const worker = setup();
-      setRequest(worker.person, BROKER, makeRequest());
-      const id = worker.queue("email_follow_up", { kind: "final_notice" });
-      if (msAfterJob !== undefined) {
-        const changedAt = new Date(Date.parse(worker.job(id)!.createdAt) + msAfterJob).toISOString();
-        setRequest(worker.person, BROKER, makeRequest({ lastUpdatedAt: changedAt }));
-      }
-      await worker.run();
-      expect(worker.job(id)).toMatchObject({ status: "completed", resultSummaryCode: code });
-      expect(worker.emailed).toEqual(emailed);
+    {
+      result: "fails visibly if its request is still open",
+      request: makeRequest(),
+      job: { status: "failed", lastErrorCode: "FOLLOW_UP_UNVERIFIED", attempts: 1 },
     },
-  );
+    {
+      result: "is dropped if its request is resolved",
+      request: makeRequest({ state: "done_claimed" }),
+      job: { status: "completed", resultSummaryCode: "FOLLOW_UP_OUTDATED" },
+    },
+  ])("Spec 032 AC-5: a follow-up from an older version sends nothing and $result", async ({ request, job }) => {
+    const worker = setup();
+    setRequest(worker.person, BROKER, request);
+    const id = worker.queue("email_follow_up", { kind: "final_notice" });
+    await worker.run();
+    expect(worker.job(id)).toMatchObject(job);
+    expect(worker.emailed).toEqual([]);
+    // It must not keep the broker blocked.
+    expect(worker.openSend()).toBeUndefined();
+  });
 
   describe("sweep", () => {
     const sweepAt = new Date("2026-12-21T12:00:00.000Z");
@@ -900,24 +903,34 @@ describe("Spec 032: the worker sends each letter once", () => {
       expect(replaced.emailed).toEqual([kind]);
     });
 
+    // The request never changes here, because a send does not always update its date.
     it.each([
-      ["final_notice", OVERDUE],
-      ["follow_up_1", NOT_DUE],
-    ])("Spec 032 AC-5: a %s from an older version is sent once, although the sweep queues it too", async (kind, slaDueAt) => {
-      const worker = setupSweep(slaDueAt, makeRequest());
-      const old = worker.queue("email_follow_up", { kind });
-      const [queuedAgain] = worker.followUps();
-      expect(queuedAgain).toMatchObject({ deduplicated: false });
-      await worker.run(sweepAt);
-      expect(worker.emailed).toEqual([kind]);
+      { kind: "final_notice", slaDueAt: OVERDUE, first: "old job" },
+      { kind: "final_notice", slaDueAt: OVERDUE, first: "sweep" },
+      { kind: "follow_up_1", slaDueAt: NOT_DUE, first: "old job" },
+      { kind: "follow_up_1", slaDueAt: NOT_DUE, first: "sweep" },
+    ])(
+      "Spec 032 AC-5: only the sweep sends a $kind that an older version also queued ($first first)",
+      async ({ kind, slaDueAt, first }) => {
+        const worker = setupSweep(slaDueAt, makeRequest());
+        const old = worker.queue("email_follow_up", { kind });
+        if (first === "old job") {
+          await worker.run(sweepAt);
+          expect(worker.job(old)?.status).toBe("failed");
+          expect(worker.emailed).toEqual([]);
+        }
+        const [fromSweep] = worker.followUps();
+        expect(fromSweep).toMatchObject({ deduplicated: false });
+        await worker.run(sweepAt);
+        expect(worker.job(fromSweep!.jobId)?.status).toBe("completed");
+        expect(worker.emailed).toEqual([kind]);
 
-      // Saving the letter updates the request, whichever of the two jobs sent it.
-      const savedAt = new Date(Date.parse(worker.job(old)!.createdAt) + 1).toISOString();
-      setRequest(worker.person, BROKER, makeRequest({ lastUpdatedAt: savedAt }));
-      await worker.run(sweepAt);
-      expect(worker.emailed).toEqual([kind]);
-      expect([old, queuedAgain!.jobId].map((id) => worker.job(id)?.status)).toEqual(["completed", "completed"]);
-    });
+        if (first === "old job") worker.db.retryJob(old, sweepAt.toISOString());
+        await worker.run(sweepAt);
+        expect(worker.job(old)).toMatchObject({ status: "failed", lastErrorCode: "FOLLOW_UP_UNVERIFIED" });
+        expect(worker.emailed).toEqual([kind]);
+      },
+    );
 
     it.each([
       ["was resolved", makeRequest({ state: "done_claimed" })],

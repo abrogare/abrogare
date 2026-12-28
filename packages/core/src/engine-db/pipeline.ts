@@ -2,7 +2,7 @@ import type { BrokerAdapter, RemovalResult } from "../brokers/types.js";
 import type { MatchScoreResult, SearchCandidate } from "../brokers/matching.js";
 import { scoreCandidate } from "../brokers/matching.js";
 import type { PiiField, PiiProfile } from "../pii.js";
-import type { BrokerEmailRequest, Household, PersonRecord } from "../people/types.js";
+import type { Household, PersonRecord } from "../people/types.js";
 import { emailRequestVersion, personToPiiProfile } from "../people/person-commands.js";
 import { isEmailRequestDone } from "../email/reply-attribution.js";
 import type { EngineDatabase } from "./database.js";
@@ -410,16 +410,6 @@ export interface SlaSweepResult {
 }
 
 const DAY_MS = 86_400_000;
-
-/**
- * Whether the request is still as it was when the follow-up was queued. Jobs from older
- * versions have no request version, so for them the dates are compared.
- */
-function isUnchangedSinceQueued(job: EngineJobRecord, request: BrokerEmailRequest): boolean {
-  const version = job.payload?.requestVersion;
-  if (version !== undefined) return version === emailRequestVersion(request);
-  return Date.parse(request.lastUpdatedAt) <= Date.parse(job.createdAt);
-}
 
 /**
  * Whether the reminder or final notice that is due was already sent for this request.
@@ -1052,9 +1042,14 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
         send: async (send) => {
           const { household, person, adapter } = await loadEmailTarget(job);
           const request = person.brokerRunHistory[adapter.brokerId]?.emailRequest;
-          if (!request || isEmailRequestDone(request) || !isUnchangedSinceQueued(job, request)) {
-            return { summaryCode: "FOLLOW_UP_OUTDATED" };
+          if (!request || isEmailRequestDone(request)) return { summaryCode: "FOLLOW_UP_OUTDATED" };
+          const version = job.payload?.requestVersion;
+          if (version === undefined) {
+            // Only older versions queued jobs like this. Nothing shows whether the request changed
+            // since then or whether this letter was sent, so the job stops where the user sees it.
+            throw makeNonRetryableError("FOLLOW_UP_UNVERIFIED", "An older version queued this follow-up.");
           }
+          if (version !== emailRequestVersion(request)) return { summaryCode: "FOLLOW_UP_OUTDATED" };
 
           const kind = job.payload?.kind === "final_notice" ? "final_notice" : "follow_up_1";
           // The sweep may have queued this job while the same letter was still being saved.
