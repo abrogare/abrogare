@@ -31,6 +31,8 @@ function attachMockSmtpHandler(
     advertiseStarttls?: boolean;
     tlsMaterial?: { cert: string; key: string };
     rejectAuth?: boolean;
+    /** What happens to the letter instead of a 250 answer. */
+    letter?: "refuse-550" | "refuse-451" | "odd-250-class" | "drop-after" | "drop-before";
   },
 ): void {
   let buf = "";
@@ -47,7 +49,14 @@ function attachMockSmtpHandler(
         buf = buf.slice(endIdx + 5);
         inData = false;
         capture.data = dataBuf;
-        sock.write("250 2.0.0 OK queued\r\n");
+        if (opts.letter === "drop-after") {
+          sock.destroy();
+          return;
+        }
+        if (opts.letter === "refuse-550") sock.write("550 5.7.1 Refused\r\n");
+        else if (opts.letter === "refuse-451") sock.write("451 4.3.0 Try again later\r\n");
+        else if (opts.letter === "odd-250-class") sock.write("252 2.0.0 Maybe\r\n");
+        else sock.write("250 2.0.0 OK queued\r\n");
         continue;
       }
 
@@ -82,6 +91,10 @@ function attachMockSmtpHandler(
       } else if (/^RCPT TO:/i.test(line)) {
         sock.write("250 2.1.5 OK\r\n");
       } else if (/^DATA$/i.test(line)) {
+        if (opts.letter === "drop-before") {
+          sock.destroy();
+          return;
+        }
         inData = true;
         sock.write("354 End data with <CR><LF>.<CR><LF>\r\n");
       } else if (/^QUIT$/i.test(line)) {
@@ -213,5 +226,75 @@ describe("smtp-transport", () => {
     ).rejects.toThrow(/STARTTLS/i);
 
     expect(capture.commands.some((c) => c.includes("AUTH"))).toBe(false);
+  });
+
+  it.each([
+    { letter: "refuse-550", mayHaveSent: false, code: 550 },
+    { letter: "refuse-451", mayHaveSent: false, code: 451 },
+    { letter: "drop-before", mayHaveSent: false, code: undefined },
+    { letter: "drop-after", mayHaveSent: true, code: undefined },
+    { letter: "odd-250-class", mayHaveSent: true, code: 252 },
+  ] as const)(
+    "Spec 032 AC-4: says whether the letter may have gone out ($letter)",
+    async ({ letter, mayHaveSent, code }) => {
+      const cert = generateLoopbackTestCert();
+      const capture: CapturedSmtpSession = { commands: [], data: "", upgradedToTls: false };
+      const server = tls.createServer({ cert: cert.cert, key: cert.key }, (sock) => {
+        sock.on("error", () => undefined);
+        attachMockSmtpHandler(sock, capture, { letter });
+      });
+      servers.push(server);
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const port = (server.address() as net.AddressInfo).port;
+
+      const error = await sendSmtpEmail(
+        {
+          host: "127.0.0.1",
+          port,
+          security: "tls",
+          username: "optout@example.com",
+          password: "test-pw",
+          tlsRejectUnauthorized: false,
+        },
+        {
+          from: "optout@example.com",
+          to: "privacy@broker.example",
+          subject: "Data Deletion Request",
+          text: "Please delete my record.",
+        },
+      ).catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(SmtpTransportError);
+      expect((error as SmtpTransportError).mayHaveSent).toBe(mayHaveSent);
+      expect((error as SmtpTransportError).code).toBe(code);
+      expect(capture.data.length > 0).toBe(letter !== "drop-before");
+    },
+  );
+
+  it("Spec 032 AC-4: a refused login or an unreachable server means nothing was sent", async () => {
+    const cert = generateLoopbackTestCert();
+    const capture: CapturedSmtpSession = { commands: [], data: "", upgradedToTls: false };
+    const server = tls.createServer({ cert: cert.cert, key: cert.key }, (sock) => {
+      sock.on("error", () => undefined);
+      attachMockSmtpHandler(sock, capture, { rejectAuth: true });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as net.AddressInfo).port;
+    const attempt = () =>
+      sendSmtpEmail(
+        {
+          host: "127.0.0.1",
+          port,
+          security: "tls",
+          username: "optout@example.com",
+          password: "test-pw",
+          tlsRejectUnauthorized: false,
+        },
+        { from: "optout@example.com", to: "privacy@broker.example", subject: "Hi", text: "Body" },
+      ).catch((err: unknown) => err);
+
+    expect(await attempt()).toMatchObject({ code: 535, mayHaveSent: false });
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    expect(await attempt()).toMatchObject({ mayHaveSent: false });
   });
 });

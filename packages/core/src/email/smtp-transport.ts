@@ -42,11 +42,17 @@ export interface SmtpSendResult {
 
 export class SmtpTransportError extends Error {
   readonly code?: number;
+  /**
+   * True if the letter was handed to the server and there was no clear answer.
+   * False means it was not sent, so sending it again is safe.
+   */
+  readonly mayHaveSent: boolean;
 
-  constructor(message: string, options?: { code?: number; cause?: unknown }) {
+  constructor(message: string, options?: { code?: number; cause?: unknown; mayHaveSent?: boolean }) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "SmtpTransportError";
     this.code = options?.code;
+    this.mayHaveSent = options?.mayHaveSent ?? false;
   }
 }
 
@@ -257,10 +263,17 @@ class SmtpLineSession {
     if (this.closedError) throw this.closedError;
     const promise = this.readResponse();
     this.socket.write(wireData, "utf-8");
-    const res = await promise;
+    const res = await promise.catch((err: unknown) => {
+      throw new SmtpTransportError(err instanceof Error ? err.message : String(err), {
+        cause: err,
+        mayHaveSent: true,
+      });
+    });
     if (res.code !== 250) {
       throw new SmtpTransportError(`SMTP DATA delivery rejected by ${this.host} (status ${res.code}).`, {
         code: res.code,
+        // Only 4xx and 5xx are refusals.
+        mayHaveSent: res.code < 400,
       });
     }
     return res;

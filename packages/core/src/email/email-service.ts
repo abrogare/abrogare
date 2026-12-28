@@ -108,6 +108,8 @@ export interface SendRemovalEmailInput {
   /** Optional explicit reply/from alias (defaults to buildBrokerAliasAddress). */
   replyAlias?: string;
   now?: Date;
+  /** Called with the finished message just before it is sent. If it throws, nothing is sent. */
+  beforeSend?: (message: SmtpMessage & { messageId: string }) => void;
   sendFn?: (config: SmtpTransportConfig, message: SmtpMessage) => Promise<SmtpSendResult>;
 }
 
@@ -150,7 +152,7 @@ export async function sendRemovalEmailViaTransport(
   const references = inReplyTo ? [inReplyTo] : undefined;
 
   const sender = input.sendFn ?? sendSmtpEmail;
-  const result = await sender(input.transport.smtp, {
+  const message = {
     from: replyAlias,
     to: input.draft.to,
     replyTo: replyAlias,
@@ -159,7 +161,9 @@ export async function sendRemovalEmailViaTransport(
     messageId,
     inReplyTo,
     references,
-  });
+  };
+  input.beforeSend?.(message);
+  const result = await sender(input.transport.smtp, message);
 
   return {
     messageId: result.messageId,

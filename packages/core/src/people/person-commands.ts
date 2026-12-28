@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { PiiProfile } from "../pii.js";
 import type { PeopleStore } from "./store.js";
@@ -398,6 +399,88 @@ export function withBrokerEmailRequest(
   };
 
   return { ...household, people: household.people.map((p) => (p.id === personId ? updated : p)) };
+}
+
+/** The household with only this email request changed. The broker entry must exist. */
+export function withOnlyEmailRequest(
+  household: Household,
+  personId: string,
+  brokerId: string,
+  emailRequest: BrokerEmailRequest,
+): Household {
+  return {
+    ...household,
+    people: household.people.map((person) =>
+      person.id === personId
+        ? {
+            ...person,
+            brokerRunHistory: {
+              ...person.brokerRunHistory,
+              [brokerId]: { ...person.brokerRunHistory[brokerId]!, emailRequest },
+            },
+          }
+        : person,
+    ),
+  };
+}
+
+/**
+ * Identifies one state of a request. It changes when a letter is sent, a reply is
+ * saved, or the user changes the status. It is a hash, so it reveals nothing.
+ */
+export function emailRequestVersion(request: BrokerEmailRequest | undefined): string {
+  const parts = request
+    ? [request.ref, request.state, request.messageId ?? null, request.lastUpdatedAt]
+    : null;
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+export interface SentLetterRecord {
+  /** The request to save, with the date and Message-ID of the letter. */
+  request: BrokerEmailRequest;
+  /** The request as it was when the letter was written. Missing if there was none. */
+  basedOn?: BrokerEmailRequest;
+}
+
+function isSameRequest(a: BrokerEmailRequest | undefined, b: BrokerEmailRequest | undefined): boolean {
+  // Saving drops undefined fields, so they do not count as a difference.
+  const plain = (request: BrokerEmailRequest | undefined) => JSON.parse(JSON.stringify(request ?? null)) as unknown;
+  return isDeepStrictEqual(plain(a), plain(b));
+}
+
+/**
+ * Saves a letter that was sent. Sending takes a while, so if the request changed
+ * in the meantime, the newer status is kept and only the Message-ID is added.
+ * `lastUpdatedAt` then stays the same, because device sync uses it to pick the
+ * newer copy. If the request was replaced or removed, nothing is saved.
+ *
+ * Returns true if the vault now has the letter's status. Saving the same letter
+ * again changes nothing. Run this inside the lock that guards the vault.
+ */
+export async function saveSentLetter(
+  store: PeopleStore,
+  personId: string,
+  brokerId: string,
+  letter: SentLetterRecord,
+): Promise<boolean> {
+  const { request, basedOn } = letter;
+  const household = await store.load();
+  const person = household.people.find((entry) => entry.id === personId);
+  if (!person) return false;
+
+  const current = person.brokerRunHistory[brokerId]?.emailRequest;
+  if (current && current.messageId === request.messageId) {
+    return emailRequestVersion(current) === emailRequestVersion(request);
+  }
+  if (isSameRequest(current, basedOn)) {
+    await store.save(withBrokerEmailRequest(household, personId, brokerId, request));
+    return true;
+  }
+  if (current?.ref === request.ref) {
+    const updated = { ...current, messageId: request.messageId };
+    await store.save(withOnlyEmailRequest(household, personId, brokerId, updated));
+  }
+  return false;
 }
 
 export interface DismissCandidateInput {

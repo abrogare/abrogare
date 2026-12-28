@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { SyncBrokerRepliesOutput } from "../email/email-service.js";
 import { haveRequestsChanged } from "../email/reply-attribution.js";
 import type { ConfirmLinkClickResult } from "../verification/confirmation-link.js";
-import { withBrokerEmailRequest } from "./person-commands.js";
+import { withBrokerEmailRequest, withOnlyEmailRequest } from "./person-commands.js";
 import type { PeopleStore } from "./store.js";
 import type { BrokerEmailRequest, Household, ReplyDecision, ReplyReview } from "./types.js";
 
@@ -65,28 +65,6 @@ function pruneReplyReviews(
       (review.status === "pending" && review.candidates.some(({ ref }) => refs.has(ref))) ||
       Date.parse(review.createdAt) >= oldestFindable,
   );
-}
-
-function withOnlyEmailRequest(
-  household: Household,
-  personId: string,
-  brokerId: string,
-  emailRequest: BrokerEmailRequest,
-): Household {
-  return {
-    ...household,
-    people: household.people.map((person) =>
-      person.id === personId
-        ? {
-            ...person,
-            brokerRunHistory: {
-              ...person.brokerRunHistory,
-              [brokerId]: { ...person.brokerRunHistory[brokerId]!, emailRequest },
-            },
-          }
-        : person,
-    ),
-  };
 }
 
 /**
