@@ -1,8 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { LocalEncryptedFileStore, type BrokerAdapter } from "@abrogare/core";
+import {
+  EngineDatabase,
+  engineDbPathForStore,
+  ensureHouseholdEngineDbKey,
+  LocalEncryptedFileStore,
+  SmtpTransportError,
+  type BrokerAdapter,
+  type EmailSendLetter,
+  type SmtpMessage,
+} from "@abrogare/core";
 import { buildServer as rawBuildServer } from "./server.js";
 import { withCookieJar } from "./test-cookie-jar.js";
 
@@ -112,11 +121,11 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
 
   /** A Washington member whose only listing is an old California address. */
   async function setupOldCaliforniaListing() {
-    const sendSmtpEmailFn = vi.fn().mockResolvedValue({
-      messageId: "<req-old-ca@example.com>",
+    const sendSmtpEmailFn = vi.fn(async (_config: unknown, message: SmtpMessage) => ({
+      messageId: message.messageId!,
       acceptedAt: "2026-12-15T12:00:00.000Z",
       serverResponse: "250 OK",
-    });
+    }));
     const oldListing = {
       candidateId: "cand-1",
       observedName: "Jane Doe",
@@ -160,13 +169,32 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
       },
       { timeout: 10_000 },
     );
-    const post = async (route: string, body: object) => {
-      const res = await authed(app, `/api/people/${personId}/brokers/spokeo/${route}`, {
+    const request = (route: string, body: object) =>
+      authed(app, `/api/people/${personId}/brokers/spokeo/${route}`, {
         method: "POST",
         body: JSON.stringify(body),
       });
+    const preview = async (letter: object) => {
+      const res = await request("email-draft", letter);
+      expect(res.status).toBe(200);
+      return (await res.json()) as { draft: { referenceId: string }; previewId: string; sendWarning?: string };
+    };
+    /** Expects success. A letter is previewed before it is sent, as on the page. */
+    const post = async (route: string, body: object) => {
+      const confirmed = route === "email-send" ? { previewId: (await preview(body)).previewId } : {};
+      const res = await request(route, { ...body, ...confirmed });
       expect(res.status).toBe(200);
       return res;
+    };
+    /** Uses the engine database as another sender would, for example the background worker. */
+    const withOtherSender = async (use: (db: EngineDatabase, send: { id: string; personId: string; brokerId: string }) => void) => {
+      const household = await new LocalEncryptedFileStore(storePath, "test-pass").load();
+      const db = new EngineDatabase(engineDbPathForStore({ storePath }), ensureHouseholdEngineDbKey(household));
+      try {
+        use(db, { id: "other-send", personId, brokerId: "spokeo" });
+      } finally {
+        db.close();
+      }
     };
     const storedRequest = async () => {
       const household = await new LocalEncryptedFileStore(storePath, "test-pass").load();
@@ -177,7 +205,7 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
       const rows = (await res.json()) as Array<{ brokerId: string; slaDueAt: string | null }>;
       return rows.find((row) => row.brokerId === "spokeo")?.slaDueAt;
     };
-    return { app, personId, sendSmtpEmailFn, post, storedRequest, dashboardDueAt };
+    return { app, personId, sendSmtpEmailFn, request, preview, post, withOtherSender, storedRequest, dashboardDueAt };
   }
 
   it("Spec 028 AC-5: an old California listing is drafted, sent, and recorded under general US terms", async () => {
@@ -321,16 +349,12 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
     ["its request's deadline passed", { dueAt: "2026-12-14T00:00:00.000Z" }],
     ["its reference belongs to another broker", { movedTo: "whitepages" }],
   ])("Spec 028 AC-7: a preview is refused, not sent, once %s", async (reason, change) => {
-    const { app, personId, sendSmtpEmailFn, post, storedRequest } = await setupOldCaliforniaListing();
+    const { sendSmtpEmailFn, request, preview, post, storedRequest } = await setupOldCaliforniaListing();
     const letter = { kind: "initial", candidateId: "cand-1" };
-    const preview = async () => {
-      const res = await post("email-draft", letter);
-      return ((await res.json()) as { draft: { referenceId: string } }).draft.referenceId;
-    };
-    let previewRef = await preview();
+    let previewRef = (await preview(letter)).draft.referenceId;
     await post("email-send", letter);
     if (reason !== "another letter was sent first") {
-      previewRef = await preview();
+      previewRef = (await preview(letter)).draft.referenceId;
       const store = new LocalEncryptedFileStore(storePath, "test-pass");
       const household = await store.load();
       const history = household.people[0]!.brokerRunHistory;
@@ -350,10 +374,9 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
         ? [["email-status", { action: "mark_sent", candidateId: "cand-1", referenceId: previewRef }] as const]
         : []),
     ] as const) {
-      const res = await authed(app, `/api/people/${personId}/brokers/spokeo/${route}`, {
-        method: "POST",
-        body: JSON.stringify(body),
-      });
+      // The preview itself is current here, so only its reference is out of date.
+      const { previewId } = await preview(letter);
+      const res = await request(route, { ...body, previewId });
       expect(res.status, route).toBe(409);
       expect(((await res.json()) as { error: string }).error).toMatch(/out of date/);
     }
@@ -388,7 +411,9 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
   });
 
   it("says a letter was sent when the vault cannot be saved afterwards, so it is not sent twice", async () => {
-    const { app, personId, sendSmtpEmailFn } = await setupOldCaliforniaListing();
+    const { sendSmtpEmailFn, request, preview } = await setupOldCaliforniaListing();
+    const letter = { kind: "initial", candidateId: "cand-1" };
+    const { previewId } = await preview(letter);
     sendSmtpEmailFn.mockImplementationOnce(async () => {
       rmSync(storePath);
       mkdirSync(storePath);
@@ -398,15 +423,199 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
         serverResponse: "250 OK",
       };
     });
-    const res = await authed(app, `/api/people/${personId}/brokers/spokeo/email-send`, {
-      method: "POST",
-      body: JSON.stringify({ kind: "initial", candidateId: "cand-1" }),
-    });
+    const res = await request("email-send", { ...letter, previewId });
     expect(res.status).toBe(500);
     const body = (await res.json()) as { error: string; emailSent: boolean };
     expect(body.error).toMatch(/was sent.*Do not send it again/);
     // The page shows this warning even when the vault locked while the letter was sending.
     expect(body.emailSent).toBe(true);
+  });
+
+  describe("Spec 032: one email per confirmation", () => {
+    const letter = { kind: "initial", candidateId: "cand-1" };
+    const START = new Date("2026-12-15T12:00:00.000Z");
+    const errorOf = async (res: Response) => (await res.json()) as { error: string; emailMayHaveSent?: boolean };
+    const noAnswer = () => new SmtpTransportError("Connection closed", { mayHaveSent: true });
+
+    it("Spec 032 AC-1: a confirmation sends one email, even when it arrives twice at once", async () => {
+      const { sendSmtpEmailFn, request, preview } = await setupOldCaliforniaListing();
+      const { previewId } = await preview(letter);
+      const confirm = () => request("email-send", { ...letter, previewId });
+
+      const both = await Promise.all([confirm(), confirm()]);
+      expect(both.map((res) => res.status).sort()).toEqual([200, 409]);
+      const again = await confirm();
+      expect(again.status).toBe(409);
+      expect((await errorOf(again)).error).toMatch(/out of date/);
+      expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
+    });
+
+    it("Spec 032 AC-1: sends nothing if the preview is missing, unknown, or older than a status change", async () => {
+      const { sendSmtpEmailFn, request, preview, post } = await setupOldCaliforniaListing();
+      const { previewId, draft } = await preview(letter);
+      await post("email-status", { action: "mark_sent", candidateId: "cand-1", referenceId: draft.referenceId });
+
+      for (const confirmed of [{}, { previewId: "f".repeat(64) }, { previewId: 7 }, { previewId }]) {
+        const res = await request("email-send", { ...letter, ...confirmed });
+        expect(res.status).toBe(409);
+        expect((await errorOf(res)).error).toMatch(/out of date/);
+      }
+      expect(sendSmtpEmailFn).not.toHaveBeenCalled();
+    });
+
+    it("Spec 032 AC-2: refuses to send while another sender has a letter to this broker open", async () => {
+      const { sendSmtpEmailFn, request, preview, withOtherSender, storedRequest } = await setupOldCaliforniaListing();
+      const { previewId } = await preview(letter);
+      await withOtherSender((db, send) => db.openEmailSend({ ...send, now: START }));
+
+      const refused = await request("email-send", { ...letter, previewId });
+      expect(refused.status).toBe(409);
+      expect((await errorOf(refused)).error).toMatch(/being sent/);
+      expect(sendSmtpEmailFn).not.toHaveBeenCalled();
+      expect(await storedRequest()).toBeUndefined();
+
+      await withOtherSender((db, send) => db.cancelEmailSend(send.id));
+      expect((await request("email-send", { ...letter, previewId })).status).toBe(200);
+    });
+
+    it.each(["the same confirmation", "a new preview"])(
+      "Spec 032 AC-3: a letter that could not be saved is saved by %s, without a second email",
+      async (next) => {
+        const { sendSmtpEmailFn, request, preview, storedRequest } = await setupOldCaliforniaListing();
+        const { previewId, draft } = await preview(letter);
+        const confirm = () => request("email-send", { ...letter, previewId, referenceId: draft.referenceId });
+        const accept = sendSmtpEmailFn.getMockImplementation()!;
+        sendSmtpEmailFn.mockImplementationOnce(async (config, message) => {
+          renameSync(storePath, `${storePath}.aside`);
+          mkdirSync(storePath);
+          return accept(config, message);
+        });
+        expect((await confirm()).status).toBe(500);
+        rmSync(storePath, { recursive: true });
+        renameSync(`${storePath}.aside`, storePath);
+        expect(await storedRequest()).toBeUndefined();
+
+        if (next === "a new preview") {
+          // The letter only shows up now, so the page must say so before another one is sent.
+          expect((await preview(letter)).sendWarning).toMatch(/was sent/);
+        } else {
+          expect((await confirm()).status).toBe(409);
+        }
+        expect(await storedRequest()).toMatchObject({
+          ref: draft.referenceId,
+          messageId: sendSmtpEmailFn.mock.calls[0]![1].messageId,
+        });
+        expect((await confirm()).status).toBe(409);
+        expect((await preview(letter)).sendWarning).toBeUndefined();
+        expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("Spec 032 AC-4: the same preview works again after a clear refusal", async () => {
+      const { sendSmtpEmailFn, request, preview } = await setupOldCaliforniaListing();
+      const { previewId } = await preview(letter);
+      sendSmtpEmailFn.mockRejectedValueOnce(new SmtpTransportError("Refused", { code: 451 }));
+
+      const refused = await request("email-send", { ...letter, previewId });
+      expect(refused.status).toBe(502);
+      expect((await errorOf(refused)).emailMayHaveSent).toBeUndefined();
+      expect((await request("email-send", { ...letter, previewId })).status).toBe(200);
+      expect(sendSmtpEmailFn).toHaveBeenCalledTimes(2);
+    });
+
+    it("Spec 032 AC-4: after no clear answer, only a new preview with a warning can send again", async () => {
+      const { sendSmtpEmailFn, request, preview, storedRequest } = await setupOldCaliforniaListing();
+      const first = await preview(letter);
+      expect(first.sendWarning).toBeUndefined();
+      sendSmtpEmailFn.mockRejectedValueOnce(noAnswer());
+
+      const unclear = await request("email-send", { ...letter, previewId: first.previewId, referenceId: first.draft.referenceId });
+      expect(unclear.status).toBe(502);
+      expect(await errorOf(unclear)).toMatchObject({
+        emailMayHaveSent: true,
+        error: expect.stringMatching(/may have been sent/),
+      });
+      expect((await request("email-send", { ...letter, previewId: first.previewId, referenceId: first.draft.referenceId })).status).toBe(409);
+      expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
+
+      const second = await preview(letter);
+      expect(second.sendWarning).toMatch(/may have been sent/);
+      // The broker may already hold the first letter, so both must carry the same reference.
+      expect(second.draft.referenceId).toBe(first.draft.referenceId);
+
+      const confirm = { ...letter, previewId: second.previewId, referenceId: second.draft.referenceId };
+      expect((await request("email-send", confirm)).status).toBe(200);
+      expect((await request("email-send", confirm)).status).toBe(409);
+      expect(sendSmtpEmailFn).toHaveBeenCalledTimes(2);
+      expect((await storedRequest())?.messageId).toBe(sendSmtpEmailFn.mock.calls[1]![1].messageId);
+      expect((await preview(letter)).sendWarning).toBeUndefined();
+    });
+
+    it("Spec 032 AC-8: Mark as Sent records the unconfirmed letter itself and clears the warning", async () => {
+      const { sendSmtpEmailFn, request, preview, post, storedRequest } = await setupOldCaliforniaListing();
+      const first = await preview(letter);
+      sendSmtpEmailFn.mockRejectedValueOnce(noAnswer());
+      await request("email-send", { ...letter, previewId: first.previewId, referenceId: first.draft.referenceId });
+      expect(await storedRequest()).toBeUndefined();
+
+      const { draft } = await preview(letter);
+      const res = await post("email-status", { action: "mark_sent", candidateId: "cand-1", referenceId: draft.referenceId });
+      const stored = await storedRequest();
+      expect(((await res.json()) as { emailRequest: object }).emailRequest).toEqual(stored);
+      // Replies are matched by these, so they must come from the letter that went out.
+      expect(stored).toMatchObject({
+        ref: first.draft.referenceId,
+        state: "sent",
+        transport: "smtp",
+        messageId: sendSmtpEmailFn.mock.calls[0]![1].messageId,
+      });
+      expect((await preview(letter)).sendWarning).toBeUndefined();
+      expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
+    });
+
+    it("Spec 032 AC-8: marking an unconfirmed final notice as sent records that notice", async () => {
+      const { sendSmtpEmailFn, request, preview, post, storedRequest } = await setupOldCaliforniaListing();
+      await post("email-send", letter);
+      const { previewId } = await preview({ kind: "final_notice" });
+      sendSmtpEmailFn.mockRejectedValueOnce(noAnswer());
+      expect((await request("email-send", { kind: "final_notice", previewId })).status).toBe(502);
+      expect((await storedRequest())?.state).toBe("sent");
+
+      await post("email-status", { action: "mark_final_notice_sent" });
+      expect(await storedRequest()).toMatchObject({
+        state: "final_notice_sent",
+        messageId: sendSmtpEmailFn.mock.calls[1]![1].messageId,
+      });
+      expect((await preview({ kind: "final_notice" })).sendWarning).toBeUndefined();
+    });
+
+    it("Spec 032 AC-8: marking a different letter as sent also clears the warning", async () => {
+      const { sendSmtpEmailFn, request, preview, post, storedRequest } = await setupOldCaliforniaListing();
+      const { previewId } = await preview(letter);
+      sendSmtpEmailFn.mockRejectedValueOnce(noAnswer());
+      await request("email-send", { ...letter, previewId });
+
+      await post("email-status", { action: "mark_sent", candidateId: "cand-1", referenceId: "req-99999999" });
+      expect((await storedRequest())?.ref).toBe("req-99999999");
+      expect((await preview(letter)).sendWarning).toBeUndefined();
+    });
+
+    it.each(["mark_sent", "mark_final_notice_sent"])(
+      "Spec 032 AC-8: %s is refused while a letter is still being sent",
+      async (action) => {
+        const { request, post, withOtherSender, storedRequest } = await setupOldCaliforniaListing();
+        await post("email-send", letter);
+        const before = (await storedRequest())!;
+        await withOtherSender((db, send) => {
+          db.openEmailSend({ ...send, now: START });
+          db.startEmailSend(send.id, { kind: "follow_up", request: before } as EmailSendLetter, START);
+        });
+        const res = await request("email-status", { action, referenceId: before.ref });
+        expect(res.status).toBe(409);
+        expect((await errorOf(res)).error).toMatch(/being sent/);
+        expect(await storedRequest()).toEqual(before);
+      },
+    );
   });
 
   it("masks SMTP/IMAP passwords in GET/PUT /api/settings and tests via /api/settings/test-email", async () => {
@@ -534,6 +743,7 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
     });
     expect(draftRes.status).toBe(200);
     const draftJson = (await draftRes.json()) as {
+      previewId: string;
       draft: { body: string };
       emailTransport: { smtpConfigured: boolean; replyAlias: string };
     };
@@ -543,7 +753,7 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
 
     const sendRes = await authed(app, `/api/people/${personId}/brokers/spokeo/email-send`, {
       method: "POST",
-      body: JSON.stringify({ kind: "initial", candidateId: "cand-1" }),
+      body: JSON.stringify({ kind: "initial", candidateId: "cand-1", previewId: draftJson.previewId }),
     });
     expect(sendRes.status).toBe(200);
     const sendJson = (await sendRes.json()) as {
@@ -555,11 +765,17 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
     expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
 
     // Second send inside 24h cap returns 429
-    const rateLimited = await authed(app, `/api/people/${personId}/brokers/spokeo/email-send`, {
+    const reminderRes = await authed(app, `/api/people/${personId}/brokers/spokeo/email-draft`, {
       method: "POST",
       body: JSON.stringify({ kind: "overdue_reminder" }),
     });
+    const { previewId } = (await reminderRes.json()) as { previewId: string };
+    const rateLimited = await authed(app, `/api/people/${personId}/brokers/spokeo/email-send`, {
+      method: "POST",
+      body: JSON.stringify({ kind: "overdue_reminder", previewId }),
+    });
     expect(rateLimited.status).toBe(429);
+    expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
 
     const syncRes = await authed(app, `/api/people/${personId}/brokers/spokeo/email-sync`, {
       method: "POST",

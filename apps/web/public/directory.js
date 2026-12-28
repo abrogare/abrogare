@@ -144,6 +144,7 @@ export function initDirectoryView(deps) {
   const emailGenerateBtn = el("registry-email-generate-btn");
   const emailStatusPill = el("registry-email-status-pill");
   const emailErrorEl = el("registry-email-error");
+  const emailSendWarningEl = el("registry-email-send-warning");
   const emailPreviewWrap = el("registry-email-preview-wrap");
   const emailMetaChips = el("registry-email-meta-chips");
   const emailSubjectInput = el("registry-email-subject");
@@ -659,7 +660,15 @@ export function initDirectoryView(deps) {
     emailBackdrop.hidden = false;
   }
 
+  /** Shows what the user must know before sending, and makes a second send an explicit choice. */
+  function showSendWarning(warning) {
+    emailSendWarningEl.textContent = warning || "";
+    emailSendWarningEl.hidden = !warning;
+    emailSendSmtpBtn.textContent = warning ? "Send Again" : "Send via SMTP";
+  }
+
   function closeRegistryEmailModal() {
+    showSendWarning("");
     emailBackdrop.hidden = true;
     state.activeEmailBroker = null;
     state.activeDraftResponse = null;
@@ -707,6 +716,7 @@ export function initDirectoryView(deps) {
       state.activeDraftResponse = { ...data, kind };
       const { draft, emailTransport, existingEmailRequest } = data;
 
+      showSendWarning(data.sendWarning);
       emailSubjectInput.value = draft.subject || "";
       emailBodyTextarea.value = draft.body || "";
 
@@ -773,6 +783,7 @@ export function initDirectoryView(deps) {
         kind: state.activeDraftResponse.kind,
         jurisdictionId: draft.jurisdictionId,
         referenceId: draft.referenceId,
+        previewId: state.activeDraftResponse.previewId,
         acknowledgeNonPublicBroker: emailAckInput.checked,
         expectedComplianceEmail: draft.to,
       };

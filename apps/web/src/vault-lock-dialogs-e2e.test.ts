@@ -1015,6 +1015,34 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
     expect(pageErrors).toEqual([]);
   }, 60_000);
 
+  it("Spec 032 AC-4: a letter that may have been sent still warns on the lock screen", async () => {
+    const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
+    await page.route("**/email-draft", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as Record<string, unknown>;
+      await route.fulfill({ response, json: { ...body, emailTransport: { smtpConfigured: true } } });
+    });
+    const sending = gate();
+    const answered = gate();
+    await page.route("**/email-send", async (route) => {
+      sending.open();
+      await answered.opened;
+      await route.fulfill({ status: 502, json: { error: "The email may have been sent.", emailMayHaveSent: true } });
+    });
+    await openDirectoryDraftDialog(page);
+    await generateDirectoryDraft(page);
+    await page.click("#registry-email-send-smtp-btn");
+    await sending.opened;
+    await page.evaluate(() => (document.getElementById("lock-button") as HTMLElement).click());
+    await waitForLockScreen(page);
+    answered.open();
+
+    const notice = page.locator("#unlock-letter-notice:not([hidden])", { hasText: "may have been sent" });
+    await notice.waitFor({ timeout: 5_000 });
+    expect(await inspect(page)).toEqual(LOCKED_AND_CLEAN);
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+
   it("Spec 031 AC-6: a CSV import works after a lock and unlock", async () => {
     const { page, pageErrors } = await openTab(await serve(FIFTEEN_MINUTES));
     await page.click("#lock-button");

@@ -323,12 +323,25 @@ describe("Two-Tier Broker Catalog Web API (Spec 005 AC-4, AC-5, AC-6, AC-7)", ()
     );
     expect(restoreRes.status).toBe(200);
 
+    const previewLetter = async (brokerId: string) => {
+      const res = await app.request(`/api/people/${PERSON_ID}/brokers/${brokerId}/email-draft`, {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ kind: "initial", acknowledgeNonPublicBroker: true }),
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { previewId: string }).previewId;
+    };
     const sendRes = await app.request(
       `/api/people/${PERSON_ID}/brokers/${emailableTierB.brokerId}/email-send`,
       {
         method: "POST",
         headers: { cookie, "content-type": "application/json" },
-        body: JSON.stringify({ kind: "initial", acknowledgeNonPublicBroker: true }),
+        body: JSON.stringify({
+          kind: "initial",
+          acknowledgeNonPublicBroker: true,
+          previewId: await previewLetter(emailableTierB.brokerId),
+        }),
       },
     );
     expect(sendRes.status).toBe(200);
@@ -352,7 +365,11 @@ describe("Two-Tier Broker Catalog Web API (Spec 005 AC-4, AC-5, AC-6, AC-7)", ()
       {
         method: "POST",
         headers: { cookie, "content-type": "application/json" },
-        body: JSON.stringify({ kind: "initial", acknowledgeNonPublicBroker: true }),
+        body: JSON.stringify({
+          kind: "initial",
+          acknowledgeNonPublicBroker: true,
+          previewId: await previewLetter(created.id),
+        }),
       },
     );
     expect(sendCustomRes.status).toBe(200);

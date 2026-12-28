@@ -93,7 +93,7 @@ export async function sendTrackedEmail(input: TrackedEmail): Promise<TrackedEmai
       ignoreFailure(() => db.markEmailSendUnconfirmed(send.id));
       throw new EmailUnconfirmedError(err);
     }
-    ignoreFailure(() => db.cancelEmailSend(send.id));
+    ignoreFailure(() => db.cancelEmailSend(send.id, { wasRefused }));
     throw err;
   }
 
@@ -118,7 +118,17 @@ export async function settleOpenSend(
   send: OpenEmailSend,
   saveLetter: SaveLetter,
 ): Promise<boolean> {
-  if (send.status !== "accepted" || !send.letter) return false;
+  if (send.status !== "accepted") return false;
+  return recordOpenSend(db, send, saveLetter);
+}
+
+/** Records the letter of an open send as sent. Use it only if the letter is known to have gone out. */
+export async function recordOpenSend(
+  db: EngineDatabase,
+  send: OpenEmailSend,
+  saveLetter: SaveLetter,
+): Promise<boolean> {
+  if (!send.letter) return false;
   const requestSaved = await saveLetter(send.letter);
   db.finishEmailSend(send, { requestSaved });
   return true;
