@@ -589,6 +589,19 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
       expect((await preview({ kind: "final_notice" })).sendWarning).toBeUndefined();
     });
 
+    it("Spec 032 AC-8: marking a final notice as sent also clears the warning about a reminder", async () => {
+      const { sendSmtpEmailFn, request, preview, post, storedRequest } = await setupOldCaliforniaListing();
+      await post("email-send", letter);
+      const { previewId } = await preview({ kind: "overdue_reminder" });
+      sendSmtpEmailFn.mockRejectedValueOnce(noAnswer());
+      expect((await request("email-send", { kind: "overdue_reminder", previewId })).status).toBe(502);
+      expect((await preview({ kind: "final_notice" })).sendWarning).toMatch(/may have been sent/);
+
+      await post("email-status", { action: "mark_final_notice_sent" });
+      expect((await storedRequest())?.state).toBe("final_notice_sent");
+      expect((await preview({ kind: "final_notice" })).sendWarning).toBeUndefined();
+    });
+
     it("Spec 032 AC-8: marking a different letter as sent also clears the warning", async () => {
       const { sendSmtpEmailFn, request, preview, post, storedRequest } = await setupOldCaliforniaListing();
       const { previewId } = await preview(letter);

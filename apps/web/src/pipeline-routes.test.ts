@@ -950,6 +950,30 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       expect((await worker.storedRequest())?.messageId).toBe(worker.received[0]!.messageId);
     }, 20_000);
 
+    it("Spec 032 AC-7: a job that is stopped just before its letter goes out sends nothing", async () => {
+      const worker = await setup();
+      const stopServer = cleanups.at(-1)!;
+      const listings = EngineDatabase.prototype.listObservedListings;
+      const spy = vi.spyOn(EngineDatabase.prototype, "listObservedListings").mockImplementation(function (
+        this: EngineDatabase,
+        ...args: Parameters<typeof listings>
+      ) {
+        const found = listings.apply(this, args);
+        // Runs at the next await, which is after the job has started to write its letter.
+        queueMicrotask(stopServer);
+        return found;
+      });
+      try {
+        await worker.queue("email_opt_out");
+        await vi.waitFor(() => expect(spy).toHaveBeenCalled(), { timeout: 8000, interval: 50 });
+        await settle();
+      } finally {
+        spy.mockRestore();
+      }
+      expect(worker.received).toEqual([]);
+      expect(await worker.storedRequest()).toBeUndefined();
+    }, 20_000);
+
     it("Spec 032 AC-7: a job without a clear answer stops, and the next preview warns", async () => {
       const worker = await setup();
       worker.mail.answer = () => {
@@ -986,7 +1010,10 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
     it("Spec 032 AC-6: a status change while a follow-up is being sent is kept", async () => {
       const worker = await setup({ request: openRequest });
       worker.mail.isHeld = true;
-      const id = await worker.queue("email_follow_up", { payload: { kind: "final_notice" } });
+      const id = await worker.queue("email_follow_up", {
+        // A wrong version from the caller must not matter, or this notice would be dropped.
+        payload: { kind: "final_notice", requestVersion: "f".repeat(64) },
+      });
       await waitForLetters(worker, 1);
       expect((await worker.setStatus({ action: "classify_reply", replyText: RESOLVED_REPLY })).status).toBe(200);
       const resolved = (await worker.storedRequest())!;

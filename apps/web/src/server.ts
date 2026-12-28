@@ -938,10 +938,10 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       describeRequest: (sent: { messageId: string; sentAt: string }) => BrokerEmailRequest;
     },
   ): Promise<{ sentAt: string }> {
-    // Locking the vault stops the worker, so a letter that is not on its way yet must stay here.
-    signal.throwIfAborted();
-    const { sent } = await withOwnEngineDb(ctx, letter.email.household, (db) =>
-      sendTrackedEmail({
+    const { sent } = await withOwnEngineDb(ctx, letter.email.household, (db) => {
+      // Locking the vault stops the worker, so a letter that is not on its way yet must stay here.
+      signal.throwIfAborted();
+      return sendTrackedEmail({
         db,
         send,
         kind: letter.kind,
@@ -953,8 +953,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         },
         saveLetter: (sentLetter) =>
           withStoreWriteLock(() => saveSentLetter(ctx.store, send.personId, send.brokerId, sentLetter)),
-      }),
-    );
+      });
+    });
     return { sentAt: sent.sentAt };
   }
 
