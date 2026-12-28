@@ -2795,7 +2795,9 @@ input:focus, textarea:focus, select:focus {
 @media (max-width: 680px) {
   .grid-2, .grid-3, .rel-builder { grid-template-columns: 1fr; }
   .address-row { grid-template-columns: 1fr 1fr; }
-  .sidebar-nav { grid-template-columns: repeat(2, 1fr); }
+  .sidebar-nav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* Text that cannot wrap would make the menu or the whole page wider than a phone. */
+  .nav-item, #onboarding-next-step-btn { white-space: normal; }
 }
 
 /* ==================== SPEC 021: UI DECLUTTER & CANDIDATE-FIRST REVIEW ==================== */

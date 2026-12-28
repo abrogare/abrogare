@@ -784,8 +784,11 @@ describe("Spec 030: choosing which request a reply is about (real Chromium)", ()
       // A name beside the question would suggest an answer.
       expect(await rows.first().locator(".needs-you-head").innerText()).not.toMatch(/Alice|Blake|Spokeo/);
 
+      // The setup plan loads late, and its long button must not make the page wider than the screen.
+      await page.locator("#onboarding-next-step-btn", { hasText: "Next: " }).waitFor({ timeout: 15_000 });
       for (const width of [1280, 760, 390]) {
         await page.setViewportSize({ width, height: 800 });
+        expect(await page.evaluate(() => document.documentElement.scrollWidth), `${width}px wide`).toBeLessThanOrEqual(width);
         const list = (await page.locator("#needs-you-list").boundingBox())!;
         for (const control of [rows.first().locator("select"), rows.first().locator("button")]) {
           const box = (await control.boundingBox())!;
@@ -793,6 +796,9 @@ describe("Spec 030: choosing which request a reply is about (real Chromium)", ()
           expect(box.x + box.width, `${width}px wide`).toBeLessThanOrEqual(list.x + list.width);
         }
       }
+      // On a phone, the menu fits too, so no counter is cut off.
+      const menu = await page.locator(".sidebar-nav").evaluate((nav) => [nav.scrollWidth, nav.clientWidth]);
+      expect(menu[0]).toBeLessThanOrEqual(menu[1]!);
 
       // A server that was rolled back ignores the choice and answers like an ordinary mailbox check.
       const older = "**/email-sync";
