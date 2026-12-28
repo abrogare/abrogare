@@ -651,6 +651,26 @@ describe("Spec 032 open email sends", () => {
     },
   );
 
+  it("Spec 033 AC-4: lists only the letters that got no clear answer", () => {
+    const { first, second } = openTwoConnections();
+    const listedAt = (ms: number) => second.listUnconfirmedEmailSends(after(ms)).map((send) => send.id);
+    const start = (id: string, brokerId: string) => {
+      first.openEmailSend({ id, personId: PERSON_ID, brokerId, now: START });
+      first.startEmailSend({ ...claimOf(id), brokerId }, makeLetter(), START);
+    };
+    start("no-answer", "spokeo");
+    start("accepted", "whitepages");
+    start("still-sending", "beenverified");
+    first.openEmailSend({ id: "only-claimed", personId: PERSON_ID, brokerId: "intelius", now: START });
+    expect(listedAt(0)).toEqual([]);
+
+    first.markEmailSendUnconfirmed("no-answer");
+    first.markEmailSendAccepted("accepted", makeLetter());
+    expect(listedAt(0)).toEqual(["no-answer"]);
+    expect(second.listUnconfirmedEmailSends(START)[0]).toMatchObject({ ...target, letter: makeLetter() });
+    expect(listedAt(FIVE_MINUTES).sort()).toEqual(["no-answer", "still-sending"]);
+  });
+
   describe("the copy for the Sent folder", () => {
     const send = { id: "send-1", ...target };
     const copyJobs = (db: EngineDatabase) =>

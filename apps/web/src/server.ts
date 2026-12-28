@@ -73,6 +73,7 @@ import {
   type SaveReplySyncResult,
   emailRequestVersion,
   saveBrokerEmailRequest,
+  findSentCopy,
   saveSentCopy,
   saveSentLetter,
   dismissCandidate,
@@ -322,6 +323,7 @@ export interface WebServerOptions {
   testSmtpFn?: (config: SmtpTransportConfig) => Promise<{ ok: true; host: string; port: number }>;
   testImapFn?: (config: ImapTransportConfig) => Promise<{ ok: true; host: string; port: number; mailbox: string }>;
   fetchImapRepliesFn?: (config: ImapTransportConfig, query: ImapReplyQuery) => Promise<FetchedImapReply[]>;
+  findSentCopyFn?: typeof findSentCopy;
   saveSentCopyFn?: typeof saveSentCopy;
   /**
    * When true, launches the persistent DurableJobRunner background worker
@@ -823,7 +825,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           await withStoreWriteLock(saveKey);
         }
       }
-      if (!serverDisposed && gen === unlockGeneration) {
+      // After an idle lock, the scheduler reads the key from the vault each time it needs it.
+      if (!serverDisposed && gen === unlockGeneration && isSessionUnlocked()) {
         cachedEngineKeyInfo = { gen, key: Buffer.from(key), dbPath };
       }
       return { loaded, key, dbPath };
@@ -941,6 +944,64 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       throw new SentEmailNotSavedError(err);
     }
     return { household: await ctx.store.load(), recorded: openSend.letter };
+  }
+
+  /**
+   * Records an unconfirmed letter as sent if it is in the Sent folder. Returns whether it did.
+   * If the search fails, the letter stays unconfirmed. No lock is held during the search,
+   * because a slow mail server must not block every other save.
+   */
+  async function recordIfInSentFolder(
+    ctx: { store: PeopleStore; logPath: string; proofStore: EncryptedProofStore },
+    send: OpenEmailSend,
+    limits: { maxDurationMs?: number } = {},
+  ): Promise<boolean> {
+    const { personId, brokerId } = send;
+    const messageId = send.letter?.message.messageId;
+    if (!messageId) return false;
+    try {
+      const { imap } = resolveEmailTransportRuntimeConfig((await ctx.store.load()).settings, process.env);
+      if (!imap || !(await (options.findSentCopyFn ?? findSentCopy)({ ...imap, ...limits }, messageId))) return false;
+      return await withStoreWriteLock(async () =>
+        withOwnEngineDb(
+          ctx,
+          await ctx.store.load(),
+          async (db) => {
+            // The user may have settled this letter during the search, and a retry reuses the ID.
+            const current = db.getOpenEmailSend(personId, brokerId, new Date(now()));
+            if (current?.status !== "unconfirmed" || current.letter?.message.messageId !== messageId) return false;
+            return recordOpenSend(db, current, {
+              saveLetter: (letter) => saveSentLetter(ctx.store, personId, brokerId, letter),
+              queueCopy: false,
+            });
+          },
+          { insideStoreWriteLock: true },
+        ),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Looks for all unconfirmed letters, or only those of `target`, before a reply check.
+   * Replies are matched to recorded letters, so a found letter must be recorded first.
+   */
+  async function recordLettersInSentFolder(
+    ctx: { store: PeopleStore; logPath: string; proofStore: EncryptedProofStore } | null,
+    target?: { personId: string; brokerId: string },
+  ): Promise<void> {
+    if (!ctx) return;
+    let sends: OpenEmailSend[];
+    try {
+      sends = await withEngineDb(ctx, await ctx.store.load(), (db) => db.listUnconfirmedEmailSends(new Date(now())));
+    } catch {
+      return; // Replies to recorded letters can still be checked.
+    }
+    for (const send of sends) {
+      if (target && (send.personId !== target.personId || send.brokerId !== target.brokerId)) continue;
+      await recordIfInSentFolder(ctx, send);
+    }
   }
 
   /**
@@ -1235,11 +1296,14 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             throw new SentEmailNotSavedError(err);
           }
         },
+        recordIfInSentFolder: (send) => recordIfInSentFolder(ctx, send),
         saveSentCopy: async (message) => {
           const { imap } = resolveEmailTransportRuntimeConfig((await ctx.store.load()).settings, process.env);
           return imap ? (options.saveSentCopyFn ?? saveSentCopy)(imap, message) : "no_mailbox";
         },
-        executeImapSync: async function* (household) {
+        executeImapSync: async function* () {
+          await recordLettersInSentFolder(ctx);
+          const household = await ctx.store.load();
           const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
           if (!runtimeMail.imapConfigured) return;
           const attributionFor = (current: Household) =>
@@ -1533,6 +1597,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     serializeSave: withStoreWriteLock,
     throttler: brokerThrottler,
     defaultIdleMinutes,
+    // The scheduler keeps its own access to the vault after an idle lock.
+    beforeReplyCheck: () => recordLettersInSentFolder(resolveSchedulerContext()),
     fetchImapRepliesFn: options.fetchImapRepliesFn,
     confirmLinkClickFn: options.confirmLinkClickFn,
     ...(options.schedulerSetTimer ? { setTimer: options.schedulerSetTimer } : {}),
@@ -1699,6 +1765,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       getLockedLogPath: () => lockedLogPath,
       getAdapter: resolveAdapter,
       withBrowserPage,
+      beforeReplyCheck: () => recordLettersInSentFolder(resolveHouseholdContext()),
       fetchImapRepliesFn: options.fetchImapRepliesFn,
       serializeSave: withStoreWriteLock,
       throttler: brokerThrottler,
@@ -4587,6 +4654,14 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     let sendState: Awaited<ReturnType<typeof loadEmailSendState>>;
     try {
       sendState = await loadEmailSendState(ctx, personId, brokerId);
+      const unconfirmed = sendState.openSend?.status === "unconfirmed" ? sendState.openSend : undefined;
+      if (unconfirmed) {
+        // The user is waiting for the preview, so the search gets little time.
+        const isRecorded = await recordIfInSentFolder(ctx, unconfirmed, { maxDurationMs: 10_000 });
+        // Something else may have changed during the search.
+        sendState = await loadEmailSendState(ctx, personId, brokerId);
+        if (isRecorded) sendState.recorded ??= unconfirmed.letter;
+      }
     } catch (err) {
       if (err instanceof SentEmailNotSavedError) return c.json({ error: UNSAVED_LETTER_ERROR }, 500);
       throw err;
@@ -5561,6 +5636,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       }
     });
 
+    await recordLettersInSentFolder(ctx, { personId, brokerId });
     // Other email routes take the vault lock before the request queue, so taking it
     // inside the queue could deadlock. The save checks that nothing changed in between.
     const found = await fetchReplies();

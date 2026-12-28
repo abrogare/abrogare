@@ -1551,6 +1551,18 @@ export class EngineDatabase {
     );
   }
 
+  /** All sends that got no clear answer, for every member and broker. */
+  listUnconfirmedEmailSends(now: Date = new Date()): OpenEmailSend[] {
+    this.assertOpen();
+    const rows = this.db.prepare("SELECT person_id, broker_id FROM open_email_sends").all() as Array<
+      Pick<EmailSendRow, "person_id" | "broker_id">
+    >;
+    return rows.flatMap((row) => {
+      const send = this.getOpenEmailSend(row.person_id, row.broker_id, now);
+      return send?.status === "unconfirmed" ? [send] : [];
+    });
+  }
+
   /**
    * Stores the letter just before it is handed to the mail server. Throws if the claim was
    * lost or ran out, because others may have sent a letter or changed the request since.

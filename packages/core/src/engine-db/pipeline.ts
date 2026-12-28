@@ -664,6 +664,8 @@ export interface AutonomousJobDeps {
   ) => Promise<{ sentAt: string }>;
   /** Records a letter that the mail server accepted but that was not recorded yet. Sends nothing. */
   settleEmailSend: (send: OpenEmailSend) => Promise<void>;
+  /** Records an unconfirmed letter as sent if it is in the Sent folder. Returns whether it did. */
+  recordIfInSentFolder?: (send: OpenEmailSend) => Promise<boolean>;
   /** Saves a sent letter in the Sent folder. `no_mailbox` means that no mailbox is set up any more. */
   saveSentCopy?: (message: SentLetterMessage) => Promise<keyof typeof SENT_COPY_CODES>;
   /**
@@ -775,6 +777,12 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
     if (opened.outcome === "blocked" && opened.send.status === "accepted") {
       await deps.settleEmailSend(opened.send);
       opened = deps.db.openEmailSend({ ...send, now: now() });
+    } else if (opened.outcome === "blocked" && opened.send.status === "unconfirmed") {
+      // Only a letter that was found lets the job go on. If the user cleared the warning during
+      // the search, a new claim would work, and the job would send the same letter again.
+      if (await deps.recordIfInSentFolder?.(opened.send)) {
+        opened = deps.db.openEmailSend({ ...send, now: now() });
+      }
     }
     if (opened.outcome === "already_sent") {
       steps.onAlreadySent?.(opened.sentAt);

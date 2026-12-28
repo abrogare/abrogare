@@ -1,6 +1,7 @@
 import { copyFileSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Page } from "playwright";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DurableJobRunner,
@@ -10,7 +11,10 @@ import {
   JsonlRunLogger,
   LocalEncryptedFileStore,
   SmtpTransportError,
+  BrokerThrottler,
+  getBrokerAdapter,
   getJurisdiction,
+  type AbrogareMcpDeps,
   type BrokerEmailRequest,
   type PersonRecord,
   type SmtpMessage,
@@ -742,7 +746,14 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
 
     /** A server with a fake mail server that answers only when the test lets it. */
     async function setup(
-      opts: { request?: BrokerEmailRequest; brokerIds?: string[]; otherPersonId?: string; maxEmailsPerDay?: number; hasMailbox?: boolean } = {},
+      opts: {
+        request?: BrokerEmailRequest;
+        brokerIds?: string[];
+        otherPersonId?: string;
+        hasMailbox?: boolean;
+        hasScheduler?: boolean;
+        maxEmailsPerDay?: number;
+      } = {},
     ) {
       const store = new LocalEncryptedFileStore(storePath, PASSPHRASE);
       const seeded = await store.load();
@@ -762,6 +773,8 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       );
       seeded.settings = {
         builtinSolverEnabled: false,
+        // Another broker, so a scheduled search never changes the one that these tests use.
+        scheduler: { enabled: opts.hasScheduler ?? false, includeBrokerIds: ["truepeoplesearch"] },
         emailTransport: {
           smtpHost: "smtp.example.com",
           smtpPort: 465,
@@ -782,12 +795,44 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       const received: SmtpMessage[] = [];
       const waiting: Array<() => void> = [];
       const mail = { isHeld: false, answer: undefined as undefined | (() => void) };
-      const sentFolder = { letters: [] as SmtpMessage[], isFull: false };
+      const clock = { aheadMs: 0, runScheduler: undefined as undefined | (() => void) };
+      const sentFolder = {
+        letters: [] as SmtpMessage[],
+        isFull: false,
+        searches: [] as Array<{ messageId: string; maxDurationMs?: number }>,
+        /** Runs during each search, for example to fail or to wait. */
+        duringSearch: undefined as undefined | (() => void | Promise<void>),
+      };
+      let resolveMcpDeps: () => AbrogareMcpDeps = () => {
+        throw new Error("The server has not started.");
+      };
       const start = () =>
         buildServer({
           enableBackgroundWorker: true,
           backgroundWorkerPollIntervalMs: 250,
+          now: () => Date.now() + clock.aheadMs,
+          sessionIdleTimeoutMs: 15 * 60_000,
+          // The scheduler searches brokers before it checks replies. No test may open a real site.
+          withBrowserPage: async (fn) => fn({} as Page),
+          getAdapter: (id) => {
+            const adapter = getBrokerAdapter(id);
+            return adapter && Object.assign(adapter, { search: async () => [] });
+          },
+          throttler: new BrokerThrottler({ minDelayMs: 0, jitterMs: 0 }),
+          schedulerSetTimer: (fn) => {
+            clock.runScheduler = fn;
+            return 1;
+          },
+          schedulerClearTimer: () => undefined,
           fetchImapRepliesFn: async () => [],
+          onRegisterMcpResolver: ({ resolveDeps }) => {
+            resolveMcpDeps = resolveDeps;
+          },
+          findSentCopyFn: async ({ maxDurationMs }, messageId) => {
+            sentFolder.searches.push({ messageId, maxDurationMs });
+            await sentFolder.duringSearch?.();
+            return sentFolder.letters.some((letter) => letter.messageId === messageId);
+          },
           saveSentCopyFn: async (_cfg, message) => {
             if (sentFolder.isFull) throw new Error("Mailbox is full");
             sentFolder.letters.push(message);
@@ -820,7 +865,10 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       return {
         received,
         mail,
+        clock,
         sentFolder,
+        beforeMcpReplyCheck: () => resolveMcpDeps().beforeReplyCheck?.(),
+        checkReplies: () => broker("spokeo", "email-sync", {}),
         post,
         release: () => {
           mail.isHeld = false;
@@ -1320,6 +1368,154 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         });
         expect(res.status).toBe(400);
         expect(await copyJobs(worker)).toEqual([]);
+      });
+    });
+
+    describe("Spec 033: looking for an unconfirmed letter in the Sent folder", () => {
+      const openSendOf = (worker: Setup) => worker.withDb((db) => db.getOpenEmailSend(PERSON_ID, "spokeo"));
+      const recordedLetters = (worker: Setup) => worker.withDb((db) => db.listEmailMessages(PERSON_ID, "spokeo"));
+
+      /** Sends a letter that the mail server never confirms. */
+      async function sendWithoutAnswer(
+        opts: { isInSent?: boolean; hasMailbox?: boolean; hasScheduler?: boolean } = {},
+      ) {
+        const worker = await setup({ hasMailbox: opts.hasMailbox ?? true, hasScheduler: opts.hasScheduler });
+        const { previewId } = await worker.preview();
+        worker.mail.answer = () => {
+          throw new SmtpTransportError("The connection was lost.", { mayHaveSent: true });
+        };
+        expect((await worker.send(previewId)).ok).toBe(false);
+        worker.mail.answer = undefined;
+        if (opts.isInSent) worker.sentFolder.letters.push(worker.received[0]!);
+        expect(await openSendOf(worker)).toMatchObject({ status: "unconfirmed" });
+        expect(worker.sentFolder.searches).toEqual([]);
+        return worker;
+      }
+
+      const LOOKS: Array<{ by: string; look: (worker: Setup) => Promise<unknown> }> = [
+        { by: "a preview", look: (worker) => worker.preview() },
+        {
+          by: "a job",
+          look: async (worker) => {
+            const id = await worker.queue("email_opt_out");
+            await vi.waitFor(
+              async () => expect((await jobOf(worker, id))?.status).toMatch(/^(completed|failed)$/),
+              { timeout: 8000, interval: 100 },
+            );
+          },
+        },
+        {
+          by: "a reply check by the worker",
+          look: async (worker) => waitForJob(worker, await worker.queue("imap_sync"), { status: "completed" }),
+        },
+        { by: "a reply check by the user", look: (worker) => worker.checkReplies() },
+        { by: "a reply check over MCP", look: async (worker) => worker.beforeMcpReplyCheck() },
+        {
+          by: "a reply check by the scheduler",
+          look: async (worker) => {
+            const res = await worker.post("/api/scheduler/run-now", {});
+            expect(res.ok).toBe(true);
+            await vi.waitFor(() => expect(worker.sentFolder.searches).toHaveLength(1), { timeout: 8000, interval: 50 });
+          },
+        },
+      ];
+
+      it.each(LOOKS)("Spec 033 AC-4: $by records an unconfirmed letter that is in Sent", async ({ look }) => {
+        const worker = await sendWithoutAnswer({ isInSent: true });
+        await look(worker);
+
+        const [letter] = worker.received;
+        await vi.waitFor(async () => expect(await openSendOf(worker)).toBeUndefined(), { timeout: 8000 });
+        expect(await worker.storedRequest()).toMatchObject({ state: "sent", messageId: letter!.messageId });
+        expect(await recordedLetters(worker)).toHaveLength(1);
+        expect(worker.sentFolder.searches.map((search) => search.messageId)).toEqual([letter!.messageId]);
+        expect(worker.received).toHaveLength(1);
+        // It is in Sent already, so no copy is needed.
+        const jobs = await worker.withDb((db) => db.listJobs({ personId: PERSON_ID, limit: 100 }));
+        expect(jobs.filter((job) => job.jobType === "save_sent_copy")).toEqual([]);
+      }, 20_000);
+
+      it.each(
+        LOOKS.flatMap((entry) => [
+          { ...entry, result: "is not in Sent", fail: undefined },
+          {
+            ...entry,
+            result: "cannot be looked up",
+            fail: () => {
+              throw new Error("The mailbox does not answer.");
+            },
+          },
+        ]),
+      )("Spec 033 AC-4: $by sends and changes nothing if the letter $result", async ({ look, fail }) => {
+        const worker = await sendWithoutAnswer();
+        const before = await openSendOf(worker);
+        worker.sentFolder.duringSearch = fail;
+        await look(worker);
+
+        expect(worker.sentFolder.searches).toHaveLength(1);
+        expect(await openSendOf(worker)).toEqual(before);
+        expect(await worker.storedRequest()).toBeUndefined();
+        expect(await recordedLetters(worker)).toEqual([]);
+        expect(worker.received).toHaveLength(1);
+        expect((await worker.preview()).sendWarning).toContain("may have been sent");
+      }, 20_000);
+
+      it("Spec 033 AC-4: a preview says that the letter was sent, and waits at most 10 seconds", async () => {
+        const worker = await sendWithoutAnswer({ isInSent: true });
+        expect((await worker.preview()).sendWarning).toContain("Your last letter to this broker was sent on");
+        expect(worker.sentFolder.searches).toMatchObject([{ maxDurationMs: 10_000 }]);
+      });
+
+      it("Spec 033 AC-4: the user can settle the letter during a slow search, and it is recorded once", async () => {
+        const worker = await sendWithoutAnswer({ isInSent: true });
+        const referenceId = (await openSendOf(worker))!.letter!.request.ref;
+        let endSearch = () => undefined as void;
+        worker.sentFolder.duringSearch = () =>
+          new Promise<void>((resolve) => {
+            endSearch = resolve;
+          });
+        const preview = worker.preview();
+        await vi.waitFor(() => expect(worker.sentFolder.searches).toHaveLength(1));
+
+        // This needs the vault lock, so it would hang if the search held it.
+        expect((await worker.setStatus({ action: "mark_sent", referenceId })).status).toBe(200);
+        const saved = await worker.storedRequest();
+        endSearch();
+        await preview;
+        expect(await worker.storedRequest()).toEqual(saved);
+        expect(await recordedLetters(worker)).toHaveLength(1);
+        expect(worker.received).toHaveLength(1);
+      }, 20_000);
+
+      it("Spec 033 AC-4: a found letter that cannot be saved stays unconfirmed until the next search", async () => {
+        const worker = await sendWithoutAnswer({ isInSent: true });
+        const save = vi.spyOn(LocalEncryptedFileStore.prototype, "save").mockRejectedValue(new Error("disk full"));
+        expect((await worker.preview()).sendWarning).toContain("may have been sent");
+        save.mockRestore();
+        expect(await openSendOf(worker)).toMatchObject({ status: "unconfirmed" });
+
+        await worker.beforeMcpReplyCheck();
+        expect(await openSendOf(worker)).toBeUndefined();
+        expect((await worker.storedRequest())?.state).toBe("sent");
+      });
+
+      it("Spec 033 AC-4: the scheduler still looks after the session was locked for being idle", async () => {
+        const worker = await sendWithoutAnswer({ isInSent: true, hasScheduler: true });
+        worker.clock.aheadMs = 20 * 60_000;
+        expect((await worker.post("/api/scheduler/run-now", {})).status).toBe(423);
+
+        worker.clock.runScheduler!();
+        await vi.waitFor(async () => expect(await openSendOf(worker)).toBeUndefined(), { timeout: 8000 });
+        expect((await worker.storedRequest())?.state).toBe("sent");
+        expect(await recordedLetters(worker)).toHaveLength(1);
+        expect(worker.received).toHaveLength(1);
+      }, 20_000);
+
+      it("Spec 033 AC-4: nothing is looked up without a mailbox", async () => {
+        const worker = await sendWithoutAnswer({ hasMailbox: false });
+        expect((await worker.preview()).sendWarning).toContain("may have been sent");
+        await worker.beforeMcpReplyCheck();
+        expect(worker.sentFolder.searches).toEqual([]);
       });
     });
 

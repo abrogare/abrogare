@@ -840,6 +840,60 @@ describe("Spec 032: the worker sends each letter once", () => {
     ]);
   });
 
+  describe("a job that finds an unconfirmed letter", () => {
+    /** `search` stands for the search in the Sent folder. */
+    function setupUnconfirmed(search: (db: EngineDatabase, send: OpenEmailSend) => boolean) {
+      const searched: string[] = [];
+      const worker = setup({
+        recordIfInSentFolder: async (send) => {
+          searched.push(send.id);
+          return search(worker.db, send);
+        },
+      });
+      const leaveUnconfirmed = (id: string) => {
+        worker.db.openEmailSend({ id, ...worker.target, now: NOW });
+        worker.db.startEmailSend(claimedNow({ id, ...worker.target }), letter(), NOW);
+        worker.db.markEmailSendUnconfirmed(id);
+      };
+      return { ...worker, searched, leaveUnconfirmed };
+    }
+    const record = (db: EngineDatabase, send: OpenEmailSend) =>
+      db.finishEmailSend(send, { requestSaved: true, now: NOW });
+
+    it("Spec 033 AC-4: does not repeat its own letter if that is in Sent", async () => {
+      const worker = setupUnconfirmed(record);
+      const id = worker.queue("email_opt_out");
+      worker.leaveUnconfirmed(id);
+      await worker.run();
+      expect(worker.searched).toEqual([id]);
+      expect(worker.job(id)).toMatchObject({ status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-4: sends nothing if the letter is not found", async () => {
+      const worker = setupUnconfirmed(() => false);
+      const id = worker.queue("email_opt_out");
+      worker.leaveUnconfirmed("by-the-user");
+      await worker.run();
+      expect(worker.searched).toEqual(["by-the-user"]);
+      expect(worker.job(id)).toMatchObject({ status: "failed", lastErrorCode: "SEND_UNCONFIRMED" });
+      expect(worker.openSend()).toMatchObject({ id: "by-the-user", status: "unconfirmed" });
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-4: sends nothing if the user clears the warning during the search", async () => {
+      const worker = setupUnconfirmed((db, send) => {
+        expect(db.dismissEmailSend(send, NOW)).toBe(true);
+        return false;
+      });
+      const id = worker.queue("email_opt_out");
+      worker.leaveUnconfirmed(id);
+      await worker.run();
+      expect(worker.emailed).toEqual([]);
+      expect(worker.job(id)).toMatchObject({ status: "cancelled" });
+    });
+  });
+
   describe("the copy for the Sent folder", () => {
     const { message } = letter();
 
