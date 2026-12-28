@@ -3,6 +3,7 @@ import * as tls from "node:tls";
 import * as cheerio from "cheerio";
 import { hasControlCharacters, validateMailHost } from "./aliases.js";
 import { MAX_REPLY_CHARS } from "./reply-classifier.js";
+import { buildRfc5322Message, type SmtpMessage } from "./smtp-transport.js";
 
 export interface ImapTransportConfig {
   host: string;
@@ -11,6 +12,8 @@ export interface ImapTransportConfig {
   password: string;
   mailbox?: string;
   timeoutMs?: number;
+  /** Limit for one whole visit to the Sent folder. `MAX_SENT_FOLDER_VISIT_MS` applies if this is missing. */
+  maxDurationMs?: number;
   /**
    * Internal test-only override for self-signed loopback TLS servers.
    * Production callers and Web UI settings MUST NEVER expose this option.
@@ -59,7 +62,16 @@ export class ImapTransportError extends Error {
 /** The server answered, but refused the command. The connection still works. */
 class ImapCommandRejectedError extends ImapTransportError {}
 
+/** It is not clear which folder is for sent mail, so nothing may be uploaded. */
+export class NoSentFolderError extends ImapTransportError {
+  constructor() {
+    super("The mailbox has no Sent folder, or more than one.");
+    this.name = "NoSentFolderError";
+  }
+}
+
 const DEFAULT_IMAP_TIMEOUT_MS = 20_000;
+const MAX_SENT_FOLDER_VISIT_MS = 2 * 60_000;
 const IMAP_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
 
 export function formatImapSearchDate(date: Date): string {
@@ -274,6 +286,8 @@ class ImapSession {
   private closedError: Error | null = null;
   private waiter: {
     tag: string | null; // null = waiting for initial untagged greeting
+    /** A message to send once the server is ready for it. Missing after it was sent. */
+    upload?: Buffer;
     resolve: (chunk: Buffer) => void;
     reject: (err: Error) => void;
   } | null = null;
@@ -347,6 +361,11 @@ class ImapSession {
         continue;
       }
 
+      if (this.waiter.upload && /^\+( |$)/.test(trimmed)) {
+        this.socket.write(this.waiter.upload);
+        this.waiter.upload = undefined;
+      }
+
       if (trimmed.startsWith(tagPrefix)) {
         const responseBuf = this.buffer.subarray(0, lineEnd + 1);
         this.buffer = this.buffer.subarray(lineEnd + 1);
@@ -367,18 +386,29 @@ class ImapSession {
     });
   }
 
-  async command(cmd: string, label: string): Promise<{ raw: Buffer; statusLine: string }> {
+  /** `upload` is a message that `cmd` announces. It is sent only if the server asks for it. */
+  async command(cmd: string, label: string, upload?: Buffer): Promise<{ raw: Buffer; statusLine: string }> {
     if (this.closedError) throw this.closedError;
     const tag = `A${String(++this.tagCounter).padStart(4, "0")}`;
+    let isUploadPending = false;
     const raw = await new Promise<Buffer>((resolve, reject) => {
-      this.waiter = { tag, resolve, reject };
+      const waiter: NonNullable<typeof this.waiter> = {
+        tag,
+        upload,
+        resolve: (response) => {
+          isUploadPending = waiter.upload !== undefined;
+          resolve(response);
+        },
+        reject,
+      };
+      this.waiter = waiter;
       this.socket.write(`${tag} ${cmd}\r\n`, "utf-8");
       this.tryComplete();
     });
 
     const lines = raw.toString("latin1").replace(/\r\n/g, "\n").trimEnd().split("\n");
     const statusLine = lines[lines.length - 1] ?? "";
-    if (!statusLine.startsWith(`${tag} OK`)) {
+    if (isUploadPending || !statusLine.startsWith(`${tag} OK`)) {
       throw new ImapCommandRejectedError(`IMAP ${label} failed on ${this.host}.`);
     }
     return { raw, statusLine };
@@ -406,7 +436,11 @@ class ImapSession {
   }
 }
 
-async function openAuthenticatedImapSession(config: ImapTransportConfig): Promise<ImapSession> {
+/** `onSocket` gets the socket as soon as it exists, so the caller can end the session at any point. */
+async function openAuthenticatedImapSession(
+  config: ImapTransportConfig,
+  onSocket: (socket: tls.TLSSocket) => void = () => undefined,
+): Promise<ImapSession> {
   const checkedHost = validateMailHost(config.host);
   if (!checkedHost.ok) {
     throw new ImapTransportError(checkedHost.error);
@@ -437,6 +471,7 @@ async function openAuthenticatedImapSession(config: ImapTransportConfig): Promis
       },
       () => resolve(sock),
     );
+    onSocket(sock);
     sock.once("error", (err) => {
       reject(new ImapTransportError(`Could not connect to IMAP server ${host}:${config.port}: ${err.message}`, { cause: err }));
     });
@@ -470,16 +505,30 @@ async function openAuthenticatedImapSession(config: ImapTransportConfig): Promis
   }
 }
 
-/** Verifies IMAPS TLS connectivity, authentication, and read-only mailbox access. */
+/**
+ * Verifies IMAPS TLS connectivity, authentication, and read-only mailbox access. Also reports
+ * the folder for sent letters, or nothing if that is not clear. It changes nothing.
+ */
 export async function testImapConnection(
   config: ImapTransportConfig,
-): Promise<{ ok: true; host: string; port: number; mailbox: string }> {
+): Promise<{ ok: true; host: string; port: number; mailbox: string; sentFolder?: string }> {
   const mailbox = config.mailbox?.trim() || "INBOX";
   const session = await openAuthenticatedImapSession(config);
   try {
     await session.command(`EXAMINE ${escapeImapQuoted(mailbox)}`, "EXAMINE");
+    const sentFolder = await findSentFolder(session).catch((err: unknown) => {
+      // Replies can still be read without it.
+      if (err instanceof ImapCommandRejectedError) return undefined;
+      throw err;
+    });
     await session.logout();
-    return { ok: true, host: config.host.trim().toLowerCase(), port: config.port, mailbox };
+    return {
+      ok: true,
+      host: config.host.trim().toLowerCase(),
+      port: config.port,
+      mailbox,
+      ...(sentFolder ? { sentFolder } : {}),
+    };
   } catch (err) {
     session.destroy();
     if (err instanceof ImapTransportError) throw err;
@@ -488,6 +537,101 @@ export async function testImapConnection(
       { cause: err },
     );
   }
+}
+
+/**
+ * The folder that the server marks for sent mail, or else the one named Sent. Returns
+ * nothing if there is none or more than one, because a guess could put letters in the
+ * wrong place.
+ */
+async function findSentFolder(session: ImapSession): Promise<string | undefined> {
+  const { raw } = await session.command('LIST "" "*"', "LIST");
+  const folders = raw
+    .toString("utf-8")
+    .split(/\r?\n/)
+    .flatMap((line) => {
+      const match = /^\* LIST \(([^)]*)\) (?:NIL|"((?:\\.|[^"\\])*)") (?:"((?:\\.|[^"\\])*)"|([^\s"{]+))$/i.exec(line);
+      if (!match) return [];
+      const [, flags = "", separator = "", quotedName, plainName = ""] = match;
+      return [
+        {
+          flags: flags.toLowerCase().split(" "),
+          separator: separator.replace(/\\(.)/g, "$1"),
+          name: quotedName?.replace(/\\(.)/g, "$1") ?? plainName,
+        },
+      ];
+    })
+    .filter(({ flags }) => !flags.includes("\\noselect") && !flags.includes("\\nonexistent"));
+
+  const marked = folders.filter(({ flags }) => flags.includes("\\sent"));
+  const named = folders.filter(({ name, separator }) => {
+    const lowerName = name.toLowerCase();
+    return lowerName === "sent" || (separator !== "" && lowerName === `inbox${separator}sent`);
+  });
+  const candidates = marked.length > 0 ? marked : named;
+  return candidates.length === 1 ? candidates[0]!.name : undefined;
+}
+
+/** Opens the Sent folder read-only and runs `visit`. */
+async function visitSentFolder<T>(
+  config: ImapTransportConfig,
+  visit: (session: ImapSession, folder: string) => Promise<T>,
+): Promise<T> {
+  let socket: tls.TLSSocket | undefined;
+  const limit = setTimeout(
+    () => socket?.destroy(new Error("The visit to the Sent folder took too long.")),
+    config.maxDurationMs ?? MAX_SENT_FOLDER_VISIT_MS,
+  );
+  let session: ImapSession | undefined;
+  try {
+    session = await openAuthenticatedImapSession(config, (current) => {
+      socket = current;
+    });
+    const folder = await findSentFolder(session);
+    if (!folder) throw new NoSentFolderError();
+    await session.command(`EXAMINE ${escapeImapQuoted(folder)}`, "EXAMINE");
+    const result = await visit(session, folder);
+    await session.logout();
+    return result;
+  } catch (err) {
+    session?.destroy();
+    throw err;
+  } finally {
+    clearTimeout(limit);
+  }
+}
+
+async function hasMessage(session: ImapSession, messageId: string): Promise<boolean> {
+  const { raw } = await session.command(`SEARCH HEADER Message-ID ${escapeImapQuoted(messageId)}`, "SEARCH");
+  return parseSearchSequenceNumbers(raw).length > 0;
+}
+
+/**
+ * Whether the Sent folder has this letter. Throws if it could not look, because only a
+ * finished search may count as "not found".
+ */
+export function findSentCopy(config: ImapTransportConfig, messageId: string): Promise<boolean> {
+  return visitSentFolder(config, (session) => hasMessage(session, messageId));
+}
+
+/**
+ * Saves a copy of a sent letter in the Sent folder, unless it is already there. This is
+ * the only place where Abrogare changes the mailbox.
+ */
+export function saveSentCopy(
+  config: ImapTransportConfig,
+  letter: SmtpMessage & { messageId: string },
+): Promise<"saved" | "already_there"> {
+  return visitSentFolder(config, async (session, folder) => {
+    if (await hasMessage(session, letter.messageId)) return "already_there";
+    const message = Buffer.from(buildRfc5322Message(letter).plainMessage, "utf-8");
+    await session.command(
+      `APPEND ${escapeImapQuoted(folder)} (\\Seen) {${message.length}}`,
+      "APPEND",
+      Buffer.concat([message, Buffer.from("\r\n")]),
+    );
+    return "saved";
+  });
 }
 
 function parseSearchSequenceNumbers(raw: Buffer): number[] {

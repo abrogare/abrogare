@@ -7,10 +7,15 @@ import { replyReviewId } from "./reply-attribution.js";
 import {
   extractPlainTextFromEmailBody,
   fetchBrokerRepliesViaImap,
+  findSentCopy,
   formatImapSearchDate,
+  ImapTransportError,
   isPossibleReply,
+  NoSentFolderError,
+  saveSentCopy,
   testImapConnection,
 } from "./imap-transport.js";
+import { buildRfc5322Message } from "./smtp-transport.js";
 
 const servers: tls.Server[] = [];
 
@@ -97,6 +102,226 @@ function startMockImapsServer(
     });
   });
 }
+
+interface SentMailbox {
+  /** LIST answers without the `* LIST ` in front. */
+  folders?: string[];
+  /** Messages that are already in the Sent folder. */
+  stored?: string[];
+  append?: "refused" | "refused after upload" | "accepted without upload" | "lost before saving" | "lost after saving";
+  rejects?: RegExp;
+  /** Commands that are never answered. */
+  ignores?: RegExp;
+}
+
+/** A mail server with a Sent folder. It records every command and every uploaded byte. */
+async function startSentMailbox(mailbox: SentMailbox = {}) {
+  const cert = generateLoopbackTestCert();
+  const commands: string[] = [];
+  const stored = (mailbox.stored ?? []).map((message) => Buffer.from(message, "utf-8"));
+
+  const server = tls.createServer({ cert: cert.cert, key: cert.key }, (sock) => {
+    let buffer = Buffer.alloc(0);
+    let upload: { tag: string; size: number } | undefined;
+    sock.on("error", () => undefined);
+    sock.write("* OK Mock IMAPS ready\r\n");
+
+    const answer = (line: string) => {
+      const [, tag = "", command = ""] = /^(\S+) (.+)$/.exec(line) ?? [];
+      const size = /^APPEND .* \{(\d+)\}$/.exec(command)?.[1];
+      if (mailbox.ignores?.test(command)) return;
+      if (mailbox.rejects?.test(command)) {
+        sock.write(`${tag} NO Not possible\r\n`);
+      } else if (size !== undefined) {
+        if (mailbox.append === "refused") {
+          sock.write(`${tag} NO [OVERQUOTA] Mailbox is full\r\n`);
+          return;
+        }
+        if (mailbox.append === "accepted without upload") {
+          sock.write(`${tag} OK Done\r\n`);
+          return;
+        }
+        upload = { tag, size: Number(size) };
+        sock.write("+ Ready for the message\r\n");
+      } else if (command.startsWith("LIST ")) {
+        const folders = mailbox.folders ?? [String.raw`(\HasNoChildren \Sent) "/" "Sent"`];
+        sock.write([...folders.map((folder) => `* LIST ${folder}`), `${tag} OK Done`, ""].join("\r\n"));
+      } else if (command.startsWith("SEARCH HEADER Message-ID ")) {
+        const id = /"(.*)"$/.exec(command)?.[1] ?? "";
+        const found = stored.flatMap((message, i) => (message.includes(`Message-ID: ${id}\r\n`) ? [i + 1] : []));
+        sock.write(`* SEARCH ${found.join(" ")}\r\n${tag} OK Done\r\n`);
+      } else if (/^(LOGIN|EXAMINE|LOGOUT)\b/.test(command)) {
+        sock.write(`${tag} OK Done\r\n`);
+      } else {
+        sock.write(`${tag} BAD Unsupported command\r\n`);
+      }
+    };
+
+    sock.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (true) {
+        if (upload) {
+          if (buffer.length < upload.size + 2) return;
+          const { tag, size } = upload;
+          upload = undefined;
+          if (mailbox.append === "lost before saving") return void sock.destroy();
+          if (mailbox.append === "refused after upload") {
+            sock.write(`${tag} NO Message was refused\r\n`);
+          } else {
+            stored.push(Buffer.from(buffer.subarray(0, size)));
+            if (mailbox.append === "lost after saving") return void sock.destroy();
+            sock.write(`${tag} OK [APPENDUID 1 1] Done\r\n`);
+          }
+          buffer = buffer.subarray(size + 2);
+          continue;
+        }
+        const end = buffer.indexOf("\r\n");
+        if (end === -1) return;
+        const line = buffer.subarray(0, end).toString("utf-8");
+        buffer = buffer.subarray(end + 2);
+        commands.push(line.replace(/^\S+ /, ""));
+        answer(line);
+      }
+    });
+  });
+
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    commands,
+    stored,
+    mailbox,
+    config: {
+      host: "127.0.0.1",
+      port: (server.address() as net.AddressInfo).port,
+      username: "optout@example.com",
+      password: "test-pw",
+      tlsRejectUnauthorized: false,
+    },
+  };
+}
+
+describe("sent letters in the mailbox", () => {
+  const letter = {
+    from: "optout@example.com",
+    to: "privacy@broker.example",
+    subject: "Löschantrag [Ref: req-a1b2c3d4]",
+    text: "Grüße\n.a line that starts with a dot\nA0004 OK not an answer\n+ not an answer either",
+    messageId: "<req-a1b2c3d4.1@example.com>",
+    date: "2026-12-28T12:00:00.000Z",
+  };
+  const copy = buildRfc5322Message(letter).plainMessage;
+  const appends = (commands: string[]) => commands.filter((command) => command.startsWith("APPEND"));
+
+  it("Spec 033 AC-1: saves exactly the letter that was sent, marked as read", async () => {
+    const { config, commands, stored } = await startSentMailbox();
+    await expect(saveSentCopy(config, letter)).resolves.toBe("saved");
+    expect(stored.map((message) => message.toString("utf-8"))).toEqual([copy]);
+    expect(appends(commands)).toEqual([String.raw`APPEND "Sent" (\Seen) {${Buffer.byteLength(copy)}}`]);
+  });
+
+  it.each([
+    { name: "the marked folder", folders: [String.raw`(\Sent) "/" "Gesendet"`, `() "/" "Sent"`], expected: "Gesendet" },
+    { name: "a marked name with quotes", folders: [String.raw`(\Sent) "/" "My \"Sent\""`], expected: 'My "Sent"' },
+    { name: "a folder named Sent", folders: [`() "/" "INBOX"`, `() "/" "Sent"`, `() "/" "Old/Sent"`], expected: "Sent" },
+    { name: "a name without quotes", folders: ["() NIL SENT"], expected: "SENT" },
+    { name: "a folder inside the inbox", folders: [`() "." "INBOX"`, `() "." "INBOX.Sent"`], expected: "INBOX.Sent" },
+  ])("Spec 033 AC-1: saves to $name", async ({ folders, expected }) => {
+    const { config, commands, stored } = await startSentMailbox({ folders });
+    await saveSentCopy(config, letter);
+    expect(stored).toHaveLength(1);
+    expect(appends(commands)[0]).toContain(`APPEND "${expected.replaceAll('"', String.raw`\"`)}" `);
+    await expect(testImapConnection(config)).resolves.toMatchObject({ ok: true, sentFolder: expected });
+  });
+
+  it.each([
+    { name: "there is none", folders: [`() "/" "INBOX"`, `() "/" "Old/Sent"`] },
+    { name: "two are marked", folders: [String.raw`(\Sent) "/" "Sent"`, String.raw`(\Sent) "/" "Sent Items"`] },
+    { name: "two have the name", folders: [`() "/" "Sent"`, `() "/" "INBOX/Sent"`] },
+    { name: "it cannot hold messages", folders: [String.raw`(\Noselect \Sent) "/" "Sent"`] },
+  ])("Spec 033 AC-5: uploads nothing if the Sent folder is unclear because $name", async ({ folders }) => {
+    const { config, commands } = await startSentMailbox({ folders });
+    await expect(saveSentCopy(config, letter)).rejects.toBeInstanceOf(NoSentFolderError);
+    await expect(findSentCopy(config, letter.messageId)).rejects.toBeInstanceOf(NoSentFolderError);
+    expect(appends(commands)).toEqual([]);
+
+    const tested = await testImapConnection(config);
+    expect(tested).toMatchObject({ ok: true });
+    expect(tested.sentFolder).toBeUndefined();
+  });
+
+  it("Spec 033 AC-2: uploads nothing if the letter is already there", async () => {
+    const { config, commands, stored } = await startSentMailbox({ stored: [copy] });
+    await expect(saveSentCopy(config, letter)).resolves.toBe("already_there");
+    expect(appends(commands)).toEqual([]);
+    expect(stored).toHaveLength(1);
+  });
+
+  it("Spec 033 AC-2: another try after a lost answer does not add a second copy", async () => {
+    const server = await startSentMailbox({ append: "lost after saving" });
+    await expect(saveSentCopy(server.config, letter)).rejects.toBeInstanceOf(ImapTransportError);
+    delete server.mailbox.append;
+    await expect(saveSentCopy(server.config, letter)).resolves.toBe("already_there");
+    expect(server.stored).toHaveLength(1);
+  });
+
+  it("Spec 033 AC-2: uploads nothing if it cannot look first", async () => {
+    const { config, commands } = await startSentMailbox({ rejects: /^SEARCH/ });
+    await expect(saveSentCopy(config, letter)).rejects.toBeInstanceOf(ImapTransportError);
+    expect(appends(commands)).toEqual([]);
+  });
+
+  it.each(["refused", "refused after upload", "accepted without upload", "lost before saving"] as const)(
+    "Spec 033 AC-3: an upload that is %s fails and works on the next try",
+    async (append) => {
+      const server = await startSentMailbox({ append });
+      await expect(saveSentCopy(server.config, letter)).rejects.toBeInstanceOf(ImapTransportError);
+      expect(server.stored).toEqual([]);
+      delete server.mailbox.append;
+      await expect(saveSentCopy(server.config, letter)).resolves.toBe("saved");
+      expect(server.stored).toHaveLength(1);
+    },
+  );
+
+  it("Spec 033 AC-4: finds a letter by its Message-ID, and only that one", async () => {
+    const { config } = await startSentMailbox({ stored: [copy] });
+    await expect(findSentCopy(config, letter.messageId)).resolves.toBe(true);
+    await expect(findSentCopy(config, "<req-a1b2c3d4.2@example.com>")).resolves.toBe(false);
+  });
+
+  it.each([/^LOGIN/, /^LIST/, /^EXAMINE/, /^SEARCH/])(
+    "Spec 033 AC-4: a lookup that fails at %s does not count as not found",
+    async (rejects) => {
+      const { config } = await startSentMailbox({ stored: [copy], rejects });
+      await expect(findSentCopy(config, letter.messageId)).rejects.toBeInstanceOf(ImapTransportError);
+    },
+  );
+
+  it("Spec 033 AC-4: a lookup ends at its time limit", async () => {
+    const { config } = await startSentMailbox({ ignores: /^SEARCH/ });
+    const startedAt = Date.now();
+    await expect(findSentCopy({ ...config, maxDurationMs: 300 }, letter.messageId)).rejects.toThrow(/took too long/);
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+  });
+
+  it("Spec 033 AC-5: the only command that changes the mailbox is APPEND to Sent", async () => {
+    const { config, commands } = await startSentMailbox();
+    await testImapConnection(config);
+    await findSentCopy(config, letter.messageId);
+    await saveSentCopy(config, letter);
+    await saveSentCopy(config, letter);
+
+    const changes = commands.filter((command) => !/^(LOGIN|LIST|EXAMINE|SEARCH|LOGOUT)\b/.test(command));
+    expect(changes).toEqual([expect.stringMatching(/^APPEND "Sent" /)]);
+  });
+
+  it("the connection test still passes if the server cannot list folders", async () => {
+    const { config } = await startSentMailbox({ rejects: /^LIST/ });
+    const tested = await testImapConnection(config);
+    expect(tested).toMatchObject({ ok: true, mailbox: "INBOX" });
+    expect(tested.sentFolder).toBeUndefined();
+  });
+});
 
 describe("imap-transport", () => {
   it("Spec 030 AC-1: a reply in the sent email's thread is found, whoever sent it", async () => {
