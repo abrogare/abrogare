@@ -5362,8 +5362,13 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           return c.json({ error: isBeingSent ? LETTER_BEING_SENT_ERROR : OUTDATED_LETTER_ERROR }, 409);
         }
 
-        const { sent, letter } = result;
-        const emailRequest = letter.request;
+        const { sent, letter, requestSaved } = result;
+        let emailRequest: BrokerEmailRequest | undefined = letter.request;
+        if (!requestSaved) {
+          // The request changed during the send, so the vault kept its newer status.
+          const latest = await ctx.store.load().catch(() => undefined);
+          emailRequest = latest?.people.find((entry) => entry.id === personId)?.brokerRunHistory[brokerId]?.emailRequest;
+        }
         try {
           const logger = new JsonlRunLogger(ctx.logPath);
           await logger.record({
@@ -5378,7 +5383,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
                 tier: target.tier,
                 kind,
                 emailState: nextState,
-                ref: emailRequest.ref,
+                ref: letter.request.ref,
               },
             },
           });

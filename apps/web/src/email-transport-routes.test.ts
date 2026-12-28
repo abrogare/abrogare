@@ -620,6 +620,29 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
       expect((await preview(letter)).sendWarning).toBeUndefined();
     });
 
+    it("Spec 032 AC-6: the answer has the status that was saved during the send", async () => {
+      const { sendSmtpEmailFn, request, preview, post, storedRequest } = await setupOldCaliforniaListing();
+      await post("email-send", letter);
+      const { previewId } = await preview({ kind: "overdue_reminder" });
+      sendSmtpEmailFn.mockImplementationOnce(async (_config, message) => {
+        // Another server process saves a reply while the letter is on its way.
+        const store = new LocalEncryptedFileStore(storePath, "test-pass");
+        const household = await store.load();
+        Object.assign(household.people[0]!.brokerRunHistory.spokeo!.emailRequest!, { state: "done_claimed" });
+        await store.save(household);
+        return { messageId: message.messageId!, acceptedAt: START.toISOString(), serverResponse: "250 OK" };
+      });
+
+      const res = await request("email-send", { kind: "overdue_reminder", previewId });
+      expect(res.status).toBe(200);
+      const stored = await storedRequest();
+      expect(stored).toMatchObject({
+        state: "done_claimed",
+        messageId: sendSmtpEmailFn.mock.calls[1]![1].messageId,
+      });
+      expect(((await res.json()) as { emailRequest: object }).emailRequest).toEqual(stored);
+    });
+
     it("Spec 032 AC-8: Mark as Sent records the unconfirmed letter itself and clears the warning", async () => {
       const { sendSmtpEmailFn, request, preview, post, storedRequest } = await setupOldCaliforniaListing();
       const first = await preview(letter);
