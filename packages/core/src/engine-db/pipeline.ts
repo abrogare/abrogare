@@ -3,13 +3,17 @@ import type { MatchScoreResult, SearchCandidate } from "../brokers/matching.js";
 import { scoreCandidate } from "../brokers/matching.js";
 import type { PiiField, PiiProfile } from "../pii.js";
 import type { Household, PersonRecord } from "../people/types.js";
-import { personToPiiProfile } from "../people/person-commands.js";
+import { emailRequestVersion, personToPiiProfile } from "../people/person-commands.js";
+import { isEmailRequestDone } from "../email/reply-attribution.js";
 import type { EngineDatabase } from "./database.js";
 import type { EngineJobHandlers } from "./job-runner.js";
 import type {
   BrokerLifecycleRecord,
+  BrokerStageUpdate,
+  EmailSendRef,
   EngineJobRecord,
   EngineJobType,
+  OpenEmailSend,
 } from "./types.js";
 import { sanitizeEngineCode } from "./crypto.js";
 import { getRegistrableDomain } from "../verification/confirmation-link.js";
@@ -446,8 +450,14 @@ export function evaluateSlaAndVerificationJobs(
         anyPendingEmailResponse = true;
       }
 
+      // A follow-up is about one open request, and is only sent while that request stays as it is now.
+      const request = person.brokerRunHistory[lc.brokerId]?.emailRequest;
+      const openRequest = request && !isEmailRequestDone(request) ? request : undefined;
+      const requestVersion = emailRequestVersion(openRequest);
+
       // 1. Overdue SLA -> Final Notice + Escalation
       if (
+        openRequest &&
         (lc.stage === "awaiting_broker_response" || lc.stage === "email_sent") &&
         lc.slaDueAt &&
         Date.parse(lc.slaDueAt) <= nowMs
@@ -459,8 +469,8 @@ export function evaluateSlaAndVerificationJobs(
           status: requireApprovalForEmail ? "awaiting_approval" : "queued",
           priority: 15,
           runAfter: nowIso,
-          dedupeKey: `final_notice:${person.id}:${lc.brokerId}:${lc.slaDueAt.slice(0, 10)}`,
-          payload: { kind: "final_notice", slaDueAt: lc.slaDueAt },
+          dedupeKey: `final_notice:${person.id}:${lc.brokerId}:${lc.slaDueAt.slice(0, 10)}:${requestVersion}`,
+          payload: { kind: "final_notice", slaDueAt: lc.slaDueAt, requestVersion },
         });
         enqueued.push({
           jobId: res.id,
@@ -474,13 +484,17 @@ export function evaluateSlaAndVerificationJobs(
 
       // 2. Day 15+ no reply -> Follow-Up #1
       if (
+        openRequest &&
         (lc.stage === "awaiting_broker_response" || lc.stage === "email_sent") &&
         lc.lastActionAt &&
         nowMs - Date.parse(lc.lastActionAt) >= followUp1Ms
       ) {
         const emails = db.listEmailMessages(person.id, lc.brokerId, 50);
         const alreadyFollowedUp = emails.some(
-          (m) => m.direction === "outbound" && (m.kind === "follow_up" || m.kind === "final_notice"),
+          (m) =>
+            m.direction === "outbound" &&
+            (m.kind === "follow_up" || m.kind === "final_notice") &&
+            m.referenceId === openRequest.ref,
         );
         if (!alreadyFollowedUp) {
           const res = db.enqueueJob({
@@ -490,8 +504,8 @@ export function evaluateSlaAndVerificationJobs(
             status: requireApprovalForEmail ? "awaiting_approval" : "queued",
             priority: 25,
             runAfter: nowIso,
-            dedupeKey: `follow_up_1:${person.id}:${lc.brokerId}`,
-            payload: { kind: "follow_up_1" },
+            dedupeKey: `follow_up_1:${person.id}:${lc.brokerId}:${requestVersion}`,
+            payload: { kind: "follow_up_1", requestVersion },
           });
           enqueued.push({
             jobId: res.id,
@@ -576,6 +590,13 @@ export interface PipelineReply {
   receivedAt?: string;
 }
 
+/** A letter that a job has claimed, so no one else can write to this broker for this member. */
+export interface ClaimedEmail {
+  send: EmailSendRef;
+  /** The broker stage to record together with the sent letter. */
+  stageUpdate: (sent: { sentAt: string; slaDueAt: string }) => BrokerStageUpdate;
+}
+
 export interface AutonomousJobDeps {
   db: EngineDatabase;
   getHousehold: () => Promise<Household>;
@@ -596,36 +617,26 @@ export interface AutonomousJobDeps {
     candidate: SearchCandidate,
     signal: AbortSignal,
   ) => Promise<RemovalResult>;
-  /** Dispatches initial compliance removal email for a confirmed listing. */
+  /** Sends and records the first letter for a confirmed listing. */
   executeEmailOptOut: (
     person: PersonRecord,
     household: Household,
     adapter: BrokerAdapter,
     candidate: SearchCandidate,
+    claimed: ClaimedEmail,
     signal: AbortSignal,
-  ) => Promise<{
-    referenceId: string;
-    subject: string;
-    body: string;
-    recipient: string;
-    messageId?: string;
-    slaDueAt?: string;
-  }>;
-  /** Dispatches follow-up #1 or final notice compliance email. */
+  ) => Promise<{ sentAt: string }>;
+  /** Sends and records follow-up #1 or the final notice. */
   executeEmailFollowUp: (
     person: PersonRecord,
     household: Household,
     adapter: BrokerAdapter,
     kind: "follow_up_1" | "final_notice",
+    claimed: ClaimedEmail,
     signal: AbortSignal,
-  ) => Promise<{
-    referenceId: string;
-    subject: string;
-    body: string;
-    recipient: string;
-    messageId?: string;
-    slaDueAt?: string;
-  }>;
+  ) => Promise<{ sentAt: string }>;
+  /** Records a letter that the mail server accepted but that was not recorded yet. Sends nothing. */
+  settleEmailSend: (send: OpenEmailSend) => Promise<void>;
   /**
    * Checks each mailbox and yields every new reply right after it is saved. A saved reply
    * is not found again, so it must be handled before a later check can fail.
@@ -652,6 +663,10 @@ export interface AutonomousJobDeps {
   now?: () => Date;
   /** Minimum match score to auto-route a discovered listing into removal (default 0.6). */
   autoRouteMinScore?: number;
+}
+
+function makeRetryableError(code: string, message: string): Error & { errorCode: string; retryable: true } {
+  return Object.assign(new Error(message), { errorCode: code, retryable: true as const });
 }
 
 function makeNonRetryableError(code: string, message: string): Error & { errorCode: string; retryable: false } {
@@ -701,6 +716,54 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
       }),
     );
   };
+
+  const verifyAfter = (sentAt: string) => new Date(Date.parse(sentAt) + 14 * DAY_MS).toISOString();
+
+  async function loadEmailTarget(job: EngineJobRecord) {
+    const household = await deps.getHousehold();
+    const person = household.people.find((p) => p.id === job.personId);
+    const adapter = deps.getAdapter(job.brokerId);
+    if (!person || !adapter) {
+      throw makeNonRetryableError("TARGET_NOT_FOUND", "Person or broker adapter not found.");
+    }
+    return { household, person, adapter };
+  }
+
+  /**
+   * Claims the next letter to this broker, then runs `send`. The claim comes before the
+   * vault is read, so no other sender can change what `send` checks. A job uses its own ID
+   * for the claim, so after a restart it finds its letter instead of sending it again.
+   */
+  async function withClaimedEmail(
+    job: EngineJobRecord,
+    steps: {
+      send: (send: EmailSendRef) => Promise<{ summaryCode: string }>;
+      onAlreadySent?: (sentAt: string) => void;
+    },
+  ): Promise<{ summaryCode: string }> {
+    const send: EmailSendRef = { id: job.id, personId: job.personId, brokerId: job.brokerId };
+    let claim = deps.db.openEmailSend({ ...send, now: now() });
+    if (claim.outcome === "blocked" && claim.send.status === "accepted") {
+      await deps.settleEmailSend(claim.send);
+      claim = deps.db.openEmailSend({ ...send, now: now() });
+    }
+    if (claim.outcome === "already_sent") {
+      steps.onAlreadySent?.(claim.sentAt);
+      return { summaryCode: "EMAIL_ALREADY_SENT" };
+    }
+    if (claim.outcome === "blocked") {
+      throw claim.send.status === "unconfirmed"
+        ? makeNonRetryableError("SEND_UNCONFIRMED", "The last letter may have been sent. The user must decide.")
+        : makeRetryableError("SEND_IN_PROGRESS", "Another letter to this broker is being sent.");
+    }
+
+    try {
+      return await steps.send(send);
+    } finally {
+      // Does nothing once the letter was handed to the mail server.
+      if (deps.db.isOpen()) deps.db.cancelEmailSend(send.id);
+    }
+  }
 
   return {
     async search_broker(job: EngineJobRecord, signal: AbortSignal) {
@@ -906,106 +969,83 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
     },
 
     async email_opt_out(job: EngineJobRecord, signal: AbortSignal) {
-      const household = await deps.getHousehold();
-      const person = household.people.find((p) => p.id === job.personId);
-      const adapter = deps.getAdapter(job.brokerId);
-      if (!person || !adapter) {
-        throw makeNonRetryableError("TARGET_NOT_FOUND", "Person or broker adapter not found.");
-      }
+      const planVerification = (sentAt: string) =>
+        deps.db.enqueueJob({
+          personId: job.personId,
+          brokerId: job.brokerId,
+          jobType: "verify_removal",
+          priority: 40,
+          runAfter: verifyAfter(sentAt),
+          dedupeKey: `verify_post_email:${job.personId}:${job.brokerId}:${sentAt.slice(0, 10)}`,
+          payload: { source: "email_opt_out" },
+        });
 
-      const listing = pickTopActiveListing(
-        deps.db,
-        person.id,
-        adapter.brokerId,
-        typeof job.payload?.candidateId === "string" ? job.payload.candidateId : undefined,
-      );
-      if (!listing) {
-        throw makeNonRetryableError("NO_CONFIRMED_LISTING", "No active observed listing for email removal.");
-      }
+      return withClaimedEmail(job, {
+        onAlreadySent: planVerification,
+        send: async (send) => {
+          const { household, person, adapter } = await loadEmailTarget(job);
+          const listing = pickTopActiveListing(
+            deps.db,
+            person.id,
+            adapter.brokerId,
+            typeof job.payload?.candidateId === "string" ? job.payload.candidateId : undefined,
+          );
+          if (!listing) {
+            throw makeNonRetryableError("NO_CONFIRMED_LISTING", "No active observed listing for email removal.");
+          }
 
-      const sent = await deps.executeEmailOptOut(
-        person,
-        household,
-        adapter,
-        listing.candidate,
-        signal,
-      );
-      const sentAt = now();
-      const sentIso = sentAt.toISOString();
-      const slaDueAt = sent.slaDueAt ?? new Date(sentAt.getTime() + 45 * DAY_MS).toISOString();
-      const nextCheckAt = new Date(sentAt.getTime() + 14 * DAY_MS).toISOString();
-
-      deps.db.recordEmailMessage({
-        personId: person.id,
-        brokerId: adapter.brokerId,
-        direction: "outbound",
-        kind: "initial",
-        referenceId: sent.referenceId,
-        ...(sent.messageId ? { messageId: sent.messageId } : {}),
-        subject: sent.subject,
-        body: sent.body,
-        recipient: sent.recipient,
-        createdAt: sentIso,
+          const summaryCode = "EMAIL_OPT_OUT_SENT";
+          const stageUpdate: ClaimedEmail["stageUpdate"] = ({ sentAt, slaDueAt }) => ({
+            stage: "awaiting_broker_response",
+            optOutChannel: "email",
+            slaDueAt,
+            nextCheckAt: verifyAfter(sentAt),
+            lastErrorCode: null,
+            eventType: "email_sent",
+            summaryCode,
+            at: sentAt,
+          });
+          const { sentAt } = await deps.executeEmailOptOut(
+            person,
+            household,
+            adapter,
+            listing.candidate,
+            { send, stageUpdate },
+            signal,
+          );
+          planVerification(sentAt);
+          return { summaryCode };
+        },
       });
-      deps.db.markBrokerListingsSubmitted(person.id, adapter.brokerId);
-      deps.db.transitionBrokerStage(person.id, adapter.brokerId, {
-        stage: "awaiting_broker_response",
-        optOutChannel: "email",
-        slaDueAt,
-        nextCheckAt,
-        lastErrorCode: null,
-        eventType: "email_sent",
-        summaryCode: "EMAIL_OPT_OUT_SENT",
-        at: sentIso,
-      });
-      deps.db.enqueueJob({
-        personId: person.id,
-        brokerId: adapter.brokerId,
-        jobType: "verify_removal",
-        priority: 40,
-        runAfter: nextCheckAt,
-        dedupeKey: `verify_post_email:${person.id}:${adapter.brokerId}:${sentIso.slice(0, 10)}`,
-        payload: { source: "email_opt_out" },
-      });
-
-      return { summaryCode: "EMAIL_OPT_OUT_SENT" };
     },
 
     async email_follow_up(job: EngineJobRecord, signal: AbortSignal) {
-      const household = await deps.getHousehold();
-      const person = household.people.find((p) => p.id === job.personId);
-      const adapter = deps.getAdapter(job.brokerId);
-      if (!person || !adapter) {
-        throw makeNonRetryableError("TARGET_NOT_FOUND", "Person or broker adapter not found.");
-      }
+      return withClaimedEmail(job, {
+        send: async (send) => {
+          const { household, person, adapter } = await loadEmailTarget(job);
+          const request = person.brokerRunHistory[adapter.brokerId]?.emailRequest;
+          if (
+            !request ||
+            isEmailRequestDone(request) ||
+            job.payload?.requestVersion !== emailRequestVersion(request)
+          ) {
+            return { summaryCode: "FOLLOW_UP_OUTDATED" };
+          }
 
-      const kind = job.payload?.kind === "final_notice" ? "final_notice" : "follow_up_1";
-      const sent = await deps.executeEmailFollowUp(person, household, adapter, kind, signal);
-      const sentIso = now().toISOString();
-
-      deps.db.recordEmailMessage({
-        personId: person.id,
-        brokerId: adapter.brokerId,
-        direction: "outbound",
-        kind: kind === "final_notice" ? "final_notice" : "follow_up",
-        referenceId: sent.referenceId,
-        ...(sent.messageId ? { messageId: sent.messageId } : {}),
-        subject: sent.subject,
-        body: sent.body,
-        recipient: sent.recipient,
-        createdAt: sentIso,
+          const kind = job.payload?.kind === "final_notice" ? "final_notice" : "follow_up_1";
+          const summaryCode = kind === "final_notice" ? "FINAL_NOTICE_SENT" : "FOLLOW_UP_1_SENT";
+          const stageUpdate: ClaimedEmail["stageUpdate"] = ({ sentAt, slaDueAt }) => ({
+            stage: kind === "final_notice" ? "escalated" : "awaiting_broker_response",
+            optOutChannel: "email",
+            slaDueAt,
+            eventType: kind === "final_notice" ? "escalated" : "follow_up_sent",
+            summaryCode,
+            at: sentAt,
+          });
+          await deps.executeEmailFollowUp(person, household, adapter, kind, { send, stageUpdate }, signal);
+          return { summaryCode };
+        },
       });
-
-      deps.db.transitionBrokerStage(person.id, adapter.brokerId, {
-        stage: kind === "final_notice" ? "escalated" : "awaiting_broker_response",
-        optOutChannel: "email",
-        ...(sent.slaDueAt ? { slaDueAt: sent.slaDueAt } : {}),
-        eventType: kind === "final_notice" ? "escalated" : "follow_up_sent",
-        summaryCode: kind === "final_notice" ? "FINAL_NOTICE_SENT" : "FOLLOW_UP_1_SENT",
-        at: sentIso,
-      });
-
-      return { summaryCode: kind === "final_notice" ? "FINAL_NOTICE_SENT" : "FOLLOW_UP_1_SENT" };
     },
 
     async imap_sync(_job: EngineJobRecord, signal: AbortSignal) {
