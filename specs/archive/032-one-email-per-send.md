@@ -124,7 +124,8 @@ pr: ""
 - **Vault locked or server stopped:** before the hand-over nothing is sent. After
   it, the answer is still recorded, and the vault is updated after the next unlock.
 - **Upgrade:** follow-ups queued by an older version carry no request version.
-  They are dropped, and the next sweep queues them again if still due.
+  They are sent only if the request was last updated before they were queued. The sweep
+  may queue the same letter again, but whichever job sends first makes the other outdated.
 
 ## Open Questions
 

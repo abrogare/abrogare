@@ -2,7 +2,7 @@ import type { BrokerAdapter, RemovalResult } from "../brokers/types.js";
 import type { MatchScoreResult, SearchCandidate } from "../brokers/matching.js";
 import { scoreCandidate } from "../brokers/matching.js";
 import type { PiiField, PiiProfile } from "../pii.js";
-import type { Household, PersonRecord } from "../people/types.js";
+import type { BrokerEmailRequest, Household, PersonRecord } from "../people/types.js";
 import { emailRequestVersion, personToPiiProfile } from "../people/person-commands.js";
 import { isEmailRequestDone } from "../email/reply-attribution.js";
 import type { EngineDatabase } from "./database.js";
@@ -410,6 +410,16 @@ export interface SlaSweepResult {
 }
 
 const DAY_MS = 86_400_000;
+
+/**
+ * Whether the request is still as it was when the follow-up was queued. Jobs from older
+ * versions have no request version, so for them the dates are compared.
+ */
+function isUnchangedSinceQueued(job: EngineJobRecord, request: BrokerEmailRequest): boolean {
+  const version = job.payload?.requestVersion;
+  if (version !== undefined) return version === emailRequestVersion(request);
+  return Date.parse(request.lastUpdatedAt) <= Date.parse(job.createdAt);
+}
 
 /**
  * Whether the reminder or final notice that is due was already sent for this request.
@@ -1042,11 +1052,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
         send: async (send) => {
           const { household, person, adapter } = await loadEmailTarget(job);
           const request = person.brokerRunHistory[adapter.brokerId]?.emailRequest;
-          if (
-            !request ||
-            isEmailRequestDone(request) ||
-            job.payload?.requestVersion !== emailRequestVersion(request)
-          ) {
+          if (!request || isEmailRequestDone(request) || !isUnchangedSinceQueued(job, request)) {
             return { summaryCode: "FOLLOW_UP_OUTDATED" };
           }
 
