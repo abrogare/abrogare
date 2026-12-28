@@ -1491,11 +1491,14 @@ export class EngineDatabase {
     return this.updateEmailSend(id, "sending", "unconfirmed");
   }
 
-  /** Closes a send whose letter did not go out. The send it was meant to repeat counts again. */
-  cancelEmailSend(id: string): void {
+  /**
+   * Closes a send whose letter did not go out. The send it was meant to repeat counts again.
+   * Once the letter was handed over, only a refusal by the mail server proves that.
+   */
+  cancelEmailSend(id: string, opts: { wasRefused?: boolean } = {}): void {
     this.runInTransaction(() => {
       const row = this.findEmailSend(id);
-      if (row?.status !== "claimed" && row?.status !== "sending") return;
+      if (row?.status !== "claimed" && !(row?.status === "sending" && opts.wasRefused)) return;
       const { replaced } = this.readEmailSend(row);
       this.deleteEmailSend(row.person_id, row.broker_id);
       if (!replaced) return;

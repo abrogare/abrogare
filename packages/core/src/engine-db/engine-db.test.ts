@@ -499,6 +499,11 @@ describe("Spec 032 open email sends", () => {
     first.openEmailSend({ id: "send-3", ...target, replacesId: "send-1", now: START });
     first.startEmailSend("send-3", makeLetter({ kind: "follow_up" }), START);
     first.cancelEmailSend("send-3");
+    expect(first.getOpenEmailSend(target.personId, target.brokerId, START)).toMatchObject({
+      id: "send-3",
+      status: "sending",
+    });
+    first.cancelEmailSend("send-3", { wasRefused: true });
     expect(first.getOpenEmailSend(target.personId, target.brokerId, START)).toMatchObject(unconfirmed);
 
     // Abandoned while the letter was still being prepared.
