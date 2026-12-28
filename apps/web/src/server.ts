@@ -943,7 +943,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     { send, stageUpdate }: ClaimedEmail,
     signal: AbortSignal,
     letter: Pick<TrackedEmail, "kind" | "basedOn"> & {
-      email: Omit<TrackedEmail["email"], "now" | "sendFn">;
+      email: Omit<TrackedEmail["email"], "sendFn">;
       describeRequest: (sent: { messageId: string; sentAt: string }) => BrokerEmailRequest;
     },
   ): Promise<{ sentAt: string }> {
@@ -955,7 +955,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         send,
         kind: letter.kind,
         ...(letter.basedOn ? { basedOn: letter.basedOn } : {}),
-        email: { ...letter.email, now: new Date(now()), sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail },
+        email: { ...letter.email, sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail },
+        now: () => new Date(now()),
         describe: (sentLetter) => {
           const request = letter.describeRequest(sentLetter);
           return { request, stageUpdate: stageUpdate({ sentAt: sentLetter.sentAt, slaDueAt: request.dueAt }) };
@@ -5287,12 +5288,11 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       try {
         const replacesId = unconfirmedSend(openSend)?.id;
         const send = { id: randomUUID(), personId: person.id, brokerId };
-        const startedAt = new Date(now());
         const result = await withOwnEngineDb(
           ctx,
           household,
           async (db) => {
-            const opened = db.openEmailSend({ ...send, ...(replacesId ? { replacesId } : {}), now: startedAt });
+            const opened = db.openEmailSend({ ...send, ...(replacesId ? { replacesId } : {}), now: new Date(now()) });
             if (opened.outcome !== "opened") return opened;
             // Another server process may have sent a letter since the checks above. It saves the
             // vault before it closes its send, so the vault is up to date once this send is open.
@@ -5319,9 +5319,9 @@ export function buildServer(options: WebServerOptions = {}): Hono {
                 household,
                 existingRequest: priorRequest,
                 replyAlias,
-                now: startedAt,
                 sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail,
               },
+              now: () => new Date(now()),
               describe: ({ messageId, sentAt }) => {
                 const law = sentLawRecord(draft, sentAt, priorRequest);
                 return {

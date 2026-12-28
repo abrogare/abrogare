@@ -16,7 +16,7 @@ export interface SmtpTransportConfig {
   username: string;
   password: string;
   timeoutMs?: number;
-  /** Limit for one whole send. `MAX_SMTP_SEND_MS` applies if this is missing or longer. */
+  /** Limit until the letter is accepted. `MAX_SMTP_SEND_MS` applies if this is missing or longer. */
   maxDurationMs?: number;
   /**
    * Internal test-only override for self-signed loopback TLS servers.
@@ -66,8 +66,8 @@ interface SmtpResponse {
 
 const DEFAULT_SMTP_TIMEOUT_MS = 20_000;
 /**
- * A send never runs longer than this, even if the server keeps the connection busy.
- * Another letter to the same broker is only allowed later than that.
+ * The mail server must accept a letter within this time, even if it keeps the connection
+ * busy. Another letter to the same broker is only allowed later than that.
  */
 export const MAX_SMTP_SEND_MS = 2 * 60_000;
 const SEND_TOO_LONG = "The send took too long.";
@@ -472,6 +472,7 @@ export async function sendSmtpEmail(
     // Timers can stop while the computer sleeps, so the clock is checked as well.
     if (Date.now() - startedAt >= limitMs) throw new SmtpTransportError(SEND_TOO_LONG);
     const delivered = await session.sendDataBlock(wireData);
+    // The letter was accepted, so the limit no longer applies.
     clearTimeout(limit);
     await session.quit();
     return {

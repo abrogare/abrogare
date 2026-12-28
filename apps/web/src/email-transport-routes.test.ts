@@ -7,6 +7,7 @@ import {
   engineDbPathForStore,
   ensureHouseholdEngineDbKey,
   LocalEncryptedFileStore,
+  MAX_SMTP_SEND_MS,
   SmtpTransportError,
   type BrokerAdapter,
   type EmailSendLetter,
@@ -133,13 +134,14 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
       observedState: "CA",
       profileUrl: "https://www.spokeo.com/Jane-Doe/California/Fresno/p123",
     };
+    const clock = { now: Date.parse("2026-12-15T12:00:00.000Z") };
     /** Each call starts another server on the same vault, as a second process would. */
     const startServer = () =>
       buildServer({
         getAdapter: (id) => (id === "spokeo" ? buildMockBroker(oldListing) : undefined),
         withBrowserPage: async (fn) => fn({} as never),
         sendSmtpEmailFn,
-        now: () => Date.parse("2026-12-15T12:00:00.000Z"),
+        now: () => clock.now,
       });
     const app = startServer();
     const personId = await unlockAndSeed(app, [
@@ -210,6 +212,7 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
     };
     return {
       app,
+      clock,
       startServer,
       personId,
       sendSmtpEmailFn,
@@ -530,6 +533,36 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
       expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
       // The refused send must not keep the broker blocked.
       expect((await preview({ kind: "overdue_reminder" })).sendWarning).toBeUndefined();
+    });
+
+    it("Spec 032 AC-2: a slow start does not shorten the time in which no other letter is allowed", async () => {
+      const { sendSmtpEmailFn, request, preview, withOtherSender, clock } = await setupOldCaliforniaListing();
+      const { previewId } = await preview(letter);
+
+      // Each load takes 4 minutes, for example because the computer slept. One comes after the claim.
+      const load = LocalEncryptedFileStore.prototype.load;
+      const spy = vi.spyOn(LocalEncryptedFileStore.prototype, "load").mockImplementation(async function (
+        this: LocalEncryptedFileStore,
+      ) {
+        clock.now += 4 * 60_000;
+        return load.call(this);
+      });
+      let otherSend: unknown;
+      sendSmtpEmailFn.mockImplementationOnce(async (_config, message) => {
+        spy.mockRestore();
+        // The longest time that a send can take.
+        clock.now += MAX_SMTP_SEND_MS;
+        await withOtherSender((db, send) => {
+          otherSend = db.openEmailSend({ ...send, now: new Date(clock.now) });
+        });
+        return { messageId: message.messageId!, acceptedAt: new Date(clock.now).toISOString(), serverResponse: "250 OK" };
+      });
+      try {
+        expect((await request("email-send", { ...letter, previewId })).status).toBe(200);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(otherSend).toMatchObject({ outcome: "blocked", send: { status: "sending" } });
     });
 
     it("Spec 032 AC-2: refuses to send while another sender has a letter to this broker open", async () => {

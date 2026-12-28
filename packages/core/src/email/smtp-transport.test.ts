@@ -34,7 +34,7 @@ function attachMockSmtpHandler(
     /** What happens to the letter instead of a 250 answer. */
     letter?: "refuse-550" | "refuse-451" | "odd-250-class" | "drop-after" | "drop-before";
     /** Where the server keeps the connection open without ever finishing its answer. */
-    neverFinishes?: "greeting" | "STARTTLS" | "letter";
+    neverFinishes?: "greeting" | "STARTTLS" | "letter" | "QUIT";
     /** Called when the client asks to hand over the letter. */
     onDataCommand?: () => void;
   },
@@ -112,6 +112,7 @@ function attachMockSmtpHandler(
         opts.onDataCommand?.();
         sock.write("354 End data with <CR><LF>.<CR><LF>\r\n");
       } else if (/^QUIT$/i.test(line)) {
+        if (opts.neverFinishes === "QUIT") return;
         sock.write("221 2.0.0 Bye\r\n");
         sock.end();
       } else {
@@ -290,8 +291,8 @@ describe("smtp-transport", () => {
   );
 
   describe("Spec 032 AC-2: a send ends before another one is allowed", () => {
-    /** Sends one letter to a server that behaves as described, and returns the error. */
-    async function failedSend(
+    /** Sends one letter to a server that behaves as described, and returns the result or error. */
+    async function trySend(
       security: "tls" | "starttls",
       behavior: Pick<Parameters<typeof attachMockSmtpHandler>[2], "neverFinishes" | "onDataCommand">,
       limits: { timeoutMs?: number; maxDurationMs?: number },
@@ -313,7 +314,7 @@ describe("smtp-transport", () => {
       servers.push(server);
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 
-      const error = await sendSmtpEmail(
+      const outcome = await sendSmtpEmail(
         {
           host: "127.0.0.1",
           port: (server.address() as net.AddressInfo).port,
@@ -325,8 +326,13 @@ describe("smtp-transport", () => {
         },
         { from: "optout@example.com", to: "privacy@broker.example", subject: "Hi", text: "Body" },
       ).catch((err: unknown) => err);
-      expect(error).toBeInstanceOf(SmtpTransportError);
-      return { error: error as SmtpTransportError, capture };
+      return { outcome, capture };
+    }
+
+    async function failedSend(...args: Parameters<typeof trySend>) {
+      const { outcome, capture } = await trySend(...args);
+      expect(outcome).toBeInstanceOf(SmtpTransportError);
+      return { error: outcome as SmtpTransportError, capture };
     }
 
     it.each([
@@ -347,6 +353,12 @@ describe("smtp-transport", () => {
         expect(capture.data.length > 0).toBe(mayHaveSent);
       },
     );
+
+    it("Spec 032 AC-2: an accepted letter counts as sent even if the server never says goodbye", async () => {
+      const { outcome, capture } = await trySend("tls", { neverFinishes: "QUIT" }, { maxDurationMs: 1_000 });
+      expect(outcome).toMatchObject({ serverResponse: "250 2.0.0 OK queued" });
+      expect(capture.commands).toContain("QUIT");
+    });
 
     it("Spec 032 AC-2: a server that goes silent during STARTTLS ends the send", async () => {
       const { error } = await failedSend("starttls", { neverFinishes: "STARTTLS" }, { timeoutMs: 200 });

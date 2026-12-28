@@ -98,9 +98,9 @@ function trackedEmail(
       },
       household,
       replyAlias: "optout@example.com",
-      now: NOW,
       sendFn: (_config, message) => sendFn(message),
     },
+    now: () => NOW,
     describe: ({ messageId, sentAt }) => ({
       request: {
         ref: draft.referenceId,

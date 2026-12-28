@@ -49,7 +49,9 @@ export interface TrackedEmail {
   kind: EmailSendLetter["kind"];
   /** The request as it was when the letter was written. */
   basedOn?: BrokerEmailRequest;
-  email: Omit<SendRemovalEmailInput, "beforeSend">;
+  email: Omit<SendRemovalEmailInput, "beforeSend" | "now">;
+  /** Read again when the letter is handed over, because the time limit of the send starts there. */
+  now: () => Date;
   /** What to record for the letter. Called before the send and again with the final date. */
   describe: (sent: { messageId: string; sentAt: string }) => Pick<EmailSendLetter, "request" | "stageUpdate">;
   saveLetter: SaveLetter;
@@ -67,8 +69,7 @@ export interface TrackedEmailResult {
  * mail server, so a crash or a failed save can never lead to a second email.
  */
 export async function sendTrackedEmail(input: TrackedEmail): Promise<TrackedEmailResult> {
-  const { db, send, kind, basedOn, email, describe, saveLetter } = input;
-  const now = email.now ?? new Date();
+  const { db, send, kind, basedOn, email, now, describe, saveLetter } = input;
   const letterFor = (message: EmailSendLetter["message"], sentAt: string): EmailSendLetter => ({
     kind,
     message,
@@ -81,9 +82,10 @@ export async function sendTrackedEmail(input: TrackedEmail): Promise<TrackedEmai
   try {
     sent = await sendRemovalEmailViaTransport({
       ...email,
-      now,
+      now: now(),
       beforeSend: (message) => {
-        db.startEmailSend(send.id, letterFor(message, now.toISOString()), now);
+        const startedAt = now();
+        db.startEmailSend(send.id, letterFor(message, startedAt.toISOString()), startedAt);
         handedOver = message;
       },
     });
@@ -105,7 +107,7 @@ export async function sendTrackedEmail(input: TrackedEmail): Promise<TrackedEmai
   } catch (err) {
     throw new SentEmailNotSavedError(err);
   }
-  ignoreFailure(() => db.finishEmailSend(send, { requestSaved, now }));
+  ignoreFailure(() => db.finishEmailSend(send, { requestSaved, now: now() }));
   return { sent, letter, requestSaved };
 }
 
