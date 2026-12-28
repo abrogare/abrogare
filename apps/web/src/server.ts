@@ -321,7 +321,7 @@ export interface WebServerOptions {
   /** Optional test overrides for SMTP / IMAP network transport calls. */
   sendSmtpEmailFn?: (config: SmtpTransportConfig, message: SmtpMessage) => Promise<SmtpSendResult>;
   testSmtpFn?: (config: SmtpTransportConfig) => Promise<{ ok: true; host: string; port: number }>;
-  testImapFn?: (config: ImapTransportConfig) => Promise<{ ok: true; host: string; port: number; mailbox: string }>;
+  testImapFn?: typeof testImapConnection;
   fetchImapRepliesFn?: (config: ImapTransportConfig, query: ImapReplyQuery) => Promise<FetchedImapReply[]>;
   findSentCopyFn?: typeof findSentCopy;
   saveSentCopyFn?: typeof saveSentCopy;
@@ -2915,12 +2915,18 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         : undefined;
 
     const imapResult:
-      | { ok: boolean; host?: string; port?: number; mailbox?: string; error?: string }
+      | { ok: boolean; host?: string; port?: number; mailbox?: string; sentFolder?: string; error?: string }
       | undefined =
       target === "imap" || target === "both"
         ? runtime.imap
           ? await runTestImap(runtime.imap)
-              .then((res) => ({ ok: true, host: res.host, port: res.port, mailbox: res.mailbox }))
+              .then((res) => ({
+                ok: true,
+                host: res.host,
+                port: res.port,
+                mailbox: res.mailbox,
+                sentFolder: res.sentFolder,
+              }))
               .catch((err: unknown) => ({
                 ok: false,
                 error: err instanceof Error ? err.message : String(err),

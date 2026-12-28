@@ -376,6 +376,15 @@ headers, and CIS/DISA STIG container hardening.
   holds up nothing else. The send uses its own
   database connection (`apps/web/src/tracked-email-send.ts`), because locking the vault
   closes the shared one while the mail server may still answer.
+- **Copies of sent letters (spec 033):** with IMAP set up, recording a letter also
+  queues a `save_sent_copy` job in the same transaction. After a minute it looks for the
+  Message-ID in the Sent folder and uploads the letter only if it is not there. This
+  `APPEND` is the only command that changes the mailbox. The queued letter is encrypted,
+  and is deleted once the copy is saved. The Sent folder is also searched for a letter
+  that got no clear answer: before a preview, before a job sends, and before each reply
+  check. A found letter is recorded as sent. A letter that is not found proves nothing,
+  because not every provider saves one, so nothing is sent and the user decides. The job
+  behind such a letter is tried again only to repeat the search.
 - **Email deletion letters, reply triage, and encrypted lifecycle (issue
   #9, shipped 2026-12-14):**
   `packages/core/src/email/` (`jurisdictions.ts`, `letter-generator.ts`,
