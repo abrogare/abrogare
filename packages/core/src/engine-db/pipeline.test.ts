@@ -693,78 +693,78 @@ describe("Spec 032: the worker sends each letter once", () => {
   it("Spec 032 AC-2: claims the letter before it reads the vault", async () => {
     let claimedAtLoad: OpenEmailSend | undefined;
     const household = makeHousehold();
-    const test = setup({
+    const worker = setup({
       getHousehold: async () => {
-        claimedAtLoad = test.openSend();
+        claimedAtLoad = worker.openSend();
         return household;
       },
     });
-    const id = test.queue("email_opt_out");
-    await test.run();
+    const id = worker.queue("email_opt_out");
+    await worker.run();
     expect(claimedAtLoad).toMatchObject({ id, status: "claimed" });
-    expect(test.emailed).toEqual(["initial"]);
-    expect(test.openSend()).toBeUndefined();
+    expect(worker.emailed).toEqual(["initial"]);
+    expect(worker.openSend()).toBeUndefined();
   });
 
   it("Spec 032 AC-2: waits for another sender, and then finds nothing left to send", async () => {
-    const test = setup();
-    const manual = { id: "manual-1", ...test.target };
-    test.db.openEmailSend({ ...manual, now: NOW });
-    const id = test.queue("email_opt_out");
-    await test.run();
-    expect(test.job(id)).toMatchObject({ status: "queued", lastErrorCode: "SEND_IN_PROGRESS" });
-    expect(test.openSend()?.id).toBe("manual-1");
+    const worker = setup();
+    const manual = { id: "manual-1", ...worker.target };
+    worker.db.openEmailSend({ ...manual, now: NOW });
+    const id = worker.queue("email_opt_out");
+    await worker.run();
+    expect(worker.job(id)).toMatchObject({ status: "queued", lastErrorCode: "SEND_IN_PROGRESS" });
+    expect(worker.openSend()?.id).toBe("manual-1");
 
-    test.db.startEmailSend(manual.id, letter(), NOW);
-    test.db.markEmailSendAccepted(manual.id, letter());
-    test.db.finishEmailSend(manual, { requestSaved: true, now: NOW });
-    await test.run(after(6));
-    expect(test.job(id)).toMatchObject({ status: "failed", lastErrorCode: "NO_CONFIRMED_LISTING" });
-    expect(test.emailed).toEqual([]);
+    worker.db.startEmailSend(manual.id, letter(), NOW);
+    worker.db.markEmailSendAccepted(manual.id, letter());
+    worker.db.finishEmailSend(manual, { requestSaved: true, now: NOW });
+    await worker.run(after(6));
+    expect(worker.job(id)).toMatchObject({ status: "failed", lastErrorCode: "NO_CONFIRMED_LISTING" });
+    expect(worker.emailed).toEqual([]);
     // The failed job must not keep the broker blocked.
-    expect(test.openSend(after(6))).toBeUndefined();
+    expect(worker.openSend(after(6))).toBeUndefined();
   });
 
   it("Spec 032 AC-2: a letter to another broker or for another member does not make it wait", async () => {
-    const test = setup();
-    test.db.openEmailSend({ id: "other-1", personId: test.person.id, brokerId: "spokeo", now: NOW });
-    test.db.openEmailSend({ id: "other-2", personId: "person-pipeline-02", brokerId: BROKER, now: NOW });
-    test.queue("email_opt_out");
-    await test.run();
-    expect(test.emailed).toEqual(["initial"]);
+    const worker = setup();
+    worker.db.openEmailSend({ id: "other-1", personId: worker.person.id, brokerId: "spokeo", now: NOW });
+    worker.db.openEmailSend({ id: "other-2", personId: "person-pipeline-02", brokerId: BROKER, now: NOW });
+    worker.queue("email_opt_out");
+    await worker.run();
+    expect(worker.emailed).toEqual(["initial"]);
   });
 
   it("Spec 032 AC-7: a job never repeats a letter that may have been sent", async () => {
-    const test = setup();
-    const id = test.queue("email_opt_out");
-    test.db.openEmailSend({ id, ...test.target, now: NOW });
-    test.db.startEmailSend(id, letter(), NOW);
+    const worker = setup();
+    const id = worker.queue("email_opt_out");
+    worker.db.openEmailSend({ id, ...worker.target, now: NOW });
+    worker.db.startEmailSend(id, letter(), NOW);
     // Its process stopped before the mail server answered.
-    await test.run(after(6));
-    expect(test.job(id)).toMatchObject({ status: "failed", lastErrorCode: "SEND_UNCONFIRMED" });
-    expect(test.emailed).toEqual([]);
-    expect(test.openSend(after(6))).toMatchObject({ id, status: "unconfirmed" });
+    await worker.run(after(6));
+    expect(worker.job(id)).toMatchObject({ status: "failed", lastErrorCode: "SEND_UNCONFIRMED" });
+    expect(worker.emailed).toEqual([]);
+    expect(worker.openSend(after(6))).toMatchObject({ id, status: "unconfirmed" });
   });
 
   it("Spec 032 AC-7: a restarted job saves its accepted letter instead of sending it again", async () => {
     const settled: string[] = [];
-    const test = setup({
+    const worker = setup({
       settleEmailSend: async (send) => {
         settled.push(send.id);
-        test.db.finishEmailSend(send, { requestSaved: true, now: NOW });
+        worker.db.finishEmailSend(send, { requestSaved: true, now: NOW });
       },
     });
-    const id = test.queue("email_opt_out");
-    test.db.openEmailSend({ id, ...test.target, now: NOW });
-    test.db.startEmailSend(id, letter(), NOW);
-    test.db.markEmailSendAccepted(id, letter());
+    const id = worker.queue("email_opt_out");
+    worker.db.openEmailSend({ id, ...worker.target, now: NOW });
+    worker.db.startEmailSend(id, letter(), NOW);
+    worker.db.markEmailSendAccepted(id, letter());
 
-    await test.run();
-    expect(test.job(id)).toMatchObject({ status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
+    await worker.run();
+    expect(worker.job(id)).toMatchObject({ status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
     expect(settled).toEqual([id]);
-    expect(test.emailed).toEqual([]);
+    expect(worker.emailed).toEqual([]);
     // The check for whether the listing is gone is still planned.
-    expect(test.db.listJobs({ personId: test.person.id, status: "queued" }).map((job) => job.jobType)).toEqual([
+    expect(worker.db.listJobs({ personId: worker.person.id, status: "queued" }).map((job) => job.jobType)).toEqual([
       "verify_removal",
     ]);
   });
@@ -777,45 +777,45 @@ describe("Spec 032: the worker sends each letter once", () => {
   ] as Array<[string, BrokerEmailRequest | undefined]>)(
     "Spec 032 AC-5: drops a queued follow-up whose request was %s",
     async (_change, changed) => {
-      const test = setup();
-      setRequest(test.person, BROKER, makeRequest());
-      const id = test.queue("email_follow_up", {
+      const worker = setup();
+      setRequest(worker.person, BROKER, makeRequest());
+      const id = worker.queue("email_follow_up", {
         kind: "final_notice",
         requestVersion: emailRequestVersion(makeRequest()),
       });
-      setRequest(test.person, BROKER, changed);
-      await test.run();
-      expect(test.job(id)).toMatchObject({ status: "completed", resultSummaryCode: "FOLLOW_UP_OUTDATED" });
-      expect(test.emailed).toEqual([]);
-      expect(test.openSend()).toBeUndefined();
+      setRequest(worker.person, BROKER, changed);
+      await worker.run();
+      expect(worker.job(id)).toMatchObject({ status: "completed", resultSummaryCode: "FOLLOW_UP_OUTDATED" });
+      expect(worker.emailed).toEqual([]);
+      expect(worker.openSend()).toBeUndefined();
     },
   );
 
   it("Spec 032 AC-5: drops a follow-up that an older version queued", async () => {
-    const test = setup();
-    setRequest(test.person, BROKER, makeRequest());
-    const id = test.queue("email_follow_up", { kind: "final_notice" });
-    await test.run();
-    expect(test.job(id)).toMatchObject({ status: "completed", resultSummaryCode: "FOLLOW_UP_OUTDATED" });
-    expect(test.emailed).toEqual([]);
+    const worker = setup();
+    setRequest(worker.person, BROKER, makeRequest());
+    const id = worker.queue("email_follow_up", { kind: "final_notice" });
+    await worker.run();
+    expect(worker.job(id)).toMatchObject({ status: "completed", resultSummaryCode: "FOLLOW_UP_OUTDATED" });
+    expect(worker.emailed).toEqual([]);
   });
 
   describe("sweep", () => {
     const sweepAt = new Date("2026-12-21T12:00:00.000Z");
     function setupSweep(slaDueAt: string, request: BrokerEmailRequest | undefined) {
-      const test = setup();
-      setRequest(test.person, BROKER, request);
-      test.db.transitionBrokerStage(test.person.id, BROKER, {
+      const worker = setup();
+      setRequest(worker.person, BROKER, request);
+      worker.db.transitionBrokerStage(worker.person.id, BROKER, {
         stage: "awaiting_broker_response",
         optOutChannel: "email",
         slaDueAt,
         at: "2026-12-05T00:00:00.000Z",
       });
       const followUps = () =>
-        evaluateSlaAndVerificationJobs(test.db, test.household, { now: sweepAt, approvalPolicy: "auto" }).enqueued.filter(
+        evaluateSlaAndVerificationJobs(worker.db, worker.household, { now: sweepAt, approvalPolicy: "auto" }).enqueued.filter(
           (job) => job.jobType === "email_follow_up",
         );
-      return { ...test, followUps };
+      return { ...worker, followUps };
     }
     const OVERDUE = "2026-12-18T00:00:00.000Z";
     const NOT_DUE = "2027-01-20T00:00:00.000Z";
@@ -853,10 +853,10 @@ describe("Spec 032: the worker sends each letter once", () => {
     );
 
     it("Spec 032 AC-5: a reminder for an old request does not replace the one for the new request", () => {
-      const test = setupSweep(NOT_DUE, makeRequest({ ref: "req-66666666" }));
+      const worker = setupSweep(NOT_DUE, makeRequest({ ref: "req-66666666" }));
       const reminder = (referenceId: string) =>
-        test.db.recordEmailMessage({
-          ...test.target,
+        worker.db.recordEmailMessage({
+          ...worker.target,
           direction: "outbound",
           kind: "follow_up",
           referenceId,
@@ -866,9 +866,9 @@ describe("Spec 032: the worker sends each letter once", () => {
           createdAt: SENT_AT,
         });
       reminder("req-11111111");
-      expect(test.followUps()).toHaveLength(1);
+      expect(worker.followUps()).toHaveLength(1);
       reminder("req-66666666");
-      expect(test.followUps()).toEqual([]);
+      expect(worker.followUps()).toEqual([]);
     });
   });
 });
