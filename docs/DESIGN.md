@@ -366,7 +366,7 @@ headers, and CIS/DISA STIG container hardening.
   broker, and both the web app and the worker must claim it first. The row moves from
   `claimed` to `sending` to `accepted`, and is deleted once the letter is saved to the
   vault and to `email_messages`. If the save fails, the next preview, send, status
-  change, or job saves the letter without sending it again. If the mail server gives
+  change, or job tries to save the letter again without sending it. If the mail server gives
   no clear answer, the row becomes `unconfirmed`: jobs stop, and only a user who has
   seen the warning can send again. A preview (`previewId`) and a queued follow-up
   (`requestVersion`) are both tied to the request they were made for, so an outdated
