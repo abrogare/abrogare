@@ -449,11 +449,20 @@ function isSameRequest(a: BrokerEmailRequest | undefined, b: BrokerEmailRequest 
 }
 
 /**
+ * Whether at most the result of opening its confirmation link changed. That keeps
+ * `lastUpdatedAt`, but a letter, a reply, or a status change by the user does not.
+ */
+function isSameExceptLink(a: BrokerEmailRequest | undefined, b: BrokerEmailRequest | undefined): boolean {
+  return a?.ref === b?.ref && a?.messageId === b?.messageId && a?.lastUpdatedAt === b?.lastUpdatedAt;
+}
+
+/**
  * Saves a letter that was sent. Sending takes a while, so if the request changed
  * in the meantime, the newer status is kept and only the Message-ID is added.
  * `lastUpdatedAt` then stays the same, because device sync uses it to pick the
  * newer copy. If the request was replaced or removed, or a later letter was sent
- * and saved first, nothing is saved.
+ * and saved first, nothing is saved. A letter that starts a new request still
+ * replaces the old one if only the old confirmation link was opened.
  *
  * Returns true if the vault now has the letter's status. Saving the same letter
  * again changes nothing. Run this inside the lock that guards the vault.
@@ -473,7 +482,8 @@ export async function saveSentLetter(
   if (current && current.messageId === request.messageId) {
     return emailRequestVersion(current) === emailRequestVersion(request);
   }
-  if (isSameRequest(current, basedOn)) {
+  const startsNewRequest = request.ref !== basedOn?.ref;
+  if (isSameRequest(current, basedOn) || (startsNewRequest && isSameExceptLink(current, basedOn))) {
     await store.save(withBrokerEmailRequest(household, personId, brokerId, request));
     return true;
   }

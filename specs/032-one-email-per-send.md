@@ -109,7 +109,8 @@ pr: ""
 - **Request changed during the send:** same reference: only the new Message-ID is
   saved. Other reference, no request, or a later letter already saved: nothing is
   saved. The stage stays, and the sweep does not repeat a final notice that was
-  already sent for the same deadline.
+  already sent for the same deadline. A letter that starts a new request still replaces
+  the old one if only the old confirmation link was opened during the send.
 - **Request changed just before the hand-over:** the request is read again once the send
   is open. If it changed, nothing is sent.
 - **Sweep while a letter is being saved:** the changed request briefly looks as if it had

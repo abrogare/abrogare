@@ -943,6 +943,30 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       expect((await worker.storedRequest("whitepages"))?.messageId).toBe(worker.received[1]!.messageId);
     }, 20_000);
 
+    it("Spec 032 AC-1: a link opened during the send does not let the same preview send again", async () => {
+      const worker = await setup();
+      const store = new LocalEncryptedFileStore(storePath, PASSPHRASE);
+      const changeVault = async (change: Partial<BrokerEmailRequest>) => {
+        const vault = await store.load();
+        vault.people[0]!.brokerRunHistory.spokeo!.emailRequest = { ...openRequest, ...change };
+        await store.save(vault);
+      };
+      // The broker did not answer in time, so the next first letter starts a new request.
+      const expired = { dueAt: "2026-12-02T00:00:00.000Z" };
+      await changeVault(expired);
+      const { previewId } = await worker.preview();
+      worker.mail.isHeld = true;
+      const slow = worker.send(previewId);
+      await waitForLetters(worker, 1);
+      await changeVault({ ...expired, confirmationLinkStatus: "failed" });
+      worker.release();
+      expect((await slow).status).toBe(200);
+
+      expect((await worker.storedRequest())?.messageId).toBe(worker.received[0]!.messageId);
+      expect((await worker.send(previewId)).status).toBe(409);
+      expect(worker.received).toHaveLength(1);
+    }, 20_000);
+
     it("Spec 032 AC-3: a letter sent by the user is saved later if the vault was locked meanwhile", async () => {
       const worker = await setup();
       const { previewId } = await worker.preview();

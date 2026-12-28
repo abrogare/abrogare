@@ -390,6 +390,32 @@ describe("Spec 032 saveSentLetter", () => {
   );
 
   it.each([
+    { result: "failed", newer: { confirmationLinkStatus: "failed" } },
+    { result: "confirmed", newer: { state: "received", confirmationLinkStatus: "confirmed" } },
+  ] as Array<{ result: string; newer: Partial<BrokerEmailRequest> }>)(
+    "Spec 032 AC-6: a new request replaces the old one although its link was $result during the send",
+    async ({ newer }) => {
+      const expired: BrokerEmailRequest = { ...before, state: "click_link" };
+      const started: BrokerEmailRequest = { ...sent, ref: "req-cc33dd44", state: "sent" };
+      const store = storeWith({ ...expired, ...newer });
+      expect(await saveSentLetter(store, personId, "spokeo", { request: started, basedOn: expired })).toBe(true);
+      expect(await requestIn(store)).toEqual(started);
+    },
+  );
+
+  it("Spec 032 AC-6: a new request does not replace an old one that was answered during the send", async () => {
+    const answered: BrokerEmailRequest = {
+      ...before,
+      state: "done_claimed",
+      lastUpdatedAt: "2026-12-27T11:59:59.000Z",
+    };
+    const started: BrokerEmailRequest = { ...sent, ref: "req-cc33dd44", state: "sent" };
+    const store = storeWith(answered);
+    expect(await saveSentLetter(store, personId, "spokeo", { request: started, basedOn: before })).toBe(false);
+    expect(await requestIn(store)).toEqual(answered);
+  });
+
+  it.each([
     { now: "another request", current: { ...before, ref: "req-cc33dd44" } },
     { now: "no request", current: undefined },
   ])("Spec 032 AC-6: saves nothing when there is $now", async ({ current }) => {
