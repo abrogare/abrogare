@@ -1,0 +1,117 @@
+---
+id: "032"
+title: "Send each broker letter at most once"
+status: approved # draft | approved | implemented | superseded
+lane: full
+created: "2026-12-27"
+updated: "2026-12-27"
+pr: ""
+---
+
+# Bug Spec 032: Send Each Broker Letter at Most Once
+
+> Issues #169, #171, and #174. Lane 2: `packages/core` and `apps/web`, a new
+> persisted table, and email that cannot be taken back once it is sent.
+
+## Problem & Outcome
+
+- **Problem:** A broker can get the same letter twice. A confirmation stays valid
+  after it is used (#171). A manual send and a background send for the same
+  member and broker can run together (#174). A queued follow-up can go out after
+  its request was answered or replaced, and then overwrite the newer status
+  (#169).
+- **Outcome:** One confirmation, or one queued job, sends at most one email. Only
+  one send per member and broker is open at a time. An outdated follow-up is
+  dropped, and a newer status is never overwritten. If the mail server gives no
+  clear answer, only a warned user can send again.
+
+## Reproduction & Root Cause
+
+- **Reproduction (synthetic vault, fake mail server):**
+  - Post the same `email-send` body twice: two emails.
+  - Hold a background send open and send by hand for the same broker: two emails.
+  - Queue a follow-up, mark the request resolved, then run the job: the email
+    goes out and the request is open again.
+- **Root cause (class of bug):** nothing marks a send as started, and nothing
+  rechecks the request after the wait. `referenceId` names the email thread, not
+  one send. The worker takes the vault write lock only to save, and saves back
+  the request it read before sending. A follow-up job stores only its kind.
+- **Also found:** the sweep treats a reminder sent for an old request as a
+  reminder for the request that replaced it, so the new one gets none.
+- **Why existing tests missed it:** the fake mail server always answers at once,
+  and no test sends twice, overlaps two senders, or changes a request while a job
+  waits.
+
+## Non-Goals
+
+- Two devices that send for the same vault before they sync.
+- Copies of sent letters in the mailbox, or looking there after an unclear send.
+- Letters sent by hand through `mailto:` or Copy.
+- Counting unconfirmed sends toward the daily limit.
+
+## Invariants Checked
+
+- [ ] Privacy-minimization gate and fail-closed defaults preserved. If the open
+      send cannot be recorded, nothing is sent.
+- [ ] Zero real PII or secrets in repo, logs, error URLs, or CLI argv. The open
+      send is encrypted like `email_messages`, and is deleted once it is saved.
+- [ ] Layering and auth/TLS/Origin boundaries preserved
+
+## Acceptance Criteria
+
+- **AC-1:** One `previewId` SHALL send at most one email, including when two
+  requests arrive together. IF `previewId` is missing or outdated, THEN THE
+  SYSTEM SHALL send nothing. (#171)
+- **AC-2:** WHILE a send is open for a member and broker, THE SYSTEM SHALL refuse
+  or postpone another send for them. It SHALL NOT refuse or postpone a send for
+  another member or broker. (#174)
+- **AC-3:** IF the mail server accepted the letter but the vault save failed,
+  THEN THE SYSTEM SHALL save it later without sending again. (#171)
+- **AC-4:** IF the mail server clearly refused the letter, THEN the same preview
+  SHALL work again. IF there was no clear answer, THEN the next preview SHALL
+  warn before a resend.
+- **AC-5:** THE SYSTEM SHALL NOT send a queued follow-up if its request was
+  replaced, resolved, or otherwise changed after it was queued. (#169)
+- **AC-6:** IF the request changes during a send, THEN THE SYSTEM SHALL keep the
+  newer status. (#169)
+- **AC-7:** A restarted or retried job SHALL NOT send a letter that was already
+  accepted, and SHALL NOT resend one that is unconfirmed.
+- **AC-8:** "Mark as Sent" SHALL close an unconfirmed send. IF the send is still
+  running, THEN THE SYSTEM SHALL refuse it.
+
+## Boundaries & Failure Modes
+
+| Open send | Meaning | Another send |
+| --- | --- | --- |
+| `claimed` | Preparing the letter, nothing sent | Refused. Ignored after 5 minutes |
+| `sending` | Handed to the mail server | Refused. Unconfirmed after 5 minutes, which covers a crash |
+| `accepted` | Server said yes, vault not saved yet | Saved first, without sending |
+| `unconfirmed` | No clear answer | Only a warned user can send again |
+
+- **Clear refusal:** any 4xx or 5xx answer, or a failure before the letter was
+  handed over. Nothing was sent.
+- **No clear answer:** the connection was lost after the letter was handed over,
+  or the error is unknown.
+- **Request changed during the send:** same reference: only the new Message-ID is
+  saved. Other reference, or no request: nothing is saved. The stage stays.
+- **Upgrade:** follow-ups queued by an older version carry no request version.
+  They are dropped, and the next sweep queues them again if still due.
+
+## Open Questions
+
+None.
+
+## Verification
+
+| Criterion | Test File | Independent / Live Oracle |
+| --- | --- | --- |
+| AC-1 | `apps/web/src/email-transport-routes.test.ts` | Count of letters the fake mail server received |
+| AC-2 | `apps/web/src/pipeline-routes.test.ts` | Slow fake mail server, both orders, plus a second broker |
+| AC-2 | `packages/core/src/engine-db/engine-db.test.ts` | Two connections to one real database file |
+| AC-3 | `apps/web/src/tracked-email-send.test.ts` | Vault save that fails once |
+| AC-4 | `packages/core/src/email/smtp-transport.test.ts` | Loopback TLS server that refuses or drops the letter |
+| AC-4 | `apps/web/src/email-transport-routes.test.ts` | Count of letters, and the warning in the next preview |
+| AC-5 | `apps/web/src/pipeline-routes.test.ts` | Request changed between queueing and running |
+| AC-6 | `packages/core/src/people/person-commands.test.ts` | Vault reloaded after the save |
+| AC-7 | `apps/web/src/pipeline-routes.test.ts` | Job run again after acceptance and after a lost answer |
+| AC-8 | `apps/web/src/email-transport-routes.test.ts` | Status action while the fake mail server is held, and after |
