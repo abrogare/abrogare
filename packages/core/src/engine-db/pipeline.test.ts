@@ -891,6 +891,21 @@ describe("Spec 032: the worker sends each letter once", () => {
     });
 
     it.each([
+      ["final_notice", OVERDUE],
+      ["follow_up_1", NOT_DUE],
+    ])("Spec 032 AC-5: a %s from an older version is queued again if it is still due", async (kind, slaDueAt) => {
+      const worker = setupSweep(slaDueAt, makeRequest());
+      const old = worker.queue("email_follow_up", { kind });
+      await worker.run(sweepAt);
+      expect(worker.job(old)?.resultSummaryCode).toBe("FOLLOW_UP_OUTDATED");
+      expect(worker.emailed).toEqual([]);
+
+      expect(worker.followUps()).toMatchObject([{ deduplicated: false }]);
+      await worker.run(sweepAt);
+      expect(worker.emailed).toEqual([kind]);
+    });
+
+    it.each([
       ["was resolved", makeRequest({ state: "done_claimed" })],
       ["was never on record", makeRequest({ state: "no_record" })],
       ["does not exist", undefined],
