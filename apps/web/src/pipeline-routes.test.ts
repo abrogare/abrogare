@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  DurableJobRunner,
   EngineDatabase,
   engineDbPathForStore,
   ensureHouseholdEngineDbKey,
@@ -839,13 +840,13 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         storedRequest: async (brokerId = "spokeo") =>
           (await store.load()).people[0]?.brokerRunHistory[brokerId]?.emailRequest,
         /** Reads or changes the engine database over a second connection, as another process would. */
-        withDb: async <T>(use: (db: EngineDatabase) => T): Promise<T> => {
+        withDb: async <T>(use: (db: EngineDatabase) => T | Promise<T>): Promise<T> => {
           const db = new EngineDatabase(
             engineDbPathForStore({ storePath }),
             ensureHouseholdEngineDbKey(await store.load()),
           );
           try {
-            return use(db);
+            return await use(db);
           } finally {
             db.close();
           }
@@ -860,7 +861,6 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       vi.waitFor(async () => expect(await jobOf(worker, id)).toMatchObject(expected), { timeout: 8000, interval: 100 });
     const waitForLetters = (worker: Setup, count: number) =>
       vi.waitFor(() => expect(worker.received).toHaveLength(count), { timeout: 8000, interval: 50 });
-    const settle = () => new Promise((resolve) => setTimeout(resolve, 700));
 
     const OTHER_PERSON_ID = "55555555-5555-4555-8555-555555555555";
     it.each([
@@ -928,13 +928,22 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         renameSync(storePath, `${storePath}.aside`);
         mkdirSync(storePath);
       };
-      const id = await worker.queue("email_opt_out");
-      await waitForLetters(worker, 1);
-      await settle();
+      // The database is opened first, because the vault that holds its key is unreadable for a while.
+      const id = await worker.withDb(async (db) => {
+        const jobId = await worker.queue("email_opt_out");
+        await vi.waitFor(
+          () =>
+            expect(db.listJobs({ personId: PERSON_ID, limit: 100 }).find((job) => job.id === jobId)).toMatchObject({
+              status: "queued",
+              lastErrorCode: "SENT_LETTER_NOT_SAVED",
+            }),
+          { timeout: 8000, interval: 50 },
+        );
+        return jobId;
+      });
       worker.mail.answer = undefined;
       rmSync(storePath, { recursive: true });
       renameSync(`${storePath}.aside`, storePath);
-      expect(await jobOf(worker, id)).toMatchObject({ status: "queued", lastErrorCode: "SENT_LETTER_NOT_SAVED" });
       expect(await worker.storedRequest()).toBeUndefined();
 
       // Skips the wait before the next try.
@@ -981,12 +990,15 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         queueMicrotask(stopServer);
         return found;
       });
+      const runs = vi.spyOn(DurableJobRunner.prototype, "runNext");
       try {
         await worker.queue("email_opt_out");
         await vi.waitFor(() => expect(spy).toHaveBeenCalled(), { timeout: 8000, interval: 50 });
-        await settle();
+        // Once the run of this job has ended, no letter can follow.
+        await Promise.all(runs.mock.results.map((run) => run.value));
       } finally {
         spy.mockRestore();
+        runs.mockRestore();
       }
       expect(worker.received).toEqual([]);
       expect(await worker.storedRequest()).toBeUndefined();
