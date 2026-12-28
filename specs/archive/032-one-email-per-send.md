@@ -1,7 +1,7 @@
 ---
 id: "032"
 title: "Send each broker letter at most once"
-status: approved # draft | approved | implemented | superseded
+status: implemented # draft | approved | implemented | superseded
 lane: full
 created: "2026-12-27"
 updated: "2026-12-28"
@@ -54,11 +54,11 @@ pr: ""
 
 ## Invariants Checked
 
-- [ ] Privacy-minimization gate and fail-closed defaults preserved. If the open
+- [x] Privacy-minimization gate and fail-closed defaults preserved. If the open
       send cannot be recorded, nothing is sent.
-- [ ] Zero real PII or secrets in repo, logs, error URLs, or CLI argv. The open
+- [x] Zero real PII or secrets in repo, logs, error URLs, or CLI argv. The open
       send is encrypted like `email_messages`, and is deleted once it is saved.
-- [ ] Layering and auth/TLS/Origin boundaries preserved
+- [x] Layering and auth/TLS/Origin boundaries preserved
 
 ## Acceptance Criteria
 
