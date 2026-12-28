@@ -1487,6 +1487,34 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         expect(worker.received).toHaveLength(1);
       }, 20_000);
 
+      it("Spec 033 AC-4: a letter sent during a slow search for the last one stays unconfirmed", async () => {
+        const worker = await sendWithoutAnswer();
+        let endSearch = () => undefined as void;
+        worker.sentFolder.duringSearch = () =>
+          new Promise<void>((resolve) => {
+            endSearch = resolve;
+          });
+        const check = worker.beforeMcpReplyCheck();
+        await vi.waitFor(() => expect(worker.sentFolder.searches).toHaveLength(1));
+        worker.sentFolder.duringSearch = undefined;
+
+        const { previewId } = await worker.preview();
+        worker.mail.answer = () => {
+          throw new SmtpTransportError("The connection was lost.", { mayHaveSent: true });
+        };
+        expect((await worker.send(previewId)).ok).toBe(false);
+        expect(worker.received).toHaveLength(2);
+        const second = await openSendOf(worker);
+        expect(second?.letter?.message.messageId).toBe(worker.received[1]!.messageId);
+
+        worker.sentFolder.letters.push(worker.received[0]!);
+        endSearch();
+        await check;
+        expect(await openSendOf(worker)).toEqual(second);
+        expect(await worker.storedRequest()).toBeUndefined();
+        expect(await recordedLetters(worker)).toEqual([]);
+      }, 20_000);
+
       it("Spec 033 AC-4: a found letter that cannot be saved stays unconfirmed until the next search", async () => {
         const worker = await sendWithoutAnswer({ isInSent: true });
         const save = vi.spyOn(LocalEncryptedFileStore.prototype, "save").mockRejectedValue(new Error("disk full"));

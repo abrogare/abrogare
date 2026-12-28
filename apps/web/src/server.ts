@@ -967,9 +967,9 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           ctx,
           await ctx.store.load(),
           async (db) => {
-            // The user may have settled this letter during the search, and a retry reuses the ID.
+            // The user may have settled this letter or sent another one during the search.
             const current = db.getOpenEmailSend(personId, brokerId, new Date(now()));
-            if (current?.status !== "unconfirmed" || current.letter?.message.messageId !== messageId) return false;
+            if (current?.letter?.message.messageId !== messageId) return false;
             return recordOpenSend(db, current, {
               saveLetter: (letter) => saveSentLetter(ctx.store, personId, brokerId, letter),
               queueCopy: false,
