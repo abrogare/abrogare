@@ -1,0 +1,137 @@
+import {
+  sendRemovalEmailViaTransport,
+  SmtpTransportError,
+  type BrokerEmailRequest,
+  type EmailSendLetter,
+  type EmailSendRef,
+  type EngineDatabase,
+  type OpenEmailSend,
+  type SendRemovalEmailInput,
+  type SendRemovalEmailOutput,
+} from "@abrogare/core";
+
+/** There was no clear answer, so only the user may decide to send the letter again. */
+export class EmailUnconfirmedError extends Error {
+  readonly errorCode = "SEND_UNCONFIRMED";
+  readonly retryable = false;
+
+  constructor(cause?: unknown) {
+    super("The mail server gave no clear answer, so the letter may have been sent.", { cause });
+    this.name = "EmailUnconfirmedError";
+  }
+}
+
+/** The letter is still stored as accepted, so `settleOpenSend` can save it later. */
+export class SentEmailNotSavedError extends Error {
+  readonly errorCode = "SENT_LETTER_NOT_SAVED";
+  readonly retryable = true;
+
+  constructor(cause: unknown) {
+    super("The letter was sent, but it could not be saved to the vault.", { cause });
+    this.name = "SentEmailNotSavedError";
+  }
+}
+
+/**
+ * Saves a sent letter to the vault. Returns false if a newer status was kept.
+ * It must hold the vault write lock and use `saveSentLetter`.
+ */
+export type SaveLetter = (letter: EmailSendLetter) => Promise<boolean>;
+
+export interface TrackedEmail {
+  /**
+   * A connection that stays open for the whole send. Locking the vault closes the
+   * shared one, and the mail server's answer would then be lost.
+   */
+  db: EngineDatabase;
+  /** The send, already opened with `openEmailSend`. */
+  send: EmailSendRef;
+  kind: EmailSendLetter["kind"];
+  /** The request as it was when the letter was written. */
+  basedOn?: BrokerEmailRequest;
+  email: Omit<SendRemovalEmailInput, "beforeSend">;
+  /** What to record for the letter. Called before the send and again with the final date. */
+  describe: (sent: { messageId: string; sentAt: string }) => Pick<EmailSendLetter, "request" | "stageUpdate">;
+  saveLetter: SaveLetter;
+}
+
+export interface TrackedEmailResult {
+  sent: SendRemovalEmailOutput;
+  letter: EmailSendLetter;
+  /** False if the request changed during the send, so its newer status was kept. */
+  requestSaved: boolean;
+}
+
+/**
+ * Sends one letter and records it. The letter is stored before it is handed to the
+ * mail server, so a crash or a failed save can never lead to a second email.
+ */
+export async function sendTrackedEmail(input: TrackedEmail): Promise<TrackedEmailResult> {
+  const { db, send, kind, basedOn, email, describe, saveLetter } = input;
+  const now = email.now ?? new Date();
+  const letterFor = (message: EmailSendLetter["message"], sentAt: string): EmailSendLetter => ({
+    kind,
+    message,
+    ...(basedOn ? { basedOn } : {}),
+    ...describe({ messageId: message.messageId, sentAt }),
+  });
+
+  let handedOver: EmailSendLetter["message"] | undefined;
+  let sent: SendRemovalEmailOutput;
+  try {
+    sent = await sendRemovalEmailViaTransport({
+      ...email,
+      now,
+      beforeSend: (message) => {
+        db.startEmailSend(send.id, letterFor(message, now.toISOString()), now);
+        handedOver = message;
+      },
+    });
+  } catch (err) {
+    const wasRefused = err instanceof SmtpTransportError && !err.mayHaveSent;
+    if (handedOver && !wasRefused) {
+      ignoreFailure(() => db.markEmailSendUnconfirmed(send.id));
+      throw new EmailUnconfirmedError(err);
+    }
+    ignoreFailure(() => db.cancelEmailSend(send.id));
+    throw err;
+  }
+
+  const letter = letterFor({ ...handedOver!, messageId: sent.messageId }, sent.sentAt);
+  ignoreFailure(() => db.markEmailSendAccepted(send.id, letter));
+  let requestSaved: boolean;
+  try {
+    requestSaved = await saveLetter(letter);
+  } catch (err) {
+    throw new SentEmailNotSavedError(err);
+  }
+  ignoreFailure(() => db.finishEmailSend(send, { requestSaved, now }));
+  return { sent, letter, requestSaved };
+}
+
+/**
+ * Records a letter that the mail server accepted but that was not recorded yet.
+ * Returns false, and changes nothing, for any other send.
+ */
+export async function settleOpenSend(
+  db: EngineDatabase,
+  send: OpenEmailSend,
+  saveLetter: SaveLetter,
+): Promise<boolean> {
+  if (send.status !== "accepted" || !send.letter) return false;
+  const requestSaved = await saveLetter(send.letter);
+  db.finishEmailSend(send, { requestSaved });
+  return true;
+}
+
+/**
+ * The open send stays in the database if one of these steps fails, and its time
+ * limit then makes it safe. The caller needs the result of the email itself.
+ */
+function ignoreFailure(step: () => unknown): void {
+  try {
+    step();
+  } catch {
+    // The next preview or job handles the send that is still open.
+  }
+}
