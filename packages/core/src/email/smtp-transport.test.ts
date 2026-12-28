@@ -267,6 +267,8 @@ describe("smtp-transport", () => {
       expect(error).toBeInstanceOf(SmtpTransportError);
       expect((error as SmtpTransportError).mayHaveSent).toBe(mayHaveSent);
       expect((error as SmtpTransportError).code).toBe(code);
+      // Without this, a failed connection would look like a letter that was dropped early.
+      expect(capture.commands).toContain("DATA");
       expect(capture.data.length > 0).toBe(letter !== "drop-before");
     },
   );
