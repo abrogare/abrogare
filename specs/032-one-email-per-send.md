@@ -93,7 +93,9 @@ pr: ""
 - **No clear answer:** the connection was lost after the letter was handed over,
   or the error is unknown.
 - **Request changed during the send:** same reference: only the new Message-ID is
-  saved. Other reference, or no request: nothing is saved. The stage stays.
+  saved. Other reference, no request, or a later letter already saved: nothing is
+  saved. The stage stays, and the sweep does not repeat a final notice that was
+  already sent for the same deadline.
 - **Vault locked or server stopped:** before the hand-over nothing is sent. After
   it, the answer is still recorded, and the vault is updated after the next unlock.
 - **Upgrade:** follow-ups queued by an older version carry no request version.

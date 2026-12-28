@@ -76,14 +76,14 @@ All `ABROGARE_*` variables also honor legacy `OPTOUTOS_*` aliases where document
 #### Sending a broker letter
 
 1. `email-draft` returns the letter and a `previewId`. It also returns `sendWarning` if the last letter to this broker may already have been sent, is still being sent, or was only saved now. Show it to the user before sending.
-2. `email-send` requires that `previewId`. Each one sends at most one email.
+2. `email-send` requires that `previewId`. Each one sends at most one email from this device. Two devices that share a vault can each send before they sync.
 
 | `email-send` answer | Meaning | What to do |
 |---|---|---|
 | `409` | The `previewId` is missing or outdated, or another letter to this broker is being sent. Nothing was sent | Request a new draft |
-| `502` | The mail server refused the letter. Nothing was sent | Send again with the same `previewId` |
+| `502` | The mail server refused the letter, or it could not be handed over. Nothing was sent | Read `error`, fix the cause, and send again with the same `previewId` |
 | `502` with `emailMayHaveSent: true` | The mail server gave no clear answer | Request a new draft and show its `sendWarning`. Do not send again without asking the user |
-| `500` with `emailSent: true` | The letter was sent but not saved to the vault. It is saved the next time a draft, a send, or a status change is requested | Do not send again |
+| `500` with `emailSent: true` | The letter was sent but not saved to the vault. Each later draft, send, or status change tries to save it again | Do not send again |
 
 For `email_follow_up` jobs, `POST /api/engine/jobs` records which version of the request the job is for and ignores any `requestVersion` from the caller. If the request changes before the job runs, the job sends nothing and ends with `FOLLOW_UP_OUTDATED`.
 
