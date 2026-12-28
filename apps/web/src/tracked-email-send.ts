@@ -10,12 +10,17 @@ import {
   type SendRemovalEmailOutput,
 } from "@abrogare/core";
 
-/** There was no clear answer, so only the user may decide to send the letter again. */
+/**
+ * There was no clear answer, so only the user may decide to send the letter again.
+ * A job may still try again if there is a mailbox: it then looks for the letter in Sent.
+ */
 export class EmailUnconfirmedError extends Error {
   readonly errorCode = "SEND_UNCONFIRMED";
-  readonly retryable = false;
 
-  constructor(cause?: unknown) {
+  constructor(
+    cause: unknown,
+    readonly retryable: boolean,
+  ) {
     super("The mail server gave no clear answer, so the letter may have been sent.", { cause });
     this.name = "EmailUnconfirmedError";
   }
@@ -95,7 +100,7 @@ export async function sendTrackedEmail(input: TrackedEmail): Promise<TrackedEmai
     const wasRefused = err instanceof SmtpTransportError && !err.mayHaveSent;
     if (handedOver && !wasRefused) {
       ignoreFailure(() => db.markEmailSendUnconfirmed(send.id));
-      throw new EmailUnconfirmedError(err);
+      throw new EmailUnconfirmedError(err, email.transport.imapConfigured);
     }
     // A refusal only counts for a letter that this send handed over itself.
     ignoreFailure(() => db.cancelEmailSend(send, { wasRefused: handedOver !== undefined }));

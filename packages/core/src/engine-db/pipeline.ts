@@ -664,6 +664,8 @@ export interface AutonomousJobDeps {
   ) => Promise<{ sentAt: string }>;
   /** Records a letter that the mail server accepted but that was not recorded yet. Sends nothing. */
   settleEmailSend: (send: OpenEmailSend) => Promise<void>;
+  /** Whether a mailbox is set up, so that an unconfirmed letter can be looked up again later. */
+  hasMailbox?: (household: Household) => boolean;
   /** Records an unconfirmed letter as sent if it is in the Sent folder. Returns whether it did. */
   recordIfInSentFolder?: (send: OpenEmailSend) => Promise<boolean>;
   /** Saves a sent letter in the Sent folder. `no_mailbox` means that no mailbox is set up any more. */
@@ -789,9 +791,16 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
       return { summaryCode: "EMAIL_ALREADY_SENT" };
     }
     if (opened.outcome === "blocked") {
-      throw opened.send.status === "unconfirmed"
-        ? makeNonRetryableError("SEND_UNCONFIRMED", "The last letter may have been sent. The user must decide.")
-        : makeRetryableError("SEND_IN_PROGRESS", "Another letter to this broker is being sent.");
+      if (opened.send.status !== "unconfirmed") {
+        throw makeRetryableError("SEND_IN_PROGRESS", "Another letter to this broker is being sent.");
+      }
+      // A job may only wait for its own letter: clearing the warning cancels that job, while a
+      // job that waits for another letter would then send without being asked.
+      const canLookAgain = opened.send.id === job.id && deps.hasMailbox?.(await deps.getHousehold());
+      throw (canLookAgain ? makeRetryableError : makeNonRetryableError)(
+        "SEND_UNCONFIRMED",
+        "The last letter may have been sent. The user must decide.",
+      );
     }
 
     const { claim } = opened;

@@ -1511,6 +1511,27 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         expect(worker.received).toHaveLength(1);
       }, 20_000);
 
+      it("Spec 033 AC-4: a job whose own letter got no answer ends once that letter is in Sent", async () => {
+        const worker = await setup({ hasMailbox: true });
+        worker.mail.answer = () => {
+          throw new SmtpTransportError("The connection was lost.", { mayHaveSent: true });
+        };
+        const id = await worker.queue("email_opt_out");
+        await waitForJob(worker, id, { status: "queued", lastErrorCode: "SEND_UNCONFIRMED" });
+        worker.mail.answer = undefined;
+        worker.sentFolder.letters.push(worker.received[0]!);
+
+        // Skips the wait for the next try.
+        await worker.withDb((db) => db.cancelJob(id) && db.retryJob(id));
+        await waitForJob(worker, id, { status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
+        expect(await worker.storedRequest()).toMatchObject({
+          state: "sent",
+          messageId: worker.received[0]!.messageId,
+        });
+        expect(await recordedLetters(worker)).toHaveLength(1);
+        expect(worker.received).toHaveLength(1);
+      }, 20_000);
+
       it("Spec 033 AC-4: nothing is looked up without a mailbox", async () => {
         const worker = await sendWithoutAnswer({ hasMailbox: false });
         expect((await worker.preview()).sendWarning).toContain("may have been sent");

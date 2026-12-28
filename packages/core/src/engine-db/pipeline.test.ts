@@ -845,6 +845,7 @@ describe("Spec 032: the worker sends each letter once", () => {
     function setupUnconfirmed(search: (db: EngineDatabase, send: OpenEmailSend) => boolean) {
       const searched: string[] = [];
       const worker = setup({
+        hasMailbox: () => true,
         recordIfInSentFolder: async (send) => {
           searched.push(send.id);
           return search(worker.db, send);
@@ -878,6 +879,35 @@ describe("Spec 032: the worker sends each letter once", () => {
       expect(worker.searched).toEqual(["by-the-user"]);
       expect(worker.job(id)).toMatchObject({ status: "failed", lastErrorCode: "SEND_UNCONFIRMED" });
       expect(worker.openSend()).toMatchObject({ id: "by-the-user", status: "unconfirmed" });
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-4: looks again later for its own letter, and ends once that is in Sent", async () => {
+      let isInSent = false;
+      const worker = setupUnconfirmed((db, send) => isInSent && record(db, send));
+      const id = worker.queue("email_opt_out");
+      worker.leaveUnconfirmed(id);
+      await worker.run();
+      expect(worker.job(id)).toMatchObject({ status: "queued", lastErrorCode: "SEND_UNCONFIRMED" });
+
+      isInSent = true;
+      await worker.run(new Date(worker.job(id)!.runAfter));
+      expect(worker.searched).toEqual([id, id]);
+      expect(worker.job(id)).toMatchObject({ status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-4: sends nothing if the user clears the warning before the next look", async () => {
+      const worker = setupUnconfirmed(() => false);
+      const id = worker.queue("email_opt_out");
+      worker.leaveUnconfirmed(id);
+      await worker.run();
+      const nextLook = new Date(worker.job(id)!.runAfter);
+      expect(worker.job(id)?.status).toBe("queued");
+
+      expect(worker.db.dismissEmailSend(worker.openSend()!, NOW)).toBe(true);
+      await worker.run(nextLook);
+      expect(worker.job(id)?.status).toBe("cancelled");
       expect(worker.emailed).toEqual([]);
     });
 

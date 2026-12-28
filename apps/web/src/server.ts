@@ -1296,6 +1296,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             throw new SentEmailNotSavedError(err);
           }
         },
+        hasMailbox,
         recordIfInSentFolder: (send) => recordIfInSentFolder(ctx, send),
         saveSentCopy: async (message) => {
           const { imap } = resolveEmailTransportRuntimeConfig((await ctx.store.load()).settings, process.env);
