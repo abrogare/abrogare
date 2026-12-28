@@ -9,6 +9,7 @@ import {
 } from "../people/settings.js";
 import { draftRemovalEmail } from "./letter-generator.js";
 import {
+  countSmtpEmailsSentLast24h,
   EmailRateLimitError,
   sendRemovalEmailViaTransport,
   syncBrokerRepliesViaImap,
@@ -196,6 +197,40 @@ describe("email-service", () => {
         sendFn: vi.fn(),
       }),
     ).rejects.toThrow(EmailRateLimitError);
+  });
+
+  it("Spec 032 AC-9: counts each letter of the last day once, also two to the same broker", () => {
+    const now = new Date("2026-12-15T12:00:00.000Z");
+    const sentAt = "2026-12-15T11:59:00.000Z";
+    const request: BrokerEmailRequest = {
+      ref: "req-a1b2c3d4",
+      state: "sent",
+      sentAt,
+      dueAt: "2027-01-29T11:59:00.000Z",
+      refusalCount: 0,
+      lastUpdatedAt: sentAt,
+      transport: "smtp",
+      messageId: "<saved@example.com>",
+    };
+    const person = SAMPLE_HOUSEHOLD.people[0]!;
+    const household = {
+      ...SAMPLE_HOUSEHOLD,
+      people: [
+        {
+          ...person,
+          brokerRunHistory: { spokeo: { lastRunAt: sentAt, lastStatus: "submitted" as const, emailRequest: request } },
+        },
+      ],
+    };
+    const count = (...letters: Array<{ messageId: string; sentAt: string }>) =>
+      countSmtpEmailsSentLast24h(household, now.getTime(), letters);
+
+    expect(count()).toBe(1);
+    expect(count({ messageId: "<saved@example.com>", sentAt })).toBe(1);
+    expect(count({ messageId: "<other@example.com>", sentAt })).toBe(2);
+    // The vault keeps only the last letter to a broker, so an earlier one must count as well.
+    expect(count({ messageId: "<first@example.com>", sentAt }, { messageId: "<saved@example.com>", sentAt })).toBe(2);
+    expect(count({ messageId: "<old@example.com>", sentAt: "2026-12-14T11:59:00.000Z" })).toBe(1);
   });
 
   it("classifies unseen IMAP broker replies and deduplicates repeated polls", async () => {

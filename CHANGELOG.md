@@ -2,6 +2,18 @@
 
 All notable releases of **Abrogare** are documented in this ledger.
 
+## [Unreleased]
+
+### Changed
+- **API:** `POST /api/people/:id/brokers/:brokerId/email-send` now requires the `previewId` returned by `email-draft`. Without a current one it answers `409` and sends nothing.
+
+### Fixed
+- One confirmation or queued job sends at most one email to a broker, also when a manual and a background send overlap (#171, #174).
+- A queued follow-up is dropped if its request was answered, resolved, or replaced, and a send no longer overwrites a newer status (#169). Follow-ups that an older version queued are not sent. If their request is still open, they show as failed in the queue, and reminders that are still due are queued again.
+- If the mail server gives no clear answer, Abrogare says that the letter may have been sent and asks before sending it again.
+- The daily limit counts every letter that Abrogare sent in the last 24 hours, including ones still being sent and several to the same broker. A queued letter that hits the limit is tried again later instead of failing at once.
+- A reminder sent for an old request no longer blocks the reminder for the request that replaced it.
+
 ## Abrogare v0.2.1 (2026-12-22)
 
 > *Privacy as a Right.* — Local-first, zero-knowledge personal data-broker removal (`AGPL-3.0`).

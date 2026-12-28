@@ -8,6 +8,7 @@ import {
   type MatchScoreResult,
   type SearchCandidate,
 } from "../brokers/matching.js";
+import { MAX_SMTP_SEND_MS } from "../email/smtp-transport.js";
 import { personToPiiProfile } from "../people/person-commands.js";
 import type { Household, PersonRecord } from "../people/types.js";
 import {
@@ -21,10 +22,15 @@ import type {
   BrokerEventType,
   BrokerLifecycleRecord,
   BrokerLifecycleStage,
+  BrokerStageUpdate,
   BrokerTimeline,
   EmailDirection,
   EmailMessageKind,
   EmailMessageRecord,
+  EmailSendClaim,
+  EmailSendLetter,
+  EmailSendRef,
+  EmailSendStatus,
   EngineJobRecord,
   EngineJobStatus,
   EngineJobSummary,
@@ -33,12 +39,19 @@ import type {
   EnqueueJobResult,
   ObservedListingRecord,
   ObservedListingStatus,
+  OpenEmailSend,
+  OpenEmailSendInput,
+  OpenEmailSendResult,
   OptOutChannel,
   QueueStats,
   RecordEmailMessageInput,
 } from "./types.js";
 
 const DAY_MS = 86_400_000;
+/** A send ends itself after `MAX_SMTP_SEND_MS`. This much later, whoever opened it is gone. */
+const EMAIL_SEND_TIMEOUT_MS = MAX_SMTP_SEND_MS + 3 * 60_000;
+/** Marks a job whose unconfirmed letter the user already dealt with. It must never run again. */
+const SEND_SUPERSEDED = "SEND_SUPERSEDED";
 
 interface StoredListingPayload {
   candidate: SearchCandidate;
@@ -56,6 +69,28 @@ interface StoredEmailPayload {
   sender?: string;
   messageId?: string;
   confirmationUrl?: string;
+}
+
+interface StoredEmailSend {
+  /** Missing while the send is only claimed. */
+  letter?: EmailSendLetter;
+  /** The unconfirmed send that this one repeats. It counts again if this one is not sent. */
+  replaced?: ReplacedEmailSend;
+}
+
+interface ReplacedEmailSend {
+  id: string;
+  startedAt: string;
+  letter: EmailSendLetter;
+}
+
+interface EmailSendRow {
+  id: string;
+  person_id: string;
+  broker_id: string;
+  status: EmailSendStatus;
+  started_at: string;
+  encrypted_payload: Uint8Array | null;
 }
 
 function clampScore(score: number): number {
@@ -155,6 +190,16 @@ CREATE TABLE IF NOT EXISTS email_messages (
 
 CREATE INDEX IF NOT EXISTS idx_email_messages_timeline
   ON email_messages (person_id, broker_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS open_email_sends (
+  id TEXT PRIMARY KEY,
+  person_id TEXT NOT NULL,
+  broker_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  encrypted_payload BLOB,
+  UNIQUE (person_id, broker_id)
+);
 
 CREATE TABLE IF NOT EXISTS jobs (
   id TEXT PRIMARY KEY,
@@ -854,25 +899,32 @@ export class EngineDatabase {
   }
 
   /**
-   * Marks all active listings for a broker as `removed` when an opt-out is
-   * submitted or verified gone, preserving full historical records in SQLite.
+   * Marks active listings for a broker as `removed` when an opt-out is submitted or
+   * verified gone, preserving full historical records in SQLite. Marks all of them,
+   * or only the given ones.
    */
-  markBrokerListingsSubmitted(personId: string, brokerId: string): void {
+  markBrokerListingsSubmitted(personId: string, brokerId: string, listingIds?: readonly string[]): void {
+    const onlyThese = listingIds ? JSON.stringify(listingIds) : null;
     this.runInTransaction(() => {
       this.db
         .prepare(
           `UPDATE observed_listings
               SET status = 'removed'
-            WHERE person_id = ? AND broker_id = ? AND status = 'active'`,
+            WHERE person_id = ? AND broker_id = ? AND status = 'active'
+              AND (? IS NULL OR candidate_id IN (SELECT value FROM json_each(?)))`,
         )
-        .run(personId, brokerId);
+        .run(personId, brokerId, onlyThese, onlyThese);
       this.db
         .prepare(
           `UPDATE broker_lifecycle
-              SET active_listing_count = 0, updated_at = ?
+              SET active_listing_count = (
+                    SELECT COUNT(*) FROM observed_listings
+                     WHERE person_id = ? AND broker_id = ? AND status = 'active' AND score >= ?
+                  ),
+                  updated_at = ?
             WHERE person_id = ? AND broker_id = ?`,
         )
-        .run(new Date().toISOString(), personId, brokerId);
+        .run(personId, brokerId, MATCH_CONFIDENCE_THRESHOLD, new Date().toISOString(), personId, brokerId);
     });
   }
 
@@ -883,17 +935,7 @@ export class EngineDatabase {
   transitionBrokerStage(
     personId: string,
     brokerId: string,
-    update: {
-      stage: BrokerLifecycleStage;
-      slaDueAt?: string | null;
-      nextCheckAt?: string | null;
-      optOutChannel?: OptOutChannel;
-      lastErrorCode?: string | null;
-      at?: string;
-      eventType?: BrokerEventType;
-      summaryCode?: string;
-      details?: Record<string, unknown>;
-    },
+    update: BrokerStageUpdate,
   ): BrokerLifecycleRecord {
     const nowIso = update.at ?? new Date().toISOString();
     return this.runInTransaction(() => {
@@ -1174,7 +1216,7 @@ export class EngineDatabase {
 
   recordEmailMessage(input: RecordEmailMessageInput): string {
     this.assertOpen();
-    const id = randomUUID();
+    const id = input.id ?? randomUUID();
     const createdAt = input.createdAt ?? new Date().toISOString();
     const payload: StoredEmailPayload = {
       ...(input.subject !== undefined ? { subject: input.subject } : {}),
@@ -1209,6 +1251,22 @@ export class EngineDatabase {
         encrypted,
       );
     return id;
+  }
+
+  /** Every letter sent for one request. Has no limit, so replies cannot hide a letter. */
+  listSentLetters(
+    personId: string,
+    brokerId: string,
+    referenceId: string,
+  ): Array<Pick<EmailMessageRecord, "kind" | "createdAt">> {
+    this.assertOpen();
+    return this.db
+      .prepare(
+        `SELECT kind, created_at AS createdAt
+           FROM email_messages
+          WHERE person_id = ? AND broker_id = ? AND direction = 'outbound' AND reference_id = ?`,
+      )
+      .all(personId, brokerId, referenceId) as Array<Pick<EmailMessageRecord, "kind" | "createdAt">>;
   }
 
   listEmailMessages(personId: string, brokerId: string, limit = 100): EmailMessageRecord[] {
@@ -1390,7 +1448,303 @@ export class EngineDatabase {
   }
 
   // -------------------------------------------------------------------------
-  // 3. DURABLE JOB QUEUE (CRASH-SAFE, DEDUPLICATED, PRIORITY + RUN_AFTER)
+  // 3. OPEN EMAIL SENDS (ONE PER MEMBER + BROKER, KEPT ONLY UNTIL RECORDED)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Reserves the next letter to a broker. Nothing may be sent without this.
+   * Jobs and the web app can use separate connections, so the check and the
+   * reservation are one transaction.
+   */
+  openEmailSend(input: OpenEmailSendInput): OpenEmailSendResult {
+    const now = input.now ?? new Date();
+    const { id, personId, brokerId } = input;
+    return this.runInTransaction(() => {
+      const recorded = this.db.prepare("SELECT created_at FROM email_messages WHERE id = ?").get(id) as
+        | { created_at: string }
+        | undefined;
+      if (recorded) return { outcome: "already_sent", sentAt: recorded.created_at };
+
+      const open = this.getOpenEmailSend(personId, brokerId, now);
+      const isReplacement = open?.status === "unconfirmed" && open.id === input.replacesId;
+      if (open && !isReplacement) return { outcome: "blocked", send: open };
+
+      this.deleteEmailSend(personId, brokerId);
+      if (open) this.cancelJobOfSend(open.id, now);
+      const claimedAt = now.toISOString();
+      this.insertEmailSend(
+        { id, personId, brokerId, status: "claimed", startedAt: claimedAt },
+        open?.letter ? { replaced: { id: open.id, startedAt: open.startedAt, letter: open.letter } } : undefined,
+      );
+      return { outcome: "opened", claim: { id, personId, brokerId, claimedAt } };
+    });
+  }
+
+  /** The send that is open for a member and broker, after applying the time limit. */
+  getOpenEmailSend(personId: string, brokerId: string, now: Date = new Date()): OpenEmailSend | undefined {
+    this.assertOpen();
+    const row = this.db
+      .prepare("SELECT * FROM open_email_sends WHERE person_id = ? AND broker_id = ?")
+      .get(personId, brokerId) as EmailSendRow | undefined;
+    if (!row) return undefined;
+
+    const { letter, replaced } = this.readEmailSend(row);
+    const isTimedOut = now.getTime() - Date.parse(row.started_at) >= EMAIL_SEND_TIMEOUT_MS;
+    if (row.status === "claimed" && isTimedOut) {
+      // Nothing was sent, so only the send it was meant to repeat still counts.
+      return replaced ? { personId, brokerId, status: "unconfirmed", ...replaced } : undefined;
+    }
+    return {
+      id: row.id,
+      personId,
+      brokerId,
+      status: row.status === "sending" && isTimedOut ? "unconfirmed" : row.status,
+      startedAt: row.started_at,
+      ...(letter ? { letter } : {}),
+    };
+  }
+
+  /**
+   * Every letter that was handed to the mail server in the last 24 hours, except unconfirmed
+   * ones. Letters that the user marked as sent have no Message-ID, so they are not listed.
+   */
+  listRecentSmtpLetters(now: Date = new Date()): Array<{ messageId: string; sentAt: string }> {
+    this.assertOpen();
+    const since = new Date(now.getTime() - DAY_MS).toISOString();
+    // Open sends come first: one that is recorded in the meantime is then listed twice, not missed.
+    const openRows = this.db
+      .prepare("SELECT * FROM open_email_sends WHERE status IN ('sending', 'accepted')")
+      .all() as unknown as EmailSendRow[];
+    const open = openRows
+      .filter((row) => row.status === "accepted" || now.getTime() - Date.parse(row.started_at) < EMAIL_SEND_TIMEOUT_MS)
+      .map((row) => {
+        const request = this.readEmailSend(row).letter?.request;
+        return { messageId: request?.messageId, sentAt: request?.lastUpdatedAt ?? row.started_at };
+      });
+    const recordedRows = this.db
+      .prepare(
+        `SELECT id, person_id, broker_id, created_at, encrypted_payload
+           FROM email_messages
+          WHERE direction = 'outbound' AND created_at >= ?`,
+      )
+      .all(since) as Array<{
+      id: string;
+      person_id: string;
+      broker_id: string;
+      created_at: string;
+      encrypted_payload: Uint8Array;
+    }>;
+    const recorded = recordedRows.map((row) => {
+      const { messageId } = decryptEnginePayload<StoredEmailPayload>(row.encrypted_payload, this.key, {
+        table: "email_messages",
+        rowId: row.id,
+        personId: row.person_id,
+        brokerId: row.broker_id,
+      });
+      return { messageId, sentAt: row.created_at };
+    });
+    return [...open, ...recorded].flatMap(({ messageId, sentAt }) =>
+      messageId && sentAt >= since ? [{ messageId, sentAt }] : [],
+    );
+  }
+
+  /**
+   * Stores the letter just before it is handed to the mail server. Throws if the claim was
+   * lost or ran out, because others may have sent a letter or changed the request since.
+   * For a first letter, it also stores which listings are active now. Only those are closed
+   * once the letter is accepted, not ones found while it is being sent.
+   */
+  startEmailSend(claim: EmailSendClaim, letter: EmailSendLetter, now: Date = new Date()): void {
+    const { id, personId, brokerId, claimedAt } = claim;
+    const isStarted = this.runInTransaction(() => {
+      const open = this.getOpenEmailSend(personId, brokerId, now);
+      // A restarted job has the same ID, so the time tells its claim from this one.
+      if (open?.id !== id || open.startedAt !== claimedAt) return false;
+      const covered =
+        letter.kind === "initial" ? { coveredListingIds: this.listActiveListingIds(personId, brokerId) } : {};
+      return this.updateEmailSend(id, "claimed", "sending", { ...letter, ...covered }, now);
+    });
+    if (!isStarted) {
+      // Nothing was sent, so a job can safely start over.
+      throw Object.assign(new Error("This email send is no longer open, so nothing was sent. Try again."), {
+        errorCode: "SEND_CLAIM_EXPIRED",
+        retryable: true,
+      });
+    }
+  }
+
+  /** Stores the final letter once the mail server said yes. Returns false if the send was closed. */
+  markEmailSendAccepted(id: string, letter: EmailSendLetter): boolean {
+    return this.updateEmailSend(id, "sending", "accepted", letter);
+  }
+
+  markEmailSendUnconfirmed(id: string): boolean {
+    return this.updateEmailSend(id, "sending", "unconfirmed");
+  }
+
+  /**
+   * Closes a send whose letter did not go out. The send it was meant to repeat counts again.
+   * Once the letter was handed over, only a refusal by the mail server proves that.
+   */
+  cancelEmailSend(claim: EmailSendClaim, opts: { wasRefused?: boolean } = {}): void {
+    this.runInTransaction(() => {
+      const row = this.findEmailSend(claim.id);
+      const isOwnClaim = row?.status === "claimed" && row.started_at === claim.claimedAt;
+      if (!row || !(isOwnClaim || (row.status === "sending" && opts.wasRefused))) return;
+      const { replaced } = this.readEmailSend(row);
+      this.deleteEmailSend(row.person_id, row.broker_id);
+      if (!replaced) return;
+      this.insertEmailSend(
+        {
+          id: replaced.id,
+          personId: row.person_id,
+          brokerId: row.broker_id,
+          status: "unconfirmed",
+          startedAt: replaced.startedAt,
+        },
+        { letter: replaced.letter },
+      );
+    });
+  }
+
+  /** Closes an unconfirmed send without recording its letter. Returns false for any other send. */
+  dismissEmailSend(send: EmailSendRef, now: Date = new Date()): boolean {
+    return this.runInTransaction(() => {
+      const open = this.getOpenEmailSend(send.personId, send.brokerId, now);
+      if (open?.id !== send.id || open.status !== "unconfirmed") return false;
+      this.deleteEmailSend(send.personId, send.brokerId);
+      this.cancelJobOfSend(send.id, now);
+      return true;
+    });
+  }
+
+  /**
+   * Stops the job behind an unconfirmed letter once the user has dealt with the warning.
+   * Without the warning, nothing else would keep a restarted job from sending it again.
+   * The code also keeps `retryJob` from starting it, even if the user had cancelled it before.
+   */
+  private cancelJobOfSend(id: string, now: Date): void {
+    const nowIso = now.toISOString();
+    this.db
+      .prepare(
+        `UPDATE jobs
+            SET status = 'cancelled', last_error_code = ?, finished_at = ?, updated_at = ?
+          WHERE id = ? AND status <> 'completed'`,
+      )
+      .run(SEND_SUPERSEDED, nowIso, nowIso, id);
+  }
+
+  /**
+   * Records a sent letter and closes its send. The message keeps the ID of the
+   * send, so its job can never send it again. The listings that a first letter covers
+   * are closed, so no waiting job sends another one for them. If the vault kept a newer
+   * status (`requestSaved` is false), the stage stays as it is.
+   * Returns false if the send was already finished.
+   */
+  finishEmailSend(send: EmailSendRef, opts: { requestSaved: boolean; now?: Date }): boolean {
+    return this.runInTransaction(() => {
+      const { personId, brokerId } = send;
+      const open = this.getOpenEmailSend(personId, brokerId, opts.now);
+      if (open?.id !== send.id || !open.letter) return false;
+
+      const { kind, message, request, stageUpdate, coveredListingIds } = open.letter;
+      this.recordEmailMessage({
+        id: open.id,
+        personId,
+        brokerId,
+        direction: "outbound",
+        kind,
+        referenceId: request.ref,
+        createdAt: request.lastUpdatedAt,
+        subject: message.subject,
+        body: message.text,
+        recipient: message.to,
+        sender: message.from,
+        ...(request.messageId ? { messageId: request.messageId } : {}),
+      });
+      if (kind === "initial") this.markBrokerListingsSubmitted(personId, brokerId, coveredListingIds);
+      if (opts.requestSaved) this.transitionBrokerStage(personId, brokerId, stageUpdate);
+      this.deleteEmailSend(personId, brokerId);
+      return true;
+    });
+  }
+
+  private listActiveListingIds(personId: string, brokerId: string): string[] {
+    const rows = this.db
+      .prepare("SELECT candidate_id FROM observed_listings WHERE person_id = ? AND broker_id = ? AND status = 'active'")
+      .all(personId, brokerId) as Array<{ candidate_id: string }>;
+    return rows.map((row) => row.candidate_id);
+  }
+
+  private emailSendAad(id: string, personId: string, brokerId: string) {
+    return { table: "open_email_sends", rowId: id, personId, brokerId };
+  }
+
+  private findEmailSend(id: string): EmailSendRow | undefined {
+    return this.db.prepare("SELECT * FROM open_email_sends WHERE id = ?").get(id) as EmailSendRow | undefined;
+  }
+
+  private readEmailSend(row: EmailSendRow): StoredEmailSend {
+    if (!row.encrypted_payload) return {};
+    return decryptEnginePayload<StoredEmailSend>(
+      row.encrypted_payload,
+      this.key,
+      this.emailSendAad(row.id, row.person_id, row.broker_id),
+    );
+  }
+
+  private insertEmailSend(send: Omit<OpenEmailSend, "letter">, payload?: StoredEmailSend): void {
+    this.db
+      .prepare(
+        `INSERT INTO open_email_sends (id, person_id, broker_id, status, started_at, encrypted_payload)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        send.id,
+        send.personId,
+        send.brokerId,
+        send.status,
+        send.startedAt,
+        payload
+          ? encryptEnginePayload(payload, this.key, this.emailSendAad(send.id, send.personId, send.brokerId))
+          : null,
+      );
+  }
+
+  /** Moves a send to its next status, and replaces the letter or start time if given. */
+  private updateEmailSend(
+    id: string,
+    from: EmailSendStatus,
+    to: EmailSendStatus,
+    letter?: EmailSendLetter,
+    startedAt?: Date,
+  ): boolean {
+    return this.runInTransaction(() => {
+      const row = this.findEmailSend(id);
+      if (row?.status !== from) return false;
+      const stored = this.readEmailSend(row);
+      this.deleteEmailSend(row.person_id, row.broker_id);
+      this.insertEmailSend(
+        {
+          id,
+          personId: row.person_id,
+          brokerId: row.broker_id,
+          status: to,
+          startedAt: startedAt?.toISOString() ?? row.started_at,
+        },
+        // The covered listings are only known at the start, so a later letter keeps them.
+        { ...stored, ...(letter ? { letter: { ...stored.letter, ...letter } } : {}) },
+      );
+      return true;
+    });
+  }
+
+  private deleteEmailSend(personId: string, brokerId: string): void {
+    this.db.prepare("DELETE FROM open_email_sends WHERE person_id = ? AND broker_id = ?").run(personId, brokerId);
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. DURABLE JOB QUEUE (CRASH-SAFE, DEDUPLICATED, PRIORITY + RUN_AFTER)
   // -------------------------------------------------------------------------
 
   enqueueJob(input: EnqueueJobInput): EnqueueJobResult {
@@ -1515,11 +1869,13 @@ export class EngineDatabase {
 
     return this.runInTransaction(() => {
       const row = this.db
-        .prepare("SELECT attempts, max_attempts FROM jobs WHERE id = ?")
-        .get(jobId) as { attempts: number; max_attempts: number } | undefined;
+        .prepare("SELECT status, attempts, max_attempts FROM jobs WHERE id = ?")
+        .get(jobId) as { status: EngineJobStatus; attempts: number; max_attempts: number } | undefined;
       if (!row) {
         return { status: "failed" as const };
       }
+      // A job that was cancelled while it ran must not start again because of a late error.
+      if (row.status === "cancelled") return { status: row.status };
 
       if (opts.retryable && row.attempts < row.max_attempts) {
         const delayMs = schedule[Math.min(Math.max(0, row.attempts - 1), schedule.length - 1)] ?? 60_000;
@@ -1595,15 +1951,16 @@ export class EngineDatabase {
     return Number(res.changes) > 0;
   }
 
+  /** Starts a stopped job again, except one whose unconfirmed letter the user already dealt with. */
   retryJob(jobId: string, nowIso: string = new Date().toISOString()): boolean {
     this.assertOpen();
     const res = this.db
       .prepare(
         `UPDATE jobs
             SET status = 'queued', attempts = 0, run_after = ?, last_error_code = NULL, finished_at = NULL, updated_at = ?
-          WHERE id = ? AND status IN ('failed', 'cancelled')`,
+          WHERE id = ? AND status IN ('failed', 'cancelled') AND last_error_code IS NOT ?`,
       )
-      .run(nowIso, nowIso, jobId);
+      .run(nowIso, nowIso, jobId, SEND_SUPERSEDED);
     return Number(res.changes) > 0;
   }
 

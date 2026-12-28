@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { serve, type ServerType } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer as createHttpsServer } from "node:https";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
@@ -71,7 +71,9 @@ import {
   saveLinkResult,
   saveReplySync,
   type SaveReplySyncResult,
+  emailRequestVersion,
   saveBrokerEmailRequest,
+  saveSentLetter,
   dismissCandidate,
   restoreDismissedCandidate,
   listDismissedCandidates,
@@ -87,7 +89,9 @@ import {
   buildBrokerAliasAddress,
   countSmtpEmailsSentLast24h,
   EmailRateLimitError,
-  sendRemovalEmailViaTransport,
+  type ClaimedEmail,
+  type EmailSendLetter,
+  type OpenEmailSend,
   syncBrokerRepliesViaImap,
   sendSmtpEmail,
   testSmtpConnection,
@@ -211,6 +215,14 @@ import {
   type DesktopUpdaterBridge,
   type UpdateCheckResult,
 } from "./update-checker.js";
+import {
+  EmailUnconfirmedError,
+  recordOpenSend,
+  sendTrackedEmail,
+  SentEmailNotSavedError,
+  settleOpenSend,
+  type TrackedEmail,
+} from "./tracked-email-send.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // dist/server.js -> ../public (public/ sits next to src/ at the package root).
@@ -377,6 +389,10 @@ const EMAIL_REFERENCE_ERROR =
   "referenceId must match req- followed by eight lowercase hexadecimal characters.";
 const OUTDATED_LETTER_ERROR =
   "This letter is out of date because the request changed after you previewed it. Generate it again before sending.";
+const LETTER_BEING_SENT_ERROR =
+  "A letter to this broker is being sent right now. Wait a few minutes, then generate the letter again.";
+const UNSAVED_LETTER_ERROR =
+  "Your last letter to this broker was sent, but it still cannot be saved to your vault. Nothing new was sent.";
 
 const REPLY_REVIEW_ID_ERROR = "The reply id is not valid.";
 
@@ -401,6 +417,58 @@ function openEmailRequest(
 ): BrokerEmailRequest | undefined {
   if (!existing || existing.state === "done_claimed" || existing.state === "no_record") return undefined;
   return Date.parse(existing.dueAt) > nowMs ? existing : undefined;
+}
+
+/** The open send if its letter may have gone out, so only the user can decide to send again. */
+function unconfirmedSend(openSend: OpenEmailSend | undefined): OpenEmailSend | undefined {
+  return openSend?.status === "unconfirmed" ? openSend : undefined;
+}
+
+/**
+ * The reference the next letter must use, if one is already known. A first letter that
+ * may have gone out is not in the vault yet, but the broker may answer to its reference.
+ */
+function nextLetterReference(
+  household: Household,
+  priorRequest: BrokerEmailRequest | undefined,
+  openSend: OpenEmailSend | undefined,
+): string | undefined {
+  if (priorRequest) return priorRequest.ref;
+  const reference = unconfirmedSend(openSend)?.letter?.request.ref;
+  return reference && !isEmailReferenceUsed(household, reference) ? reference : undefined;
+}
+
+/**
+ * Identifies one preview: who and what the letter is for, and what it was based on.
+ * A letter is only sent while all of this is still the same.
+ */
+function emailPreviewId(
+  letter: { personId: string; brokerId: string; kind: string },
+  request: BrokerEmailRequest | undefined,
+  openSend: OpenEmailSend | undefined,
+): string {
+  const parts = [
+    letter.personId,
+    letter.brokerId,
+    letter.kind,
+    emailRequestVersion(request),
+    unconfirmedSend(openSend)?.id ?? null,
+  ];
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+/** What the user must know before sending another letter to the same broker. */
+function emailSendWarning(
+  openSend: OpenEmailSend | undefined,
+  recorded: EmailSendLetter | undefined,
+): string | undefined {
+  const day = (iso: string) => iso.slice(0, 10);
+  if (recorded) {
+    return `Your last letter to this broker was sent on ${day(recorded.request.lastUpdatedAt)}, but it was only saved now. If you send this one too, the broker gets both.`;
+  }
+  if (!openSend) return undefined;
+  if (openSend.status !== "unconfirmed") return LETTER_BEING_SENT_ERROR;
+  return `A letter to this broker may have been sent on ${day(openSend.startedAt)}, but the mail server gave no clear answer. If you know that it was sent, mark it as sent. If you send this one too, the broker may get both.`;
 }
 
 /** The listing details stored with a request, trimmed to what the vault accepts. */
@@ -807,6 +875,125 @@ export function buildServer(options: WebServerOptions = {}): Hono {
   }
 
   /**
+   * Runs `fn` with its own connection, which stays open until `fn` is done. Locking the
+   * vault closes the shared one, but a letter that is on its way must still be recorded.
+   */
+  async function withOwnEngineDb<T>(
+    ctx: { store: PeopleStore; logPath: string; proofStore: EncryptedProofStore },
+    household: Household,
+    fn: (db: EngineDatabase) => Promise<T>,
+    opts: { insideStoreWriteLock?: boolean } = {},
+  ): Promise<T> {
+    // Fills the database from the vault on first use.
+    await withEngineDb(ctx, household, () => undefined, opts);
+    const { key, dbPath } = await ensureEngineDbKey(ctx, household, Boolean(opts.insideStoreWriteLock));
+    const db = new EngineDatabase(dbPath, key);
+    key.fill(0);
+    try {
+      return await fn(db);
+    } finally {
+      db.close();
+    }
+  }
+
+  /**
+   * Loads the household and the open send for one broker. If a letter was sent but not
+   * saved, it is saved first and returned as `recorded`. This never sends anything.
+   */
+  async function loadEmailSendState(
+    ctx: { store: PeopleStore; logPath: string; proofStore: EncryptedProofStore },
+    personId: string,
+    brokerId: string,
+    opts: { insideStoreWriteLock?: boolean } = {},
+  ): Promise<{ household: Household; openSend?: OpenEmailSend; recorded?: EmailSendLetter }> {
+    const household = await ctx.store.load();
+    const openSend = await withEngineDb(
+      ctx,
+      household,
+      (db) => db.getOpenEmailSend(personId, brokerId, new Date(now())),
+      opts,
+    );
+    if (!openSend) return { household };
+    if (openSend.status !== "accepted" || !openSend.letter) return { household, openSend };
+    if (!opts.insideStoreWriteLock) {
+      // Its sender may be saving it right now, so look again once the vault is free.
+      return withStoreWriteLock(() =>
+        loadEmailSendState(ctx, personId, brokerId, { insideStoreWriteLock: true }),
+      );
+    }
+    try {
+      await withOwnEngineDb(
+        ctx,
+        household,
+        (db) => settleOpenSend(db, openSend, (letter) => saveSentLetter(ctx.store, personId, brokerId, letter)),
+        opts,
+      );
+    } catch (err) {
+      throw new SentEmailNotSavedError(err);
+    }
+    return { household: await ctx.store.load(), recorded: openSend.letter };
+  }
+
+  /**
+   * Checks for a send that is already claimed that its request is still as it was when the
+   * letter was written. Returns the household, or undefined if the request changed. With the
+   * vault lock, a change that is being saved finishes first, and a later one finds the claim.
+   */
+  function loadIfRequestUnchanged(
+    ctx: { store: PeopleStore },
+    send: { personId: string; brokerId: string },
+    basedOn: BrokerEmailRequest | undefined,
+  ): Promise<Household | undefined> {
+    return withStoreWriteLock(async () => {
+      const household = await ctx.store.load();
+      const person = household.people.find((entry) => entry.id === send.personId);
+      const current = person?.brokerRunHistory[send.brokerId]?.emailRequest;
+      return person && emailRequestVersion(current) === emailRequestVersion(basedOn) ? household : undefined;
+    });
+  }
+
+  /**
+   * Sends the letter that a worker job has claimed. The vault is locked only to save it,
+   * because a slow mail server must not block every other save.
+   */
+  async function sendJobEmail(
+    ctx: { store: PeopleStore; logPath: string; proofStore: EncryptedProofStore },
+    { send, stageUpdate }: ClaimedEmail,
+    signal: AbortSignal,
+    letter: Pick<TrackedEmail, "kind" | "basedOn"> & {
+      email: Omit<TrackedEmail["email"], "sendFn">;
+      describeRequest: (sent: { messageId: string; sentAt: string }) => BrokerEmailRequest;
+    },
+  ): Promise<{ sentAt: string }> {
+    const { sent } = await withOwnEngineDb(ctx, letter.email.household, async (db) => {
+      const household = await loadIfRequestUnchanged(ctx, send, letter.basedOn);
+      if (!household) {
+        throw Object.assign(new Error("The request changed, so nothing was sent. The job will check it again."), {
+          errorCode: "REQUEST_CHANGED",
+          retryable: true,
+        });
+      }
+      // Locking the vault stops the worker, so a letter that is not on its way yet must stay here.
+      signal.throwIfAborted();
+      return sendTrackedEmail({
+        db,
+        send,
+        kind: letter.kind,
+        ...(letter.basedOn ? { basedOn: letter.basedOn } : {}),
+        email: { ...letter.email, household, sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail },
+        now: () => new Date(now()),
+        describe: (sentLetter) => {
+          const request = letter.describeRequest(sentLetter);
+          return { request, stageUpdate: stageUpdate({ sentAt: sentLetter.sentAt, slaDueAt: request.dueAt }) };
+        },
+        saveLetter: (sentLetter) =>
+          withStoreWriteLock(() => saveSentLetter(ctx.store, send.personId, send.brokerId, sentLetter)),
+      });
+    });
+    return { sentAt: sent.sentAt };
+  }
+
+  /**
    * Ensures a persistent EngineDatabase + DurableJobRunner is active when the
    * long-running HTTP server boots (`start()`). Stopped cleanly on lock/close.
    */
@@ -885,7 +1072,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             }),
           );
         },
-        executeEmailOptOut: async (person, household, adapter, candidate) => {
+        executeEmailOptOut: async (person, household, adapter, candidate, claimed, signal) => {
           const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
           if (!runtimeMail.smtpConfigured || !runtimeMail.fromAddress) {
             const err = new Error("SMTP transport not configured for automated email opt-out.") as Error & {
@@ -916,10 +1103,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             adapter.brokerId,
           );
           const pii = personToPiiProfile(person, household);
-          const priorRequest = openEmailRequest(
-            person.brokerRunHistory?.[adapter.brokerId]?.emailRequest,
-            now(),
-          );
+          const existing = person.brokerRunHistory?.[adapter.brokerId]?.emailRequest;
+          const priorRequest = openEmailRequest(existing, now());
           const scoredMatch = scoreCandidate(candidate, pii, {
             brokerId: adapter.brokerId,
             dismissedCandidates: person.dismissedCandidates,
@@ -938,43 +1123,27 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             replyToEmail: replyAlias,
             brokerDisclosures: target.tierBEntry?.disclosures,
           });
-          const sent = await sendRemovalEmailViaTransport({
-            draft,
-            brokerId: adapter.brokerId,
-            transport: runtimeMail,
-            household,
-            existingRequest: priorRequest,
-            replyAlias,
-            now: new Date(now()),
-            sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail,
-          });
-          const law = sentLawRecord(draft, sent.sentAt, priorRequest);
-          await withStoreWriteLock(() =>
-            saveBrokerEmailRequest(ctx.store, person.id, adapter.brokerId, {
+          return sendJobEmail(ctx, claimed, signal, {
+            kind: "initial",
+            basedOn: existing,
+            email: { draft, brokerId: adapter.brokerId, transport: runtimeMail, household, existingRequest: priorRequest, replyAlias },
+            describeRequest: ({ messageId, sentAt }) => ({
               ref: draft.referenceId,
               state: "sent",
-              sentAt: priorRequest?.sentAt ?? sent.sentAt,
+              sentAt: priorRequest?.sentAt ?? sentAt,
               brokerTicketId: priorRequest?.brokerTicketId,
               refusalCount: priorRequest?.refusalCount ?? 0,
-              lastUpdatedAt: sent.sentAt,
+              lastUpdatedAt: sentAt,
               transport: "smtp",
-              messageId: sent.messageId,
-              replyAlias: sent.replyAlias,
+              messageId,
+              replyAlias,
               lastReplyMessageId: priorRequest?.lastReplyMessageId,
-              ...law,
+              ...sentLawRecord(draft, sentAt, priorRequest),
               observedTarget: observedTargetFrom(scoredMatch),
             }),
-          );
-          return {
-            referenceId: draft.referenceId,
-            subject: draft.subject,
-            body: draft.body,
-            recipient: draft.to,
-            messageId: sent.messageId,
-            slaDueAt: law.dueAt,
-          };
+          });
         },
-        executeEmailFollowUp: async (person, household, adapter, kind) => {
+        executeEmailFollowUp: async (person, household, adapter, kind, claimed, signal) => {
           const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
           if (!runtimeMail.smtpConfigured || !runtimeMail.fromAddress) {
             const err = new Error("SMTP transport not configured for follow-up email.") as Error & {
@@ -1030,34 +1199,29 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             writtenPermissionOnFile: person.writtenPermissionOnFile,
             replyToEmail: replyAlias,
           });
-          const sent = await sendRemovalEmailViaTransport({
-            draft,
-            brokerId: adapter.brokerId,
-            transport: runtimeMail,
-            household,
-            existingRequest: existing,
-            replyAlias,
-            now: new Date(now()),
-            sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail,
-          });
-          const law = sentLawRecord(draft, sent.sentAt, existing);
-          await withStoreWriteLock(() =>
-            saveBrokerEmailRequest(ctx.store, person.id, adapter.brokerId, {
+          return sendJobEmail(ctx, claimed, signal, {
+            kind: kind === "final_notice" ? "final_notice" : "follow_up",
+            basedOn: existing,
+            email: { draft, brokerId: adapter.brokerId, transport: runtimeMail, household, existingRequest: existing, replyAlias },
+            describeRequest: ({ messageId, sentAt }) => ({
               ...existing,
-              ...law,
+              ...sentLawRecord(draft, sentAt, existing),
               state: kind === "final_notice" ? "final_notice_sent" : existing.state,
-              lastUpdatedAt: sent.sentAt,
-              messageId: sent.messageId,
+              lastUpdatedAt: sentAt,
+              messageId,
             }),
-          );
-          return {
-            referenceId: draft.referenceId,
-            subject: draft.subject,
-            body: draft.body,
-            recipient: draft.to,
-            messageId: sent.messageId,
-            slaDueAt: law.dueAt,
-          };
+          });
+        },
+        settleEmailSend: async (send) => {
+          try {
+            await withOwnEngineDb(ctx, await ctx.store.load(), (ownDb) =>
+              settleOpenSend(ownDb, send, (letter) =>
+                withStoreWriteLock(() => saveSentLetter(ctx.store, send.personId, send.brokerId, letter)),
+              ),
+            );
+          } catch (err) {
+            throw new SentEmailNotSavedError(err);
+          }
         },
         executeImapSync: async function* (household) {
           const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
@@ -4403,7 +4567,15 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     }
 
     const brokerId = c.req.param("brokerId");
-    const household = await ctx.store.load();
+    const personId = c.req.param("id");
+    let sendState: Awaited<ReturnType<typeof loadEmailSendState>>;
+    try {
+      sendState = await loadEmailSendState(ctx, personId, brokerId);
+    } catch (err) {
+      if (err instanceof SentEmailNotSavedError) return c.json({ error: UNSAVED_LETTER_ERROR }, 500);
+      throw err;
+    }
+    const { household, openSend, recorded } = sendState;
     const target = resolveBrokerTarget(brokerId, household, resolveAdapter);
     if (!target) return c.json({ error: "Broker not found." }, 404);
     if (!target.complianceEmail) {
@@ -4429,7 +4601,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       );
     }
 
-    const person = household.people.find((entry) => entry.id === c.req.param("id"));
+    const person = household.people.find((entry) => entry.id === personId);
     if (!person) return c.json({ error: "Person not found" }, 404);
     if (person.emails.length === 0) {
       return c.json({ error: "This person needs an email address for broker replies." }, 400);
@@ -4466,6 +4638,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
     const existing = person.brokerRunHistory[brokerId]?.emailRequest;
     const priorRequest = kind === "initial" ? openEmailRequest(existing, now()) : existing;
+    const knownReference = nextLetterReference(household, priorRequest, openSend);
+    const sendWarning = emailSendWarning(openSend, recorded);
     const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
     // Preserve any stored per-broker reply alias even if SMTP was later disabled,
     // and fail closed when configured alias generation fails rather than silently
@@ -4516,7 +4690,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             person: personToPiiProfile(person, household),
             match,
             jurisdictionId: normalizedJurisdictionId,
-            referenceId: priorRequest?.ref,
+            referenceId: knownReference,
             allowedProfileHosts,
             authorizationRole: person.authorizationRole,
             writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -4533,7 +4707,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             acknowledgeNonPublicBroker: body.acknowledgeNonPublicBroker === true,
             cppaBrokerId: target.tierBEntry?.cppaBrokerId,
             jurisdictionId: normalizedJurisdictionId,
-            referenceId: priorRequest?.ref,
+            referenceId: knownReference,
             authorizationRole: person.authorizationRole,
             writtenPermissionOnFile: person.writtenPermissionOnFile,
             replyToEmail: replyAlias,
@@ -4588,8 +4762,11 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
 
+    const recentLetters = await withEngineDb(ctx, household, (db) => db.listRecentSmtpLetters(new Date(now())));
     return c.json({
       draft,
+      previewId: emailPreviewId({ personId, brokerId, kind: String(kind) }, existing, openSend),
+      ...(sendWarning ? { sendWarning } : {}),
       broker: {
         brokerId: target.brokerId,
         brokerName: target.brokerName,
@@ -4607,7 +4784,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         imapConfigured: runtimeMail.imapConfigured,
         replyAlias: replyAlias ?? null,
         maxEmailsPerDay: runtimeMail.maxEmailsPerDay,
-        sentLast24h: countSmtpEmailsSentLast24h(household, now()),
+        sentLast24h: countSmtpEmailsSentLast24h(household, now(), recentLetters),
       },
     });
   });
@@ -4669,7 +4846,14 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
     return withStoreWriteLock(() =>
       serializeEmailStatus(`${personId}:${brokerId}`, async () => {
-        const household = await ctx.store.load();
+        let sendState: Awaited<ReturnType<typeof loadEmailSendState>>;
+        try {
+          sendState = await loadEmailSendState(ctx, personId, brokerId, { insideStoreWriteLock: true });
+        } catch (err) {
+          if (err instanceof SentEmailNotSavedError) return c.json({ error: UNSAVED_LETTER_ERROR }, 500);
+          throw err;
+        }
+        const { household, openSend, recorded } = sendState;
         const target = resolveBrokerTarget(brokerId, household, resolveAdapter);
         if (!target) return c.json({ error: "Broker not found." }, 404);
         const person = household.people.find((entry) => entry.id === personId);
@@ -4690,6 +4874,34 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             // Audit log failure must not fail an already-persisted encrypted store update.
           }
         };
+
+        if (action === "mark_sent" || action === "mark_final_notice_sent") {
+          if (openSend && openSend.status !== "unconfirmed") {
+            return c.json({ error: LETTER_BEING_SENT_ERROR }, 409);
+          }
+          // If this is the letter Abrogare sent itself, record that one. Replies are matched by its details.
+          const letter = recorded ?? openSend?.letter;
+          const isMarkedLetter =
+            action === "mark_final_notice_sent"
+              ? letter?.kind === "final_notice"
+              : letter?.kind !== "final_notice" && letter?.request.ref === body.referenceId;
+          if (letter && isMarkedLetter) {
+            if (openSend) {
+              await withOwnEngineDb(
+                ctx,
+                household,
+                (db) => recordOpenSend(db, openSend, (sent) => saveSentLetter(ctx.store, person.id, brokerId, sent)),
+                { insideStoreWriteLock: true },
+              );
+            }
+            const saved = (await ctx.store.load()).people.find((entry) => entry.id === person.id)
+              ?.brokerRunHistory[brokerId]?.emailRequest;
+            if (saved?.ref === letter.request.ref) {
+              await record("submitted", { method: "email", emailMarkedSent: true, ref: saved.ref });
+              return c.json({ emailRequest: saved });
+            }
+          }
+        }
 
         if (action === "mark_sent") {
           // The same reference means another letter about the request already on record.
@@ -4744,6 +4956,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               ctx,
               freshHousehold,
               (engineDb) => {
+                if (openSend) engineDb.dismissEmailSend(openSend);
                 engineDb.markBrokerListingsSubmitted(person.id, brokerId);
                 engineDb.recordEmailMessage({
                   personId: person.id,
@@ -4790,6 +5003,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             ctx,
             freshHousehold,
             (engineDb) => {
+              if (openSend) engineDb.dismissEmailSend(openSend);
               engineDb.recordEmailMessage({
                 personId: person.id,
                 brokerId,
@@ -4849,6 +5063,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
   });
 
   app.post("/api/people/:id/brokers/:brokerId/email-send", async (c) => {
+    const gen = unlockGeneration;
     const ctx = resolveHouseholdContext();
     if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
 
@@ -4870,9 +5085,16 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     const personId = c.req.param("id");
     const brokerId = c.req.param("brokerId");
 
-    return withStoreWriteLock(() =>
+    const prepared = await withStoreWriteLock(() =>
       serializeEmailStatus(`${personId}:${brokerId}`, async () => {
-        const household = await ctx.store.load();
+        let sendState: Awaited<ReturnType<typeof loadEmailSendState>>;
+        try {
+          sendState = await loadEmailSendState(ctx, personId, brokerId, { insideStoreWriteLock: true });
+        } catch (err) {
+          if (err instanceof SentEmailNotSavedError) return c.json({ error: UNSAVED_LETTER_ERROR }, 500);
+          throw err;
+        }
+        const { household, openSend } = sendState;
         const target = resolveBrokerTarget(brokerId, household, resolveAdapter);
         if (!target) return c.json({ error: "Broker not found." }, 404);
         if (!target.complianceEmail) {
@@ -4960,10 +5182,11 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         return c.json({ error: EMAIL_REFERENCE_ERROR }, 400);
       }
       // The worker may have sent a letter, or the deadline may have passed, since the preview.
+      const knownReference = nextLetterReference(household, priorRequest, openSend);
       if (
         previewReference !== undefined &&
-        (priorRequest
-          ? previewReference !== priorRequest.ref
+        (knownReference
+          ? previewReference !== knownReference
           : isEmailReferenceUsed(household, previewReference))
       ) {
         return c.json({ error: OUTDATED_LETTER_ERROR }, 409);
@@ -5011,7 +5234,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               person: personToPiiProfile(person, household),
               match,
               jurisdictionId: normalizedJurisdictionId,
-              referenceId: priorRequest?.ref ?? previewReference,
+              referenceId: knownReference ?? previewReference,
               allowedProfileHosts,
               authorizationRole: person.authorizationRole,
               writtenPermissionOnFile: person.writtenPermissionOnFile,
@@ -5028,7 +5251,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
               acknowledgeNonPublicBroker: body.acknowledgeNonPublicBroker === true,
               cppaBrokerId: target.tierBEntry?.cppaBrokerId,
               jurisdictionId: normalizedJurisdictionId,
-              referenceId: priorRequest?.ref ?? previewReference,
+              referenceId: knownReference ?? previewReference,
               authorizationRole: person.authorizationRole,
               writtenPermissionOnFile: person.writtenPermissionOnFile,
               replyToEmail: replyAlias,
@@ -5082,129 +5305,159 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }
 
-      try {
-        const sent = await sendRemovalEmailViaTransport({
-          draft,
-          brokerId,
-          transport: runtimeMail,
-          household,
-          existingRequest: priorRequest,
-          replyAlias,
-          now: new Date(now()),
-          sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail,
-        });
+      // Each confirmation is for one letter, so the request must still be as it was in the preview.
+      if (body.previewId !== emailPreviewId({ personId, brokerId, kind }, existing, openSend)) {
+        return c.json({ error: OUTDATED_LETTER_ERROR }, 409);
+      }
 
-        const nowIso = sent.sentAt;
-        const law = sentLawRecord(draft, nowIso, priorRequest);
-        const nextState: EmailRequestState =
-          kind === "final_notice"
-            ? "final_notice_sent"
-            : kind === "initial"
-              ? "sent"
-              : (existing?.state ?? "sent");
+      return { household, target, existing, openSend, priorRequest, runtimeMail, replyAlias, draft, boundObservedTarget };
+    }),
+    );
+    if (prepared instanceof Response) return prepared;
+    const { household, target, existing, openSend, priorRequest, runtimeMail, replyAlias, draft, boundObservedTarget } =
+      prepared;
 
-        const emailRequest: BrokerEmailRequest = {
-          ref: draft.referenceId,
-          state: nextState,
-          sentAt: priorRequest?.sentAt ?? nowIso,
-          ...law,
-          ...(priorRequest?.brokerTicketId ? { brokerTicketId: priorRequest.brokerTicketId } : {}),
-          refusalCount: priorRequest?.refusalCount ?? 0,
-          lastUpdatedAt: nowIso,
-          transport: "smtp",
-          messageId: sent.messageId,
-          replyAlias: sent.replyAlias,
-          ...(priorRequest?.lastReplyMessageId ? { lastReplyMessageId: priorRequest.lastReplyMessageId } : {}),
-          ...(boundObservedTarget ? { observedTarget: boundObservedTarget } : {}),
-        };
-
+    // The mail server can be slow, so other vault changes must not wait for it. From here on,
+    // the claim keeps every other letter to this broker back.
+    const nextState: EmailRequestState =
+      kind === "final_notice" ? "final_notice_sent" : kind === "initial" ? "sent" : (existing?.state ?? "sent");
+    try {
+      const replacesId = unconfirmedSend(openSend)?.id;
+      const send = { id: randomUUID(), personId, brokerId };
+      const result = await withOwnEngineDb(ctx, household, async (db) => {
+        const opened = db.openEmailSend({ ...send, ...(replacesId ? { replacesId } : {}), now: new Date(now()) });
+        if (opened.outcome !== "opened") return opened;
+        const { claim } = opened;
+        // Someone else may have sent a letter since the checks above. Every sender saves the
+        // vault before it closes its send, so the vault is up to date once this send is open.
+        let latest: Household | undefined;
         try {
-          await saveBrokerEmailRequest(ctx.store, person.id, brokerId, emailRequest);
-        } catch {
-          return c.json(
-            {
-              error:
-                "The email was sent, but it could not be saved to your vault. Do not send it again. Mark it as sent instead.",
-              emailSent: true,
-            },
-            500,
-          );
+          latest = await loadIfRequestUnchanged(ctx, send, existing);
+        } finally {
+          if (!latest) db.cancelEmailSend(claim);
         }
-        try {
-          const freshHousehold = await ctx.store.load();
-          await withEngineDb(
-            ctx,
-            freshHousehold,
-            (engineDb) => {
-              engineDb.markBrokerListingsSubmitted(person.id, brokerId);
-              engineDb.recordEmailMessage({
-                personId: person.id,
-                brokerId,
-                direction: "outbound",
-                kind: kind === "final_notice" ? "final_notice" : kind === "initial" ? "initial" : "follow_up",
-                referenceId: draft.referenceId,
-                createdAt: nowIso,
-                subject: draft.subject,
-                body: draft.body,
-                recipient: draft.to,
-                sender: sent.replyAlias,
-                messageId: sent.messageId,
-              });
-              engineDb.transitionBrokerStage(person.id, brokerId, {
+        if (!latest) return { outcome: "outdated" as const };
+        return sendTrackedEmail({
+          db,
+          send: claim,
+          kind: kind === "final_notice" ? "final_notice" : kind === "initial" ? "initial" : "follow_up",
+          ...(existing ? { basedOn: existing } : {}),
+          email: {
+            draft,
+            brokerId,
+            transport: runtimeMail,
+            household: latest,
+            existingRequest: priorRequest,
+            replyAlias,
+            sendFn: options.sendSmtpEmailFn ?? sendSmtpEmail,
+          },
+          now: () => new Date(now()),
+          describe: ({ messageId, sentAt }) => {
+            const law = sentLawRecord(draft, sentAt, priorRequest);
+            return {
+              request: {
+                ref: draft.referenceId,
+                state: nextState,
+                sentAt: priorRequest?.sentAt ?? sentAt,
+                ...law,
+                ...(priorRequest?.brokerTicketId ? { brokerTicketId: priorRequest.brokerTicketId } : {}),
+                refusalCount: priorRequest?.refusalCount ?? 0,
+                lastUpdatedAt: sentAt,
+                transport: "smtp",
+                messageId,
+                replyAlias,
+                ...(priorRequest?.lastReplyMessageId ? { lastReplyMessageId: priorRequest.lastReplyMessageId } : {}),
+                ...(boundObservedTarget ? { observedTarget: boundObservedTarget } : {}),
+              },
+              stageUpdate: {
                 stage: kind === "final_notice" ? "escalated" : "awaiting_broker_response",
                 slaDueAt: law.dueAt,
                 optOutChannel: "email",
-                at: nowIso,
+                at: sentAt,
                 eventType: kind === "initial" ? "email_sent" : "follow_up_sent",
                 summaryCode: `SMTP_${kind.toUpperCase()}_SENT`,
-              });
-            },
-            { insideStoreWriteLock: true },
-          );
-        } catch {
-          // Non-fatal: vault emailRequest already persisted.
-        }
-        try {
-          const logger = new JsonlRunLogger(ctx.logPath);
-          await logger.record({
-            personId: person.id,
-            result: {
-              broker: brokerId,
-              status: "submitted",
-              timestamp: nowIso,
-              evidence: {
-                method: "email",
-                transport: "smtp",
-                tier: target.tier,
-                kind,
-                emailState: nextState,
-                ref: emailRequest.ref,
               },
-            },
-          });
-        } catch {
-          // Audit log failure must not fail an already-persisted encrypted store update.
-        }
-
-        return c.json({
-          sent: {
-            messageId: sent.messageId,
-            sentAt: sent.sentAt,
-            replyAlias: sent.replyAlias,
+            };
           },
-          emailRequest,
+          saveLetter: (letter) => withStoreWriteLock(() => saveSentLetter(ctx.store, personId, brokerId, letter)),
         });
-      } catch (err) {
-        if (err instanceof EmailRateLimitError) {
-          return c.json({ error: err.message }, 429);
-        }
+      });
+      if ("outcome" in result) {
+        const isBeingSent =
+          result.outcome === "blocked" && (result.send.status === "claimed" || result.send.status === "sending");
+        return c.json({ error: isBeingSent ? LETTER_BEING_SENT_ERROR : OUTDATED_LETTER_ERROR }, 409);
+      }
+
+      const { sent, letter, requestSaved } = result;
+      let emailRequest: BrokerEmailRequest | undefined = letter.request;
+      if (!requestSaved) {
+        // The request changed during the send, so the vault kept its newer status.
+        const latest = await ctx.store.load().catch(() => undefined);
+        emailRequest = latest?.people.find((entry) => entry.id === personId)?.brokerRunHistory[brokerId]?.emailRequest;
+      }
+      try {
+        const logger = new JsonlRunLogger(ctx.logPath);
+        await logger.record({
+          personId,
+          result: {
+            broker: brokerId,
+            status: "submitted",
+            timestamp: sent.sentAt,
+            evidence: {
+              method: "email",
+              transport: "smtp",
+              tier: target.tier,
+              kind,
+              emailState: nextState,
+              ref: letter.request.ref,
+            },
+          },
+        });
+      } catch {
+        // Audit log failure must not fail an already-persisted encrypted store update.
+      }
+
+      if (gen !== unlockGeneration || !isSessionUnlocked()) {
+        // The letter was sent and saved, so an error would wrongly suggest sending it again.
+        return c.json({ sent: { sentAt: sent.sentAt } });
+      }
+      return c.json({
+        sent: {
+          messageId: sent.messageId,
+          sentAt: sent.sentAt,
+          replyAlias: sent.replyAlias,
+        },
+        emailRequest,
+      });
+    } catch (err) {
+      if (err instanceof EmailRateLimitError) {
+        return c.json({ error: err.message }, 429);
+      }
+      if (err instanceof SentEmailNotSavedError) {
         return c.json(
-          { error: sanitizeErrorText(err instanceof Error ? err.message : String(err)) },
+          {
+            error:
+              "The email was sent, but it is not saved in your vault yet. Do not send it again. When you generate the letter again, Abrogare saves it or tells you what to do.",
+            emailSent: true,
+          },
+          500,
+        );
+      }
+      if (err instanceof EmailUnconfirmedError) {
+        return c.json(
+          {
+            error:
+              "The email may have been sent, but the mail server gave no clear answer. Generate the letter again to see your options.",
+            emailMayHaveSent: true,
+          },
           502,
         );
       }
-    }),
-    );
+      return c.json(
+        { error: sanitizeErrorText(err instanceof Error ? err.message : String(err)) },
+        502,
+      );
+    }
   });
 
   app.post("/api/people/:id/brokers/:brokerId/email-sync", async (c) => {
@@ -6302,7 +6555,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     }
 
     const household = await ctx.store.load();
-    if (!household.people.some((p) => p.id === personId)) {
+    const person = household.people.find((p) => p.id === personId);
+    if (!person) {
       return c.json({ error: "Person not found" }, 404);
     }
 
@@ -6326,10 +6580,15 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     if (dedupeKey && !SAFE_ENGINE_ID_RE.test(dedupeKey)) {
       return c.json({ error: "Invalid dedupeKey format." }, 400);
     }
-    const payload =
+    const givenPayload =
       body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)
         ? (body.payload as Record<string, unknown>)
         : undefined;
+    // A follow-up is for the request as it is now, whatever the caller says.
+    const payload =
+      jobType === "email_follow_up"
+        ? { ...givenPayload, requestVersion: emailRequestVersion(person.brokerRunHistory[brokerId]?.emailRequest) }
+        : givenPayload;
     if (payload && Buffer.byteLength(JSON.stringify(payload), "utf8") > MAX_ENGINE_JOB_PAYLOAD_BYTES) {
       return c.json({ error: "Job payload exceeds maximum allowed size (16 KiB)." }, 413);
     }

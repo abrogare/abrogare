@@ -66,12 +66,31 @@ All `ABROGARE_*` variables also honor legacy `OPTOUTOS_*` aliases where document
 | **Scans & Removals** | `POST /api/runs`, `GET /api/runs`, `GET /api/runs/:id`, `POST /api/runs/:id/cancel` | Execute search-only scans, dry-run previews, or match-gated removals with SSE/polling status |
 | **Matches & Anti-Enrichment** | `POST /api/matches/:id/confirm`, `POST /api/matches/:id/not-me`, `POST /api/matches/:id/optout-letter` | Confirm listings, permanently suppress doppelgängers, and generate observed-only statutory letters |
 | **Proofs & Escalation** | `GET /api/proofs/:id/image`, `POST /api/escalation/packet` | Decrypt AES-256-GCM before/after PNG proofs and build printable regulator complaint packets |
-| **Email Transport & Verification** | `GET/PUT /api/settings`, `POST /api/settings/test-email`, `POST /api/people/:id/brokers/:brokerId/email-send`, `POST /api/people/:id/brokers/:brokerId/confirm-link/{inspect,execute}` | Zero-credential `mailto:`/copy or optional TLS SMTP/IMAPS with domain-verified confirmation-link safety |
+| **Email Transport & Verification** | `GET/PUT /api/settings`, `POST /api/settings/test-email`, `POST /api/people/:id/brokers/:brokerId/email-draft`, `POST /api/people/:id/brokers/:brokerId/email-send`, `POST /api/people/:id/brokers/:brokerId/confirm-link/{inspect,execute}` | Zero-credential `mailto:`/copy or optional TLS SMTP/IMAPS with domain-verified confirmation-link safety. Each `email-send` needs the `previewId` from `email-draft` (see below) |
 | **Broker Replies** | `POST /api/people/:id/brokers/:brokerId/email-sync`, `POST /api/reply-reviews/:replyId/dismiss` | Check the mailbox for replies to one request. When a reply could be about several requests, send `assignReplyId` to apply it to this one, or dismiss it to change none |
 | **Scheduler** | `GET/PUT /api/scheduler`, `POST /api/scheduler/run-now` | Configure recurring search-only re-scans and optional keep-running-when-locked policy |
 | **BYO E2EE Sync** | `GET/PUT /api/sync/config`, `POST /api/sync/run` | Synchronize AES-256-GCM encrypted vault envelopes over Folder, WebDAV, or S3 SigV4 |
 | **Timeline & Durable Engine Queue** | `GET /api/people/:id/brokers/:brokerId/timeline`, `GET /api/engine/queue`, `POST /api/engine/jobs`, `POST /api/engine/jobs/:jobId/{approve,cancel,retry}`, `POST /api/engine/jobs/approve-all` | Query unlimited encrypted SQLite listings, broker lifecycle/SLA timelines, email ledgers, and durable background jobs |
 | **Privacy Shield & Jurisdictions** | `GET /api/privacy-shield`, `PUT /api/privacy-shield/:id`, `GET /api/jurisdictions` | Track 22 Direct Defense checklists and query 25 statutory privacy-law jurisdictions |
+
+#### Sending a broker letter
+
+1. `email-draft` returns the letter and a `previewId`. It also returns `sendWarning` if the last letter to this broker may already have been sent, is still being sent, or was only saved now. Show it to the user before sending.
+2. `email-send` requires that `previewId`. Each one sends at most one email from this device. Two devices that share a vault can each send before they sync.
+
+| `email-send` answer | Meaning | What to do |
+|---|---|---|
+| `200` | The letter was sent. `emailRequest` is the request as it is now in the vault. It is missing if the request was removed during the send, or if the vault could not be read again. If the vault was locked in the meantime, the answer has only `sent.sentAt` | Nothing |
+| `429` | The daily limit is reached. Each letter that Abrogare handed to the mail server in the last 24 hours counts, including ones still being sent, but not ones without a clear answer. Nothing was sent | Send again later with the same `previewId`. If it is outdated by then, request a new draft |
+| `409` | The `previewId` is missing, outdated, or from another member, broker, or kind of letter, or another letter to this broker is being sent. Nothing was sent | Request a new draft |
+| `409` from `email-draft` too | The broker is excluded, or a broker with live search covers it. Nothing was sent | Read `error` and follow it. A new draft gets the same answer until then |
+| `502` | The mail server refused the letter, or it could not be handed over. Nothing was sent | Read `error`, fix the cause, and send again with the same `previewId` |
+| `502` with `emailMayHaveSent: true` | The mail server gave no clear answer | Request a new draft and show its `sendWarning`. Do not send again without asking the user |
+| `500` with `emailSent: true` | The letter was sent but not saved to the vault. Each later draft, send, or status change tries to save it again. If the engine database could not record the answer either, nothing is saved automatically: after five minutes, `email-draft` returns a `sendWarning` instead | Do not send again. If the warning appears, let the user record the letter with `email-status` |
+
+For `email_follow_up` jobs, `POST /api/engine/jobs` records which version of the request the job is for and ignores any `requestVersion` from the caller. If the request changes before the job runs, the job sends nothing and ends with `FOLLOW_UP_OUTDATED`. A follow-up that Abrogare 0.2.1 or older queued has no such version. If its request is still open, it sends nothing and fails with `FOLLOW_UP_UNVERIFIED`. **Retry** does not help: check whether the letter was already sent, and queue a new job if it is still needed.
+
+`POST /api/engine/jobs/:jobId/retry` answers `404` for a job with `SEND_SUPERSEDED`. The mail server gave no clear answer about its letter, and the user has since sent another one or marked it as sent.
 
 ---
 

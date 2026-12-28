@@ -472,6 +472,7 @@ describe("Spec 007 (AC-6, AC-8): First-class CPPA & California Delete Act Web AP
     const waStored = afterReject.people.find((p) => p.id === waPerson.id);
     expect(waStored?.brokerRunHistory[sensitiveBroker.id]?.emailRequest).toBeUndefined();
 
+    let caPreviewId = "";
     // AC-3: Eligible California resident gets canonical "us-ca" and intended CCPA / Delete Act + § 1798.121 clauses
     for (const variant of ["us-ca", "US-CA", " us-ca"]) {
       const caDraftRes = await app.request(
@@ -488,8 +489,10 @@ describe("Spec 007 (AC-6, AC-8): First-class CPPA & California Delete Act Web AP
       );
       expect(caDraftRes.status).toBe(200);
       const caDraftJson = (await caDraftRes.json()) as {
+        previewId: string;
         draft: { jurisdictionId: string; body: string; sensitivePiCategoriesInvoked: string[] };
       };
+      caPreviewId = caDraftJson.previewId;
       expect(caDraftJson.draft.jurisdictionId).toBe("us-ca");
       expect(caDraftJson.draft.body).toMatch(/1798\.99\.80/);
       expect(caDraftJson.draft.body).toMatch(/1798\.121/);
@@ -505,6 +508,7 @@ describe("Spec 007 (AC-6, AC-8): First-class CPPA & California Delete Act Web AP
           kind: "initial",
           jurisdictionId: "US-CA",
           acknowledgeNonPublicBroker: true,
+          previewId: caPreviewId,
         }),
       },
     );
@@ -520,22 +524,29 @@ describe("Spec 007 (AC-6, AC-8): First-class CPPA & California Delete Act Web AP
     );
     expect(otherBroker).toBeDefined();
     if (!otherBroker) return;
-    const generalChoice = JSON.stringify({
+    const generalChoice = {
       kind: "initial",
       jurisdictionId: "us-general",
       acknowledgeNonPublicBroker: true,
-    });
+    };
     const generalDraftRes = await app.request(
       `/api/people/${caPerson.id}/brokers/${otherBroker.id}/email-draft`,
-      { method: "POST", headers, body: generalChoice },
+      { method: "POST", headers, body: JSON.stringify(generalChoice) },
     );
     expect(generalDraftRes.status).toBe(200);
-    const generalDraft = (await generalDraftRes.json()) as { draft: { jurisdictionId: string } };
+    const generalDraft = (await generalDraftRes.json()) as {
+      previewId: string;
+      draft: { jurisdictionId: string };
+    };
     expect(generalDraft.draft.jurisdictionId).toBe("us-general");
 
     const generalSendRes = await app.request(
       `/api/people/${caPerson.id}/brokers/${otherBroker.id}/email-send`,
-      { method: "POST", headers, body: generalChoice },
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ ...generalChoice, previewId: generalDraft.previewId }),
+      },
     );
     expect(generalSendRes.status).toBe(200);
     const afterGeneral = await store.load();

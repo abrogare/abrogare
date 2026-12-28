@@ -7,6 +7,7 @@ import { chromium } from "playwright";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LocalEncryptedFileStore,
+  SmtpTransportError,
   findPlaywrightChromiumExecutable,
   type CustomBroker,
   type PersonRecord,
@@ -232,6 +233,7 @@ describe("Spec 020: Web UI Email Setup UX (AC-5, AC-6)", () => {
     candidateId?: string;
     jurisdictionId?: string;
     referenceId?: string;
+    previewId?: string;
     expectedComplianceEmail?: string;
   };
 
@@ -548,4 +550,84 @@ describe("Spec 020: Web UI Email Setup UX (AC-5, AC-6)", () => {
       await ui.close();
     }
   }, 60_000);
+
+  it.each(["Brokers & Runs", "the Broker Directory"])(
+    "Spec 032 AC-4: %s warns after an unclear send, and sends again only with a new confirmation",
+    async (screen) => {
+      const at = "2026-12-01T00:00:00.000Z";
+      const request = {
+        ref: "req-0a1b2c3d",
+        state: "sent" as const,
+        sentAt: at,
+        dueAt: "2027-01-20T00:00:00.000Z",
+        refusalCount: 0,
+        lastUpdatedAt: at,
+      };
+      const isDirectory = screen === "the Broker Directory";
+      const brokerId = isDirectory ? "custom-acme-data" : "spokeo";
+      const listing = {
+        candidateId: "cand-or",
+        profileUrl: "https://www.spokeo.com/Riley-Synthetic/cand-or",
+        observedName: "Riley Synthetic",
+        observedCity: "Portland",
+        observedState: "OR",
+        observedRelatives: [],
+        priorAddresses: [],
+        score: 0.85,
+        matchedFields: ["name", "city", "state"],
+        signals: [],
+      };
+      const ui = await openUi(
+        {
+          [brokerId]: isDirectory
+            ? { lastRunAt: at, lastStatus: "submitted", emailRequest: request }
+            : { lastRunAt: at, lastStatus: "found", pendingMatches: { capturedAt: at, candidates: [listing] } },
+        },
+        isDirectory
+          ? [{ id: brokerId, name: "Acme Data", complianceEmail: "privacy@acme-data.example", createdAt: at, updatedAt: at }]
+          : [],
+      );
+      const { page, sends, sendSmtpEmailFn } = ui;
+      sendSmtpEmailFn.mockRejectedValueOnce(new SmtpTransportError("Connection closed", { mayHaveSent: true }));
+
+      try {
+        const dialog = page.locator(isDirectory ? "#registry-email-modal-backdrop" : "#review-modal-backdrop");
+        const warning = dialog.locator(".callout", { hasText: "A letter to this broker may have been sent" });
+        const button = (name: string) => dialog.getByRole("button", { name, exact: true });
+        const draft = isDirectory
+          ? page.locator("#registry-email-generate-btn")
+          : dialog.locator("button", { hasText: "Draft Deletion Email" }).first();
+        if (isDirectory) {
+          await page.click('[data-nav="directory"]');
+          await page.click('[data-dir-tier="custom"]');
+          await page.getByRole("button", { name: "Manage Email Request" }).click();
+          await page.check("#registry-email-ack-input");
+        } else {
+          await page.click('[data-nav="brokers"]');
+          await page.click('[data-review-broker="spokeo"]');
+        }
+
+        await draft.click();
+        await button("Send via SMTP").waitFor({ timeout: 10_000 });
+        expect(await warning.isVisible()).toBe(false);
+        await button("Send via SMTP").click();
+        await page.getByText(/The email may have been sent/).first().waitFor({ timeout: 10_000 });
+
+        await draft.click();
+        await warning.waitFor({ timeout: 10_000 });
+        expect(await button("Send via SMTP").count()).toBe(0);
+        expect(sendSmtpEmailFn).toHaveBeenCalledTimes(1);
+
+        await button("Send Again").click();
+        await expect.poll(async () => (await ui.storedRequest(brokerId))?.transport, { timeout: 10_000 }).toBe("smtp");
+        expect(sendSmtpEmailFn).toHaveBeenCalledTimes(2);
+        expect(sends.map((sent) => typeof sent.previewId)).toEqual(["string", "string"]);
+        expect(sends[1]!.previewId).not.toBe(sends[0]!.previewId);
+        expect(ui.pageErrors).toEqual([]);
+      } finally {
+        await ui.close();
+      }
+    },
+    60_000,
+  );
 });

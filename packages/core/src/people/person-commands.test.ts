@@ -8,9 +8,11 @@ import {
   listRelationships,
   unlinkPeople,
   personToPiiProfile,
+  emailRequestVersion,
+  saveSentLetter,
 } from "./person-commands.js";
 import type { PeopleStore } from "./store.js";
-import type { Household } from "./types.js";
+import type { BrokerEmailRequest, Household } from "./types.js";
 
 function makeMockStore(initial: Household): PeopleStore & { saved: Household[] } {
   const saved: Household[] = [];
@@ -275,5 +277,166 @@ describe("personToPiiProfile", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Spec 032 emailRequestVersion", () => {
+  const request: BrokerEmailRequest = {
+    ref: "req-aa11bb22",
+    state: "sent",
+    sentAt: "2026-12-01T12:00:00.000Z",
+    dueAt: "2027-01-15T12:00:00.000Z",
+    refusalCount: 0,
+    lastUpdatedAt: "2026-12-01T12:00:00.000Z",
+    messageId: "<letter-1@example.com>",
+  };
+
+  it("Spec 032 AC-5: changes whenever a letter, a reply, or the user changes the request", () => {
+    const version = emailRequestVersion(request);
+    expect(emailRequestVersion({ ...request })).toBe(version);
+    for (const change of [
+      { ref: "req-cc33dd44" },
+      { state: "done_claimed" },
+      { messageId: "<letter-2@example.com>" },
+      { messageId: undefined },
+      { lastUpdatedAt: "2026-12-02T12:00:00.000Z" },
+    ] as Array<Partial<BrokerEmailRequest>>) {
+      expect(emailRequestVersion({ ...request, ...change })).not.toBe(version);
+    }
+    expect(emailRequestVersion(undefined)).not.toBe(version);
+    expect(emailRequestVersion(undefined)).toBe(emailRequestVersion(undefined));
+    // The version is stored with a job and sent to the browser, so it must not reveal the request.
+    expect(version).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe("Spec 032 saveSentLetter", () => {
+  const personId = "11111111-1111-4111-8111-111111111111";
+  const before: BrokerEmailRequest = {
+    ref: "req-aa11bb22",
+    state: "sent",
+    sentAt: "2026-11-01T12:00:00.000Z",
+    dueAt: "2026-12-16T12:00:00.000Z",
+    refusalCount: 0,
+    lastUpdatedAt: "2026-11-01T12:00:00.000Z",
+    transport: "smtp",
+    messageId: "<letter-1@example.com>",
+  };
+  const sent: BrokerEmailRequest = {
+    ...before,
+    state: "final_notice_sent",
+    lastUpdatedAt: "2026-12-27T12:00:00.000Z",
+    messageId: "<letter-2@example.com>",
+  };
+
+  function storeWith(emailRequest: BrokerEmailRequest | undefined) {
+    return makeMockStore({
+      people: [
+        {
+          id: personId,
+          firstName: "Jordan",
+          lastName: "Canary",
+          formerNames: [],
+          emails: [],
+          phones: [],
+          addresses: [],
+          dismissedCandidates: [],
+          brokerRunHistory: {
+            spokeo: {
+              lastRunAt: "2026-11-01T12:00:00.000Z",
+              lastStatus: "dry_run_match_found",
+              ...(emailRequest ? { emailRequest } : {}),
+            },
+          },
+        },
+      ],
+      relationships: [],
+    });
+  }
+  const requestIn = async (store: PeopleStore) =>
+    (await store.load()).people[0]?.brokerRunHistory.spokeo?.emailRequest;
+
+  it("Spec 032 AC-6: saves the full record when the request did not change, and only once", async () => {
+    const store = storeWith(before);
+    expect(await saveSentLetter(store, personId, "spokeo", { request: sent, basedOn: before })).toBe(true);
+    expect(await requestIn(store)).toEqual(sent);
+    expect((await store.load()).people[0]?.brokerRunHistory.spokeo?.lastStatus).toBe("submitted");
+
+    expect(await saveSentLetter(store, personId, "spokeo", { request: sent, basedOn: before })).toBe(true);
+    expect(store.saved).toHaveLength(1);
+  });
+
+  it("Spec 032 AC-6: saves a first letter when there was no request", async () => {
+    const store = storeWith(undefined);
+    expect(await saveSentLetter(store, personId, "spokeo", { request: sent })).toBe(true);
+    expect(await requestIn(store)).toEqual(sent);
+  });
+
+  it.each([
+    { change: "a reply", newer: { state: "done_claimed", lastUpdatedAt: "2026-12-27T11:59:59.000Z" } },
+    { change: "an opened link", newer: { confirmationLinkStatus: "confirmed" } },
+  ] as Array<{ change: string; newer: Partial<BrokerEmailRequest> }>)(
+    "Spec 032 AC-6: keeps $change saved during the send, and adds only the new Message-ID",
+    async ({ newer }) => {
+      const current = { ...before, ...newer };
+      const store = storeWith(current);
+      expect(await saveSentLetter(store, personId, "spokeo", { request: sent, basedOn: before })).toBe(false);
+      expect(await requestIn(store)).toEqual({ ...current, messageId: sent.messageId });
+      expect((await store.load()).people[0]?.brokerRunHistory.spokeo?.lastStatus).toBe("dry_run_match_found");
+
+      expect(await saveSentLetter(store, personId, "spokeo", { request: sent, basedOn: before })).toBe(false);
+      expect(store.saved).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    { result: "failed", newer: { confirmationLinkStatus: "failed" } },
+    { result: "confirmed", newer: { state: "received", confirmationLinkStatus: "confirmed" } },
+  ] as Array<{ result: string; newer: Partial<BrokerEmailRequest> }>)(
+    "Spec 032 AC-6: a new request replaces the old one although its link was $result during the send",
+    async ({ newer }) => {
+      const expired: BrokerEmailRequest = { ...before, state: "click_link" };
+      const started: BrokerEmailRequest = { ...sent, ref: "req-cc33dd44", state: "sent" };
+      const store = storeWith({ ...expired, ...newer });
+      expect(await saveSentLetter(store, personId, "spokeo", { request: started, basedOn: expired })).toBe(true);
+      expect(await requestIn(store)).toEqual(started);
+    },
+  );
+
+  it("Spec 032 AC-6: a new request does not replace an old one that was answered during the send", async () => {
+    const answered: BrokerEmailRequest = {
+      ...before,
+      state: "done_claimed",
+      lastUpdatedAt: "2026-12-27T11:59:59.000Z",
+    };
+    const started: BrokerEmailRequest = { ...sent, ref: "req-cc33dd44", state: "sent" };
+    const store = storeWith(answered);
+    expect(await saveSentLetter(store, personId, "spokeo", { request: started, basedOn: before })).toBe(false);
+    expect(await requestIn(store)).toEqual(answered);
+  });
+
+  it.each([
+    { now: "another request", current: { ...before, ref: "req-cc33dd44" } },
+    { now: "no request", current: undefined },
+  ])("Spec 032 AC-6: saves nothing when there is $now", async ({ current }) => {
+    const store = storeWith(current);
+    expect(await saveSentLetter(store, personId, "spokeo", { request: sent, basedOn: before })).toBe(false);
+    expect(store.saved).toHaveLength(0);
+  });
+
+  it.each([
+    { letter: "a follow-up", basedOn: before },
+    { letter: "a first letter", basedOn: undefined },
+  ])("Spec 032 AC-6: $letter that is saved late does not replace the Message-ID of a newer one", async ({ basedOn }) => {
+    const newest = { ...sent, lastUpdatedAt: "2026-12-27T12:05:00.000Z", messageId: "<letter-3@example.com>" };
+    const store = storeWith(newest);
+    expect(await saveSentLetter(store, personId, "spokeo", { request: sent, ...(basedOn ? { basedOn } : {}) })).toBe(false);
+    expect(await requestIn(store)).toEqual(newest);
+  });
+
+  it("Spec 032 AC-6: saves nothing when the member was deleted", async () => {
+    const store = makeMockStore({ people: [], relationships: [] });
+    expect(await saveSentLetter(store, personId, "spokeo", { request: sent, basedOn: before })).toBe(false);
+    expect(store.saved).toHaveLength(0);
   });
 });

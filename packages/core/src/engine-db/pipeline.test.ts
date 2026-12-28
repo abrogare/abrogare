@@ -4,11 +4,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BrokerAdapter } from "../brokers/types.js";
 import type { SearchCandidate } from "../brokers/matching.js";
-import type { Household, PersonRecord } from "../people/types.js";
-import { personToPiiProfile } from "../people/person-commands.js";
+import type { BrokerEmailRequest, Household, PersonRecord } from "../people/types.js";
+import { emailRequestVersion, personToPiiProfile } from "../people/person-commands.js";
 import { ensureHouseholdEngineDbKey } from "./crypto.js";
 import { EngineDatabase } from "./database.js";
 import { DurableJobRunner } from "./job-runner.js";
+import type { EmailSendLetter, EmailSendRef, OpenEmailSend } from "./types.js";
 import {
   buildMinimizedRemovalProfile,
   buildPipelinePlanForPerson,
@@ -16,6 +17,8 @@ import {
   evaluateSlaAndVerificationJobs,
   selectRemovalChannel,
   validateBrokerConfirmationUrl,
+  type AutonomousJobDeps,
+  type ClaimedEmail,
 } from "./pipeline.js";
 
 const tempDirs: string[] = [];
@@ -85,6 +88,58 @@ function makeAdapter(overrides: Partial<BrokerAdapter>): BrokerAdapter {
     ...overrides,
   };
 }
+
+const SENT_AT = "2026-12-19T12:00:00.000Z";
+
+function makeRequest(overrides: Partial<BrokerEmailRequest> = {}): BrokerEmailRequest {
+  return {
+    ref: "req-11111111",
+    state: "sent",
+    sentAt: "2026-11-03T00:00:00.000Z",
+    dueAt: "2026-12-18T00:00:00.000Z",
+    refusalCount: 0,
+    lastUpdatedAt: "2026-11-03T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function setRequest(person: PersonRecord, brokerId: string, emailRequest: BrokerEmailRequest | undefined) {
+  person.brokerRunHistory[brokerId] = {
+    lastRunAt: "2026-11-03T00:00:00.000Z",
+    lastStatus: "submitted",
+    ...(emailRequest ? { emailRequest } : {}),
+  };
+}
+
+/** Stands in for the web app: "sends" the claimed letter and records it. */
+function recordAsSent(
+  db: EngineDatabase,
+  { send, stageUpdate }: ClaimedEmail,
+  letter: { kind: EmailSendLetter["kind"]; referenceId: string; subject: string; body: string; recipient: string },
+) {
+  const slaDueAt = "2027-02-02T12:00:00.000Z";
+  const messageId = `<${letter.referenceId}@example.com>`;
+  const sent: EmailSendLetter = {
+    kind: letter.kind,
+    message: {
+      from: "optout@example.com",
+      to: letter.recipient,
+      subject: letter.subject,
+      text: letter.body,
+      messageId,
+    },
+    request: makeRequest({ ref: letter.referenceId, dueAt: slaDueAt, lastUpdatedAt: SENT_AT, messageId }),
+    stageUpdate: stageUpdate({ sentAt: SENT_AT, slaDueAt }),
+  };
+  db.startEmailSend(send, sent, new Date(SENT_AT));
+  db.markEmailSendAccepted(send.id, sent);
+  db.finishEmailSend(send, { requestSaved: true, now: new Date(SENT_AT) });
+  return { sentAt: SENT_AT };
+}
+
+const neverSettles = async () => {
+  throw new Error("No accepted letter was expected.");
+};
 
 afterEach(() => {
   while (openDbs.length > 0) {
@@ -201,22 +256,25 @@ describe("Spec 023: Autonomous Removal Pipeline, Channel Router, Minimal-PII & S
         timestamp: "2026-12-19T12:00:00.000Z",
         evidence: { reason: "CAPTCHA challenge blocked web form" },
       }),
-      executeEmailOptOut: async (_p, _h, a, cand) => {
+      executeEmailOptOut: async (_p, _h, a, cand, claimed) => {
         emailed.push(cand.candidateId);
-        return {
+        return recordAsSent(db, claimed, {
+          kind: "initial",
           referenceId: "REF-FALLBACK-01",
           subject: `CCPA Deletion Request [${a.brokerName}]`,
           body: `Please remove ${cand.profileUrl}`,
           recipient: a.complianceEmail!,
-          slaDueAt: "2027-02-02T12:00:00.000Z",
-        };
+        });
       },
-      executeEmailFollowUp: async () => ({
-        referenceId: "REF-FU-01",
-        subject: "Follow-up",
-        body: "Checking status",
-        recipient: adapter.complianceEmail!,
-      }),
+      executeEmailFollowUp: async (_p, _h, a, _kind, claimed) =>
+        recordAsSent(db, claimed, {
+          kind: "follow_up",
+          referenceId: "REF-FU-01",
+          subject: "Follow-up",
+          body: "Checking status",
+          recipient: a.complianceEmail!,
+        }),
+      settleEmailSend: neverSettles,
       approvalPolicy: () => "auto",
       now: () => new Date("2026-12-19T12:00:00.000Z"),
     });
@@ -344,6 +402,8 @@ describe("Spec 023: Autonomous Removal Pipeline, Channel Router, Minimal-PII & S
     const household = makeHousehold();
     const person = household.people[0]!;
 
+    setRequest(person, "spokeo", makeRequest({ ref: "req-22222222" }));
+    setRequest(person, "whitepages", makeRequest({ ref: "req-33333333" }));
     db.transitionBrokerStage(person.id, "spokeo", {
       stage: "awaiting_broker_response",
       optOutChannel: "email",
@@ -438,21 +498,25 @@ describe("Spec 023: Autonomous Removal Pipeline, Channel Router, Minimal-PII & S
         timestamp: "2026-12-19T12:00:00.000Z",
         evidence: {},
       }),
-      executeEmailOptOut: async () => ({
-        referenceId: "REF-1",
-        subject: "Opt out",
-        body: "Please remove",
-        recipient: adapter.complianceEmail!,
-      }),
-      executeEmailFollowUp: async (_p, _h, a, kind) => {
+      executeEmailOptOut: async (_p, _h, a, _candidate, claimed) =>
+        recordAsSent(db, claimed, {
+          kind: "initial",
+          referenceId: "REF-1",
+          subject: "Opt out",
+          body: "Please remove",
+          recipient: a.complianceEmail!,
+        }),
+      executeEmailFollowUp: async (_p, _h, a, kind, claimed) => {
         followUpsSent.push(kind);
-        return {
+        return recordAsSent(db, claimed, {
+          kind: kind === "final_notice" ? "final_notice" : "follow_up",
           referenceId: `REF-${kind}`,
           subject: `Follow up ${kind}`,
           body: "Status check",
           recipient: a.complianceEmail!,
-        };
+        });
       },
+      settleEmailSend: neverSettles,
       executeImapSync: async function* () {
         yield {
           personId: person.id,
@@ -517,13 +581,15 @@ describe("Spec 023: Autonomous Removal Pipeline, Channel Router, Minimal-PII & S
     expect(clickedUrls).toHaveLength(1); // never executed!
 
     // 4. email_follow_up (final_notice -> escalated) + health_probe
+    const request = makeRequest();
+    setRequest(person, "usphonebook", request);
     db.enqueueJob({
       personId: person.id,
       brokerId: "usphonebook",
       jobType: "email_follow_up",
       priority: 2,
       runAfter: "2026-12-19T12:00:00.000Z",
-      payload: { kind: "final_notice" },
+      payload: { kind: "final_notice", requestVersion: emailRequestVersion(request) },
     });
     db.enqueueJob({
       personId: person.id,
@@ -538,5 +604,468 @@ describe("Spec 023: Autonomous Removal Pipeline, Channel Router, Minimal-PII & S
     expect(db.getBrokerLifecycle(person.id, "usphonebook", new Date("2026-12-19T12:00:00.000Z"))?.stage).toBe(
       "escalated",
     );
+  });
+});
+
+describe("Spec 032: the worker sends each letter once", () => {
+  const NOW = new Date(SENT_AT);
+  const BROKER = "usphonebook";
+  const after = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
+  const claimedNow = (send: EmailSendRef) => ({ ...send, claimedAt: NOW.toISOString() });
+
+  function setup(overrides: Partial<AutonomousJobDeps> = {}) {
+    const db = createDb();
+    const household = makeHousehold();
+    const person = household.people[0]!;
+    const target = { personId: person.id, brokerId: BROKER };
+    const adapter = makeAdapter({ brokerId: BROKER });
+    const candidate: SearchCandidate = {
+      candidateId: "listing-1",
+      profileUrl: "https://www.examplebroker.test/p1",
+      observedName: "Jordan Synthetic",
+    };
+    db.recordSearchListings(person.id, BROKER, [{ candidate, score: 0.9, matchedFields: ["name"], signals: [] }], {
+      observedAt: SENT_AT,
+    });
+    const emailed: string[] = [];
+    let clock = NOW;
+    const handlers = createAutonomousJobHandlers({
+      db,
+      getHousehold: async () => household,
+      getAdapter: () => adapter,
+      executeSearch: async () => [],
+      executeWebOptOut: async () => ({ broker: BROKER, status: "submitted", timestamp: SENT_AT, evidence: {} }),
+      executeEmailOptOut: async (_p, _h, a, _candidate, claimed) => {
+        emailed.push("initial");
+        return recordAsSent(db, claimed, {
+          kind: "initial",
+          referenceId: "req-44444444",
+          subject: "Deletion Request",
+          body: "Please remove",
+          recipient: a.complianceEmail!,
+        });
+      },
+      executeEmailFollowUp: async (_p, _h, a, kind, claimed) => {
+        emailed.push(kind);
+        return recordAsSent(db, claimed, {
+          kind: kind === "final_notice" ? "final_notice" : "follow_up",
+          referenceId: "req-11111111",
+          subject: "Follow-up",
+          body: "Status check",
+          recipient: a.complianceEmail!,
+        });
+      },
+      settleEmailSend: neverSettles,
+      approvalPolicy: () => "auto",
+      now: () => clock,
+      ...overrides,
+    });
+    const runner = new DurableJobRunner(db, handlers, { now: () => clock });
+    return {
+      db,
+      household,
+      person,
+      target,
+      emailed,
+      queue: (jobType: "email_opt_out" | "email_follow_up", payload?: Record<string, unknown>) =>
+        db.enqueueJob({ ...target, jobType, runAfter: SENT_AT, ...(payload ? { payload } : {}) }).id,
+      run: async (at: Date = NOW) => {
+        clock = at;
+        await runner.runNext();
+      },
+      job: (id: string) => db.listJobs({ personId: person.id }).find((job) => job.id === id),
+      openSend: (at: Date = NOW) => db.getOpenEmailSend(person.id, BROKER, at),
+    };
+  }
+
+  const letter = (stage: "awaiting_broker_response" = "awaiting_broker_response"): EmailSendLetter => ({
+    kind: "initial",
+    message: {
+      from: "optout@example.com",
+      to: "privacy@example.com",
+      subject: "Deletion Request",
+      text: "Please remove",
+      messageId: "<earlier@example.com>",
+    },
+    request: makeRequest({ ref: "req-55555555", lastUpdatedAt: SENT_AT, messageId: "<earlier@example.com>" }),
+    stageUpdate: { stage, optOutChannel: "email", at: SENT_AT },
+  });
+
+  it("Spec 032 AC-2: claims the letter before it reads the vault", async () => {
+    let claimedAtLoad: OpenEmailSend | undefined;
+    const household = makeHousehold();
+    const worker = setup({
+      getHousehold: async () => {
+        claimedAtLoad = worker.openSend();
+        return household;
+      },
+    });
+    const id = worker.queue("email_opt_out");
+    await worker.run();
+    expect(claimedAtLoad).toMatchObject({ id, status: "claimed" });
+    expect(worker.emailed).toEqual(["initial"]);
+    expect(worker.openSend()).toBeUndefined();
+  });
+
+  it.each([
+    { during: "nothing else changed", requestSaved: true },
+    { during: "the request changed during that send", requestSaved: false },
+  ])("Spec 032 AC-2: waits for another sender, and then finds nothing left to send if $during", async ({ requestSaved }) => {
+    const worker = setup();
+    const manual = { id: "manual-1", ...worker.target };
+    worker.db.openEmailSend({ ...manual, now: NOW });
+    const id = worker.queue("email_opt_out");
+    await worker.run();
+    expect(worker.job(id)).toMatchObject({ status: "queued", lastErrorCode: "SEND_IN_PROGRESS" });
+    expect(worker.openSend()?.id).toBe("manual-1");
+
+    worker.db.startEmailSend(claimedNow(manual), letter(), NOW);
+    worker.db.markEmailSendAccepted(manual.id, letter());
+    worker.db.finishEmailSend(manual, { requestSaved, now: NOW });
+    await worker.run(after(6));
+    expect(worker.job(id)).toMatchObject({ status: "failed", lastErrorCode: "NO_CONFIRMED_LISTING" });
+    expect(worker.emailed).toEqual([]);
+    // The failed job must not keep the broker blocked.
+    expect(worker.openSend(after(6))).toBeUndefined();
+  });
+
+  it("Spec 032 AC-2: a job whose claim ran out sends nothing and tries again later", async () => {
+    const worker = setup({
+      executeEmailOptOut: async (_person, _household, _adapter, _listing, { send }) => {
+        // The computer slept while the letter was being prepared.
+        worker.db.startEmailSend(send, letter(), after(6));
+        return { sentAt: SENT_AT };
+      },
+    });
+    const id = worker.queue("email_opt_out");
+    await worker.run();
+    expect(worker.job(id)).toMatchObject({ status: "queued", lastErrorCode: "SEND_CLAIM_EXPIRED" });
+    expect(worker.openSend()).toBeUndefined();
+  });
+
+  it("Spec 032 AC-2: a letter to another broker or for another member does not make it wait", async () => {
+    const worker = setup();
+    worker.db.openEmailSend({ id: "other-1", personId: worker.person.id, brokerId: "spokeo", now: NOW });
+    worker.db.openEmailSend({ id: "other-2", personId: "person-pipeline-02", brokerId: BROKER, now: NOW });
+    worker.queue("email_opt_out");
+    await worker.run();
+    expect(worker.emailed).toEqual(["initial"]);
+  });
+
+  it("Spec 032 AC-7: a job never repeats a letter that may have been sent", async () => {
+    const worker = setup();
+    const id = worker.queue("email_opt_out");
+    worker.db.openEmailSend({ id, ...worker.target, now: NOW });
+    worker.db.startEmailSend(claimedNow({ id, ...worker.target }), letter(), NOW);
+    // Its process stopped before the mail server answered.
+    await worker.run(after(6));
+    expect(worker.job(id)).toMatchObject({ status: "failed", lastErrorCode: "SEND_UNCONFIRMED" });
+    expect(worker.emailed).toEqual([]);
+    expect(worker.openSend(after(6))).toMatchObject({ id, status: "unconfirmed" });
+  });
+
+  it.each(["marked another letter as sent", "sent another letter"])(
+    "Spec 032 AC-7: a job does not repeat its unconfirmed letter after the user %s",
+    async (action) => {
+      const worker = setup();
+      const id = worker.queue("email_opt_out");
+      const send = { id, ...worker.target };
+      worker.db.openEmailSend({ ...send, now: NOW });
+      worker.db.startEmailSend(claimedNow(send), letter(), NOW);
+      // Its process stopped before the mail server answered, and both actions clear the warning.
+      if (action === "sent another letter") {
+        const other = { id: "manual-1", ...worker.target };
+        const notice: EmailSendLetter = { ...letter(), kind: "final_notice" };
+        worker.db.openEmailSend({ ...other, replacesId: id, now: after(6) });
+        worker.db.startEmailSend({ ...other, claimedAt: after(6).toISOString() }, notice, after(6));
+        worker.db.markEmailSendAccepted(other.id, notice);
+        worker.db.finishEmailSend(other, { requestSaved: true, now: after(6) });
+      } else {
+        expect(worker.db.dismissEmailSend(send, after(6))).toBe(true);
+      }
+
+      await worker.run(after(6));
+      expect(worker.emailed).toEqual([]);
+      expect(worker.job(id)?.status).toBe("cancelled");
+
+      // The first run was only paused, and now reports an error that would normally be retried.
+      worker.db.failJob(id, "SENT_LETTER_NOT_SAVED", { retryable: true, now: after(7) });
+      await worker.run(after(24 * 60));
+      expect(worker.emailed).toEqual([]);
+      expect(worker.job(id)?.status).toBe("cancelled");
+    },
+  );
+
+  it.each(["failed", "cancelled"])(
+    "Spec 032 AC-7: Retry on a %s job does not repeat its unconfirmed letter after the user cleared the warning",
+    async (status) => {
+      const worker = setup();
+      const id = worker.queue("email_opt_out");
+      const send = { id, ...worker.target };
+      worker.db.openEmailSend({ ...send, now: NOW });
+      worker.db.startEmailSend(claimedNow(send), letter(), NOW);
+      await worker.run(after(6));
+      if (status === "cancelled") worker.db.cancelJob(id, after(6).toISOString());
+      expect(worker.job(id)).toMatchObject({ status, lastErrorCode: "SEND_UNCONFIRMED" });
+      expect(worker.db.dismissEmailSend(send, after(6))).toBe(true);
+
+      expect(worker.db.retryJob(id, after(7).toISOString())).toBe(false);
+      await worker.run(after(7));
+      expect(worker.emailed).toEqual([]);
+      expect(worker.job(id)).toMatchObject({ status: "cancelled", lastErrorCode: "SEND_SUPERSEDED" });
+    },
+  );
+
+  it("Spec 032 AC-7: a restarted job saves its accepted letter instead of sending it again", async () => {
+    const settled: string[] = [];
+    const worker = setup({
+      settleEmailSend: async (send) => {
+        settled.push(send.id);
+        worker.db.finishEmailSend(send, { requestSaved: true, now: NOW });
+      },
+    });
+    const id = worker.queue("email_opt_out");
+    worker.db.openEmailSend({ id, ...worker.target, now: NOW });
+    worker.db.startEmailSend(claimedNow({ id, ...worker.target }), letter(), NOW);
+    worker.db.markEmailSendAccepted(id, letter());
+
+    await worker.run();
+    expect(worker.job(id)).toMatchObject({ status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
+    expect(settled).toEqual([id]);
+    expect(worker.emailed).toEqual([]);
+    // The check for whether the listing is gone is still planned.
+    expect(worker.db.listJobs({ personId: worker.person.id, status: "queued" }).map((job) => job.jobType)).toEqual([
+      "verify_removal",
+    ]);
+  });
+
+  it.each([
+    ["resolved", makeRequest({ state: "done_claimed", lastUpdatedAt: SENT_AT })],
+    ["replaced", makeRequest({ ref: "req-66666666" })],
+    ["answered", makeRequest({ state: "needs_info", lastUpdatedAt: SENT_AT })],
+    ["removed", undefined],
+  ] as Array<[string, BrokerEmailRequest | undefined]>)(
+    "Spec 032 AC-5: drops a queued follow-up whose request was %s",
+    async (_change, changed) => {
+      const worker = setup();
+      setRequest(worker.person, BROKER, makeRequest());
+      const id = worker.queue("email_follow_up", {
+        kind: "final_notice",
+        requestVersion: emailRequestVersion(makeRequest()),
+      });
+      setRequest(worker.person, BROKER, changed);
+      await worker.run();
+      expect(worker.job(id)).toMatchObject({ status: "completed", resultSummaryCode: "FOLLOW_UP_OUTDATED" });
+      expect(worker.emailed).toEqual([]);
+      expect(worker.openSend()).toBeUndefined();
+    },
+  );
+
+  it.each([
+    {
+      result: "fails visibly if its request is still open",
+      request: makeRequest(),
+      job: { status: "failed", lastErrorCode: "FOLLOW_UP_UNVERIFIED", attempts: 1 },
+    },
+    {
+      result: "is dropped if its request is resolved",
+      request: makeRequest({ state: "done_claimed" }),
+      job: { status: "completed", resultSummaryCode: "FOLLOW_UP_OUTDATED" },
+    },
+  ])("Spec 032 AC-5: a follow-up from an older version sends nothing and $result", async ({ request, job }) => {
+    const worker = setup();
+    setRequest(worker.person, BROKER, request);
+    const id = worker.queue("email_follow_up", { kind: "final_notice" });
+    await worker.run();
+    expect(worker.job(id)).toMatchObject(job);
+    expect(worker.emailed).toEqual([]);
+    // It must not keep the broker blocked.
+    expect(worker.openSend()).toBeUndefined();
+  });
+
+  describe("sweep", () => {
+    const sweepAt = new Date("2026-12-21T12:00:00.000Z");
+    function setupSweep(slaDueAt: string, request: BrokerEmailRequest | undefined) {
+      const worker = setup();
+      setRequest(worker.person, BROKER, request);
+      worker.db.transitionBrokerStage(worker.person.id, BROKER, {
+        stage: "awaiting_broker_response",
+        optOutChannel: "email",
+        slaDueAt,
+        at: "2026-12-05T00:00:00.000Z",
+      });
+      const followUps = () =>
+        evaluateSlaAndVerificationJobs(worker.db, worker.household, { now: sweepAt, approvalPolicy: "auto" }).enqueued.filter(
+          (job) => job.jobType === "email_follow_up",
+        );
+      return { ...worker, followUps };
+    }
+    const OVERDUE = "2026-12-18T00:00:00.000Z";
+    const NOT_DUE = "2027-01-20T00:00:00.000Z";
+
+    it.each([
+      ["final_notice", OVERDUE],
+      ["follow_up_1", NOT_DUE],
+    ])("Spec 032 AC-5: a queued %s is sent only for the request it was queued for", async (kind, slaDueAt) => {
+      const unchanged = setupSweep(slaDueAt, makeRequest());
+      expect(unchanged.followUps()).toHaveLength(1);
+      await unchanged.run(sweepAt);
+      expect(unchanged.emailed).toEqual([kind]);
+
+      const replaced = setupSweep(slaDueAt, makeRequest());
+      const [outdated] = replaced.followUps();
+      setRequest(replaced.person, BROKER, makeRequest({ ref: "req-66666666" }));
+      // The new request gets its own job, although the outdated one is still waiting.
+      expect(replaced.followUps()).toMatchObject([{ deduplicated: false }]);
+      await replaced.run(sweepAt);
+      await replaced.run(sweepAt);
+      expect(replaced.job(outdated!.jobId)?.resultSummaryCode).toBe("FOLLOW_UP_OUTDATED");
+      expect(replaced.emailed).toEqual([kind]);
+    });
+
+    // The request never changes here, because a send does not always update its date.
+    it.each([
+      { kind: "final_notice", slaDueAt: OVERDUE, first: "old job" },
+      { kind: "final_notice", slaDueAt: OVERDUE, first: "sweep" },
+      { kind: "follow_up_1", slaDueAt: NOT_DUE, first: "old job" },
+      { kind: "follow_up_1", slaDueAt: NOT_DUE, first: "sweep" },
+    ])(
+      "Spec 032 AC-5: only the sweep sends a $kind that an older version also queued ($first first)",
+      async ({ kind, slaDueAt, first }) => {
+        const worker = setupSweep(slaDueAt, makeRequest());
+        const old = worker.queue("email_follow_up", { kind });
+        if (first === "old job") {
+          await worker.run(sweepAt);
+          expect(worker.job(old)?.status).toBe("failed");
+          expect(worker.emailed).toEqual([]);
+        }
+        const [fromSweep] = worker.followUps();
+        expect(fromSweep).toMatchObject({ deduplicated: false });
+        await worker.run(sweepAt);
+        expect(worker.job(fromSweep!.jobId)?.status).toBe("completed");
+        expect(worker.emailed).toEqual([kind]);
+
+        if (first === "old job") worker.db.retryJob(old, sweepAt.toISOString());
+        await worker.run(sweepAt);
+        expect(worker.job(old)).toMatchObject({ status: "failed", lastErrorCode: "FOLLOW_UP_UNVERIFIED" });
+        expect(worker.emailed).toEqual([kind]);
+      },
+    );
+
+    it.each([
+      ["was resolved", makeRequest({ state: "done_claimed" })],
+      ["was never on record", makeRequest({ state: "no_record" })],
+      ["does not exist", undefined],
+    ] as Array<[string, BrokerEmailRequest | undefined]>)(
+      "Spec 032 AC-5: queues no follow-up if the request %s",
+      (_reason, request) => {
+        expect(setupSweep(OVERDUE, request).followUps()).toEqual([]);
+        expect(setupSweep(NOT_DUE, request).followUps()).toEqual([]);
+      },
+    );
+
+    it.each([
+      { next: "is not repeated for the same deadline", slaDueAt: OVERDUE, ref: "req-11111111", queued: 0 },
+      { next: "can follow a later deadline", slaDueAt: "2026-12-20T00:00:00.000Z", ref: "req-11111111", queued: 1 },
+      { next: "can be sent for a new request", slaDueAt: OVERDUE, ref: "req-66666666", queued: 1 },
+    ])("Spec 032 AC-6: after a reply during a final notice, another notice $next", ({ slaDueAt, ref, queued }) => {
+      // The reply was kept, so the request changed and the stage did not move to escalated.
+      const worker = setupSweep(slaDueAt, makeRequest({ ref, state: "needs_info", lastUpdatedAt: SENT_AT }));
+      const notice: EmailSendLetter = {
+        ...letter(),
+        kind: "final_notice",
+        request: makeRequest({ state: "final_notice_sent", lastUpdatedAt: SENT_AT }),
+      };
+      const send = { id: "notice-1", ...worker.target };
+      worker.db.openEmailSend({ ...send, now: NOW });
+      worker.db.startEmailSend(claimedNow(send), notice, NOW);
+      worker.db.markEmailSendAccepted(send.id, notice);
+      worker.db.finishEmailSend(send, { requestSaved: false, now: NOW });
+
+      expect(worker.followUps()).toHaveLength(queued);
+    });
+
+    it.each([
+      { kind: "final_notice" as const, slaDueAt: OVERDUE },
+      { kind: "follow_up" as const, slaDueAt: NOT_DUE },
+    ])("Spec 032 AC-6: a $kind that was sent is not repeated after many replies", ({ kind, slaDueAt }) => {
+      const worker = setupSweep(slaDueAt, makeRequest({ state: "needs_info", lastUpdatedAt: SENT_AT }));
+      worker.db.recordEmailMessage({
+        ...worker.target,
+        direction: "outbound",
+        kind,
+        referenceId: "req-11111111",
+        createdAt: SENT_AT,
+      });
+      // More than the 500 messages that one read of the timeline can return.
+      for (let i = 0; i < 501; i += 1) {
+        worker.db.recordEmailMessage({
+          ...worker.target,
+          direction: "inbound",
+          kind: "reply",
+          referenceId: "req-11111111",
+          createdAt: new Date(Date.parse("2026-12-20T00:00:00.000Z") + i * 1000).toISOString(),
+        });
+      }
+      expect(worker.followUps()).toEqual([]);
+    });
+
+    it.each([
+      { kind: "final_notice" as const, state: "final_notice_sent" as const, slaDueAt: OVERDUE },
+      { kind: "follow_up" as const, state: "sent" as const, slaDueAt: NOT_DUE },
+    ])("Spec 032 AC-7: a $kind is not repeated if the sweep ran while it was being saved", async ({ kind, state, slaDueAt }) => {
+      const worker = setupSweep(slaDueAt, makeRequest());
+      const saved = makeRequest({ state, messageId: "<sent@example.com>", lastUpdatedAt: SENT_AT });
+      const sent: EmailSendLetter = { ...letter(), kind, request: saved };
+      const send = { id: "send-1", ...worker.target };
+      worker.db.openEmailSend({ ...send, now: NOW });
+      worker.db.startEmailSend(claimedNow(send), sent, NOW);
+      worker.db.markEmailSendAccepted(send.id, sent);
+      // The vault is saved first, so for a moment the changed request seems to have had no letter.
+      setRequest(worker.person, BROKER, saved);
+      const [repeated] = worker.followUps();
+      worker.db.finishEmailSend(send, { requestSaved: true, now: NOW });
+
+      await worker.run(sweepAt);
+      await worker.run(sweepAt);
+      expect(worker.job(repeated!.jobId)?.resultSummaryCode).toBe("FOLLOW_UP_OUTDATED");
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 032 AC-5: a follow-up that the user queued is sent even after an earlier reminder", async () => {
+      const worker = setupSweep(NOT_DUE, makeRequest());
+      worker.db.recordEmailMessage({
+        ...worker.target,
+        direction: "outbound",
+        kind: "follow_up",
+        referenceId: makeRequest().ref,
+        createdAt: SENT_AT,
+        subject: "Follow-up",
+        body: "Status check",
+      });
+      const requestVersion = emailRequestVersion(makeRequest());
+      worker.queue("email_follow_up", { kind: "follow_up_1", requestVersion });
+      await worker.run(sweepAt);
+      expect(worker.emailed).toEqual(["follow_up_1"]);
+    });
+
+    it("Spec 032 AC-5: a reminder for an old request does not replace the one for the new request", () => {
+      const worker = setupSweep(NOT_DUE, makeRequest({ ref: "req-66666666" }));
+      const reminder = (referenceId: string) =>
+        worker.db.recordEmailMessage({
+          ...worker.target,
+          direction: "outbound",
+          kind: "follow_up",
+          referenceId,
+          subject: "Follow-up",
+          body: "Status check",
+          recipient: "privacy@example.com",
+          createdAt: SENT_AT,
+        });
+      reminder("req-11111111");
+      expect(worker.followUps()).toHaveLength(1);
+      reminder("req-66666666");
+      expect(worker.followUps()).toEqual([]);
+    });
   });
 });

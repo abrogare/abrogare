@@ -46,6 +46,9 @@ import {
 } from "./imap-transport.js";
 
 export class EmailRateLimitError extends Error {
+  readonly errorCode = "DAILY_LIMIT_REACHED";
+  /** Nothing was sent, so a job can try again once there is a place. */
+  readonly retryable = true;
   readonly sentToday: number;
   readonly maxPerDay: number;
 
@@ -71,21 +74,34 @@ export interface ResolvedEmailTransportConfig {
   maxEmailsPerDay: number;
 }
 
+/** A letter that was handed to the mail server. */
+export interface SmtpLetterRef {
+  messageId: string;
+  sentAt: string;
+}
+
 /**
  * Counts automated SMTP removal emails sent across the entire household within
  * the trailing 24-hour window so rate-sensitive mail hosts (e.g. Migadu Micro)
- * stay safely within their daily send budget.
+ * stay safely within their daily send budget. The household keeps only the last letter
+ * to each broker, so `recentLetters` adds earlier ones and ones that are not saved yet.
+ * A letter that is in both counts once.
  */
 export function countSmtpEmailsSentLast24h(
   household: Household,
   nowMs = Date.now(),
+  recentLetters: readonly SmtpLetterRef[] = [],
 ): number {
   const cutoff = nowMs - 86_400_000;
-  let count = 0;
+  const counted = new Set(
+    recentLetters.filter(({ sentAt }) => Date.parse(sentAt) >= cutoff).map(({ messageId }) => messageId),
+  );
+  let count = counted.size;
   for (const person of household.people) {
     for (const history of Object.values(person.brokerRunHistory)) {
       const req = history.emailRequest;
       if (!req || req.transport !== "smtp") continue;
+      if (req.messageId && counted.has(req.messageId)) continue;
       const sentMs = Date.parse(req.sentAt);
       const updatedMs = Date.parse(req.lastUpdatedAt);
       const latestOutbound =
@@ -103,11 +119,15 @@ export interface SendRemovalEmailInput {
   brokerId: string;
   transport: ResolvedEmailTransportConfig;
   household: Household;
+  /** Recent letters that count toward the daily limit, also if they are not in the household. */
+  recentLetters?: readonly SmtpLetterRef[];
   /** Existing request when sending a follow-up so Message-ID threading is preserved. */
   existingRequest?: BrokerEmailRequest;
   /** Optional explicit reply/from alias (defaults to buildBrokerAliasAddress). */
   replyAlias?: string;
   now?: Date;
+  /** Called with the finished message just before it is sent. If it throws, nothing is sent. */
+  beforeSend?: (message: SmtpMessage & { messageId: string }) => void;
   sendFn?: (config: SmtpTransportConfig, message: SmtpMessage) => Promise<SmtpSendResult>;
 }
 
@@ -128,7 +148,7 @@ export async function sendRemovalEmailViaTransport(
 
   const nowMs = (input.now ?? new Date()).getTime();
   const maxPerDay = input.transport.maxEmailsPerDay || DEFAULT_MAX_EMAILS_PER_DAY;
-  const sentToday = countSmtpEmailsSentLast24h(input.household, nowMs);
+  const sentToday = countSmtpEmailsSentLast24h(input.household, nowMs, input.recentLetters);
   if (sentToday >= maxPerDay) {
     throw new EmailRateLimitError(sentToday, maxPerDay);
   }
@@ -150,7 +170,7 @@ export async function sendRemovalEmailViaTransport(
   const references = inReplyTo ? [inReplyTo] : undefined;
 
   const sender = input.sendFn ?? sendSmtpEmail;
-  const result = await sender(input.transport.smtp, {
+  const message = {
     from: replyAlias,
     to: input.draft.to,
     replyTo: replyAlias,
@@ -159,7 +179,9 @@ export async function sendRemovalEmailViaTransport(
     messageId,
     inReplyTo,
     references,
-  });
+  };
+  input.beforeSend?.(message);
+  const result = await sender(input.transport.smtp, message);
 
   return {
     messageId: result.messageId,

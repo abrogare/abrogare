@@ -1,4 +1,6 @@
 import type { MatchScoreResult, SearchCandidate } from "../brokers/matching.js";
+import type { SmtpMessage } from "../email/smtp-transport.js";
+import type { SentLetterRecord } from "../people/person-commands.js";
 
 export type BrokerLifecycleStage =
   | "unscanned"
@@ -115,6 +117,8 @@ export interface EmailMessageRecord {
 }
 
 export interface RecordEmailMessageInput {
+  /** Defaults to a new ID. */
+  id?: string;
   personId: string;
   brokerId: string;
   direction: EmailDirection;
@@ -129,6 +133,68 @@ export interface RecordEmailMessageInput {
   messageId?: string;
   confirmationUrl?: string;
 }
+
+export interface BrokerStageUpdate {
+  stage: BrokerLifecycleStage;
+  slaDueAt?: string | null;
+  nextCheckAt?: string | null;
+  optOutChannel?: OptOutChannel;
+  lastErrorCode?: string | null;
+  at?: string;
+  eventType?: BrokerEventType;
+  summaryCode?: string;
+  details?: Record<string, unknown>;
+}
+
+/** A letter to a broker, with everything needed to record it once the mail server accepts it. */
+export interface EmailSendLetter extends SentLetterRecord {
+  kind: Extract<EmailMessageKind, "initial" | "follow_up" | "final_notice">;
+  message: SmtpMessage & { messageId: string };
+  stageUpdate: BrokerStageUpdate;
+  /** The listings that a first letter covers. Set by `startEmailSend`. */
+  coveredListingIds?: string[];
+}
+
+/**
+ * - `claimed`: the letter is being prepared, and nothing was sent
+ * - `sending`: handed to the mail server
+ * - `accepted`: the mail server said yes, but the letter is not recorded yet
+ * - `unconfirmed`: there was no clear answer, so the letter may have been sent
+ */
+export type EmailSendStatus = "claimed" | "sending" | "accepted" | "unconfirmed";
+
+/** The one send that is open for a member and broker. */
+export interface OpenEmailSend {
+  id: string;
+  personId: string;
+  brokerId: string;
+  status: EmailSendStatus;
+  startedAt: string;
+  /** Missing while the send is only claimed. */
+  letter?: EmailSendLetter;
+}
+
+export type EmailSendRef = Pick<OpenEmailSend, "id" | "personId" | "brokerId">;
+
+/** A send that was opened with `openEmailSend`. A restarted job has the same ID, but another `claimedAt`. */
+export interface EmailSendClaim extends EmailSendRef {
+  claimedAt: string;
+}
+
+export interface OpenEmailSendInput {
+  /** A job uses its own ID, so it recognizes its letter after a restart. */
+  id: string;
+  personId: string;
+  brokerId: string;
+  /** The unconfirmed send that the user chose to send again. */
+  replacesId?: string;
+  now?: Date;
+}
+
+export type OpenEmailSendResult =
+  | { outcome: "opened"; claim: EmailSendClaim }
+  | { outcome: "blocked"; send: OpenEmailSend }
+  | { outcome: "already_sent"; sentAt: string };
 
 export type EngineJobType =
   | "search_broker"

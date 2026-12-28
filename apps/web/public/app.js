@@ -364,7 +364,7 @@ let lockEpoch = 0;
 let letterNotice = "";
 const LETTER_SAVED_NOTICE =
   "The letter you were sending when the vault locked was sent and saved. You don't need to send it again.";
-/** The last sent-but-not-saved warning from the server, whether or not a lock was involved. */
+/** The last warning from the server that a letter was, or may have been, sent. A lock need not be involved. */
 let lastLetterWarning = "";
 /** The review dialog's draft that the last warning was about. That dialog shows it only in a toast. */
 let unsavedLetterDraft = null;
@@ -411,11 +411,12 @@ async function api(path, options) {
   });
   const body = await res.json().catch(() => ({}));
   const isUnlockCall = path === "/api/unlock" || path === "/api/unlock/status";
-  if (body.emailSent === true) lastLetterWarning = body.error;
+  const isLetterWarning = body.emailSent === true || body.emailMayHaveSent === true;
+  if (isLetterWarning) lastLetterWarning = body.error;
   // The Lock button handles late answers itself, because it must still say if the vault wasn't locked.
   if (!isUnlockCall && path !== "/api/lock" && epoch !== lockEpoch) {
     // A late answer is dropped, except for what it says about a letter.
-    if (body.emailSent === true) reportLateLetter(body.error);
+    if (isLetterWarning) reportLateLetter(body.error);
     else if (res.ok && body.sent && path.endsWith("/email-send")) reportLateLetter("");
     const err = new Error("The vault was locked before this finished.");
     err.status = 423;
@@ -2156,7 +2157,7 @@ async function requestEmailDraft(kind, candidateId = null) {
     });
     if (seq !== emailDraftRequestSeq || activeReviewBrokerId !== brokerId || currentPersonId !== personId) return;
     emailDraftInFlight = false;
-    activeEmailDraft = response.draft;
+    activeEmailDraft = { ...response.draft, previewId: response.previewId, sendWarning: response.sendWarning };
     activeEmailTransportMeta = response.emailTransport || null;
     activeEmailClassification = null;
     renderReviewModal();
@@ -2212,8 +2213,9 @@ async function sendDraftViaSmtp() {
   const aliasNote = activeEmailTransportMeta && activeEmailTransportMeta.replyAlias
     ? `\nFrom / Reply-To: ${activeEmailTransportMeta.replyAlias}`
     : "";
+  const warning = activeEmailDraft.sendWarning ? `${activeEmailDraft.sendWarning}\n\n` : "";
   const ok = window.confirm(
-    `Send this privacy-minimized removal email now over TLS SMTP?\n\nTo: ${activeEmailDraft.to}${aliasNote}\nSubject: ${activeEmailDraft.subject}`,
+    `${warning}Send this privacy-minimized removal email now over TLS SMTP?\n\nTo: ${activeEmailDraft.to}${aliasNote}\nSubject: ${activeEmailDraft.subject}`,
   );
   if (!ok) return;
   const sentDraft = activeEmailDraft;
@@ -2228,6 +2230,7 @@ async function sendDraftViaSmtp() {
         ...(activeEmailDraftCandidateId ? { candidateId: activeEmailDraftCandidateId } : {}),
         jurisdictionId: activeEmailDraft.jurisdictionId,
         referenceId: activeEmailDraft.referenceId,
+        previewId: activeEmailDraft.previewId,
         expectedComplianceEmail: activeEmailDraft.to,
       }),
     });
@@ -2915,6 +2918,9 @@ function renderEmailSection(row, person) {
     body.textContent = draft.body;
     preview.append(recipient, subjectLine, body);
     section.appendChild(preview);
+    if (draft.sendWarning) {
+      section.appendChild(makeCallout("Check before you send", draft.sendWarning, "warn"));
+    }
 
     const draftActions = document.createElement("div");
     draftActions.className = "email-draft-actions";
@@ -2923,7 +2929,11 @@ function renderEmailSection(row, person) {
       sendBtn.type = "button";
       sendBtn.className = "btn btn-primary btn-sm";
       sendBtn.disabled = emailSendInFlight;
-      sendBtn.textContent = emailSendInFlight ? "Sending via SMTP…" : "Send via SMTP";
+      sendBtn.textContent = emailSendInFlight
+        ? "Sending via SMTP…"
+        : draft.sendWarning
+          ? "Send Again"
+          : "Send via SMTP";
       sendBtn.addEventListener("click", () => void sendDraftViaSmtp());
       draftActions.appendChild(sendBtn);
     }
@@ -6239,7 +6249,8 @@ async function refreshEngineQueue(renderModal = false) {
         });
         actions.appendChild(approveBtn);
       }
-      if (job.status === "failed" || job.status === "cancelled") {
+      // A job whose letter the user already dealt with must not send it again.
+      if ((job.status === "failed" || job.status === "cancelled") && job.lastErrorCode !== "SEND_SUPERSEDED") {
         const retryBtn = document.createElement("button");
         retryBtn.type = "button";
         retryBtn.className = "btn btn-secondary btn-sm";

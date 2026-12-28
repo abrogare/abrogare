@@ -1,12 +1,19 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  DurableJobRunner,
+  EngineDatabase,
+  engineDbPathForStore,
+  ensureHouseholdEngineDbKey,
+  JsonlRunLogger,
   LocalEncryptedFileStore,
+  SmtpTransportError,
   getJurisdiction,
   type BrokerEmailRequest,
   type PersonRecord,
+  type SmtpMessage,
 } from "@abrogare/core";
 import { buildServer } from "./server.js";
 
@@ -413,7 +420,9 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       throw new Error("Timed out waiting for background worker job completion");
     };
 
-    await waitUntil(async () => sentEmails.length >= 1);
+    // A follow-up is for the request on record, so the first one must be saved before it is queued.
+    await waitUntil(async () => Boolean((await store.load()).people[0]?.brokerRunHistory.spokeo?.emailRequest));
+    expect(sentEmails).toHaveLength(1);
 
     // Enqueue email_follow_up (final_notice) + imap_sync + explicit confirm_link via generic API
     const followUpRes = await app.request("/api/engine/jobs", {
@@ -517,6 +526,11 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
           body: JSON.stringify(body),
         });
       const sendFinalNotice = async () => {
+        // The notice is for the request on record, so that one must be saved first.
+        await vi.waitFor(
+          async () => expect((await store.load()).people[0]?.brokerRunHistory.spokeo?.emailRequest).toBeDefined(),
+          { timeout: 8000, interval: 100 },
+        );
         const res = await post("/api/engine/jobs", {
           personId: PERSON_ID,
           brokerId: "spokeo",
@@ -696,6 +710,537 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         const rows = (await res.json()) as Array<{ brokerId: string; slaDueAt: string | null }>;
         expect(rows.find((row) => row.brokerId === "spokeo")?.slaDueAt).toBe("2026-12-31T00:00:00.000Z");
       });
+    }, 20_000);
+  });
+
+  describe("Spec 032: the worker and the user never send the same letter twice", () => {
+    const ORIGIN = "http://127.0.0.1:4173";
+    const RESOLVED_REPLY = "Your information has been removed from our database.";
+    const listingFor = (brokerId: string) => ({
+      candidateId: `cand-${brokerId}`,
+      profileUrl: `https://www.${brokerId}.com/Morgan-Pipeline/p123`,
+      observedName: "Morgan Pipeline",
+      observedCity: "Madison",
+      observedState: "WI",
+      observedRelatives: [],
+      priorAddresses: [],
+      score: 0.94,
+      matchedFields: ["name", "city", "state"],
+      signals: [],
+    });
+    const openRequest: BrokerEmailRequest = {
+      ref: "req-0a1b2c3d",
+      state: "sent",
+      sentAt: "2026-12-01T00:00:00.000Z",
+      dueAt: "2027-01-15T00:00:00.000Z",
+      refusalCount: 0,
+      lastUpdatedAt: "2026-12-01T00:00:00.000Z",
+      transport: "smtp",
+      messageId: "<first@example.com>",
+      jurisdictionId: "us-general",
+    };
+
+    /** A server with a fake mail server that answers only when the test lets it. */
+    async function setup(
+      opts: { request?: BrokerEmailRequest; brokerIds?: string[]; otherPersonId?: string; maxEmailsPerDay?: number } = {},
+    ) {
+      const store = new LocalEncryptedFileStore(storePath, PASSPHRASE);
+      const seeded = await store.load();
+      seeded.people[0]!.brokerRunHistory = Object.fromEntries(
+        (opts.brokerIds ?? ["spokeo"]).map((brokerId) => [
+          brokerId,
+          {
+            lastRunAt: "2026-12-01T00:00:00.000Z",
+            ...(opts.request
+              ? { lastStatus: "submitted" as const, emailRequest: opts.request }
+              : {
+                  lastStatus: "found" as const,
+                  pendingMatches: { capturedAt: "2026-12-01T00:00:00.000Z", candidates: [listingFor(brokerId)] },
+                }),
+          },
+        ]),
+      );
+      seeded.settings = {
+        builtinSolverEnabled: false,
+        emailTransport: {
+          smtpHost: "smtp.example.com",
+          smtpPort: 465,
+          smtpSecurity: "tls",
+          username: "optout@example.com",
+          fromAddress: "optout@example.com",
+          password: "test-pw",
+          aliasStrategy: "symbolic_subaddress",
+          maxEmailsPerDay: opts.maxEmailsPerDay ?? 15,
+        },
+      };
+      if (opts.otherPersonId) {
+        seeded.people.push({ ...structuredClone(seeded.people[0]!), id: opts.otherPersonId });
+      }
+      await store.save(seeded);
+
+      const received: SmtpMessage[] = [];
+      const waiting: Array<() => void> = [];
+      const mail = { isHeld: false, answer: undefined as undefined | (() => void) };
+      const start = () =>
+        buildServer({
+          enableBackgroundWorker: true,
+          backgroundWorkerPollIntervalMs: 250,
+          sendSmtpEmailFn: async (_cfg, message) => {
+            received.push(message);
+            if (mail.isHeld) await new Promise<void>((resolve) => waiting.push(resolve));
+            mail.answer?.();
+            return {
+              messageId: message.messageId!,
+              acceptedAt: new Date().toISOString(),
+              serverResponse: "250 OK",
+            };
+          },
+          onRegisterCleanup: (fn) => cleanups.push(fn),
+        });
+      const app = start();
+      const cookie = await unlockSession(app);
+      const post = (path: string, body: object) =>
+        app.request(path, {
+          method: "POST",
+          headers: { "content-type": "application/json", cookie, origin: ORIGIN },
+          body: JSON.stringify(body),
+        });
+      const broker = (brokerId: string, route: string, body: object, personId = PERSON_ID) =>
+        post(`/api/people/${personId}/brokers/${brokerId}/${route}`, body);
+      const letterFor = (brokerId: string) => ({ kind: "initial", candidateId: `cand-${brokerId}` });
+
+      return {
+        received,
+        mail,
+        release: () => {
+          mail.isHeld = false;
+          while (waiting.length > 0) waiting.pop()!();
+        },
+        preview: async (brokerId = "spokeo") => {
+          const res = await broker(brokerId, "email-draft", letterFor(brokerId));
+          expect(res.status).toBe(200);
+          return (await res.json()) as {
+            previewId: string;
+            sendWarning?: string;
+            emailTransport: { sentLast24h: number };
+          };
+        },
+        send: (previewId: string, brokerId = "spokeo", personId = PERSON_ID) =>
+          broker(brokerId, "email-send", { ...letterFor(brokerId), previewId }, personId),
+        setStatus: (body: object) => broker("spokeo", "email-status", body),
+        queue: async (jobType: string, extra: object = {}, brokerId = "spokeo") => {
+          const res = await post("/api/engine/jobs", {
+            personId: PERSON_ID,
+            brokerId,
+            jobType,
+            approvalPolicy: "auto",
+            ...extra,
+          });
+          expect(res.status).toBe(201);
+          return ((await res.json()) as { id: string }).id;
+        },
+        approveAll: () => post("/api/engine/jobs/approve-all", { personId: PERSON_ID }),
+        lock: () => post("/api/lock", {}),
+        restart: async () => unlockSession(start()),
+        storedRequest: async (brokerId = "spokeo") =>
+          (await store.load()).people[0]?.brokerRunHistory[brokerId]?.emailRequest,
+        /** Reads or changes the engine database over a second connection, as another process would. */
+        withDb: async <T>(use: (db: EngineDatabase) => T | Promise<T>): Promise<T> => {
+          const db = new EngineDatabase(
+            engineDbPathForStore({ storePath }),
+            ensureHouseholdEngineDbKey(await store.load()),
+          );
+          try {
+            return await use(db);
+          } finally {
+            db.close();
+          }
+        },
+      };
+    }
+    type Setup = Awaited<ReturnType<typeof setup>>;
+
+    const jobOf = (worker: Setup, id: string) =>
+      worker.withDb((db) => db.listJobs({ personId: PERSON_ID, limit: 100 }).find((job) => job.id === id));
+    const waitForJob = (worker: Setup, id: string, expected: object) =>
+      vi.waitFor(async () => expect(await jobOf(worker, id)).toMatchObject(expected), { timeout: 8000, interval: 100 });
+    const waitForLetters = (worker: Setup, count: number) =>
+      vi.waitFor(() => expect(worker.received).toHaveLength(count), { timeout: 8000, interval: 50 });
+
+    const OTHER_PERSON_ID = "55555555-5555-4555-8555-555555555555";
+    it.each([
+      { other: "member", brokerId: "spokeo", personId: OTHER_PERSON_ID },
+      { other: "broker", brokerId: "whitepages", personId: PERSON_ID },
+    ])("Spec 032 AC-1: a preview cannot send a letter for another $other", async ({ brokerId, personId }) => {
+      const worker = await setup({ brokerIds: ["spokeo", "whitepages"], otherPersonId: OTHER_PERSON_ID });
+      const { previewId } = await worker.preview();
+
+      expect((await worker.send(previewId, brokerId, personId)).status).toBe(409);
+      expect(worker.received).toEqual([]);
+      expect((await worker.send(previewId)).status).toBe(200);
+    });
+
+    it("Spec 032 AC-2: refuses a manual send while the worker is sending", async () => {
+      const worker = await setup();
+      const { previewId } = await worker.preview();
+      worker.mail.isHeld = true;
+      const id = await worker.queue("email_opt_out");
+      await waitForLetters(worker, 1);
+
+      expect((await worker.send(previewId)).status).toBe(409);
+      const markSent = { action: "mark_sent", candidateId: "cand-spokeo", referenceId: "req-11111111" };
+      expect((await worker.setStatus(markSent)).status).toBe(409);
+      worker.release();
+      await waitForJob(worker, id, { status: "completed", resultSummaryCode: "EMAIL_OPT_OUT_SENT" });
+      expect((await worker.send(previewId)).status).toBe(409);
+      expect(worker.received).toHaveLength(1);
+      expect((await worker.storedRequest())?.messageId).toBe(worker.received[0]!.messageId);
+    }, 20_000);
+
+    it("Spec 032 AC-2: a job waits while the user's own letter is being sent", async () => {
+      const worker = await setup();
+      const { previewId } = await worker.preview();
+      worker.mail.isHeld = true;
+      const manual = worker.send(previewId);
+      await waitForLetters(worker, 1);
+      const id = await worker.queue("email_opt_out");
+      await waitForJob(worker, id, { status: "queued", lastErrorCode: "SEND_IN_PROGRESS" });
+
+      worker.release();
+      expect((await manual).status).toBe(200);
+      expect(worker.received).toHaveLength(1);
+      expect((await worker.storedRequest())?.messageId).toBe(worker.received[0]!.messageId);
+    }, 20_000);
+
+    it("Spec 032 AC-2: a slow letter to one broker does not hold up one to another", async () => {
+      const worker = await setup({ brokerIds: ["spokeo", "whitepages"] });
+      const { previewId } = await worker.preview("whitepages");
+      worker.mail.isHeld = true;
+      const id = await worker.queue("email_opt_out");
+      await waitForLetters(worker, 1);
+
+      worker.mail.isHeld = false;
+      expect((await worker.send(previewId, "whitepages")).status).toBe(200);
+      expect(await jobOf(worker, id)).toMatchObject({ status: "running" });
+      worker.release();
+      await waitForJob(worker, id, { status: "completed" });
+      expect(worker.received).toHaveLength(2);
+    }, 20_000);
+
+    it("Spec 032 AC-2: a slow letter sent by the user does not hold up one to another broker", async () => {
+      const worker = await setup({ brokerIds: ["spokeo", "whitepages"] });
+      const first = await worker.preview();
+      const second = await worker.preview("whitepages");
+      worker.mail.isHeld = true;
+      const slow = worker.send(first.previewId);
+      await waitForLetters(worker, 1);
+
+      worker.mail.isHeld = false;
+      const other = worker.send(second.previewId, "whitepages");
+      try {
+        await waitForLetters(worker, 2);
+      } finally {
+        worker.release();
+      }
+      expect((await other).status).toBe(200);
+      expect((await slow).status).toBe(200);
+      expect((await worker.storedRequest())?.messageId).toBe(worker.received[0]!.messageId);
+      expect((await worker.storedRequest("whitepages"))?.messageId).toBe(worker.received[1]!.messageId);
+    }, 20_000);
+
+    it.each([
+      { sender: "user", other: "user" },
+      { sender: "worker", other: "user" },
+      { sender: "user", other: "worker" },
+    ])(
+      "Spec 032 AC-9: a letter that the $sender is sending counts when the $other sends the next one",
+      async ({ sender, other }) => {
+        const worker = await setup({ brokerIds: ["spokeo", "whitepages"], maxEmailsPerDay: 1 });
+        const first = await worker.preview();
+        const second = await worker.preview("whitepages");
+        worker.mail.isHeld = true;
+        const slow = sender === "user" ? worker.send(first.previewId) : undefined;
+        const id = sender === "worker" ? await worker.queue("email_opt_out") : undefined;
+        await waitForLetters(worker, 1);
+
+        worker.mail.isHeld = false;
+        if (other === "user") {
+          expect((await worker.send(second.previewId, "whitepages")).status).toBe(429);
+        } else {
+          const postponed = await worker.queue("email_opt_out", {}, "whitepages");
+          await waitForJob(worker, postponed, { status: "queued", lastErrorCode: "DAILY_LIMIT_REACHED" });
+        }
+        worker.release();
+        if (slow) expect((await slow).status).toBe(200);
+        if (id) await waitForJob(worker, id, { status: "completed" });
+        expect(worker.received).toHaveLength(1);
+        expect(await worker.withDb((db) => db.getOpenEmailSend(PERSON_ID, "whitepages"))).toBeUndefined();
+      },
+      20_000,
+    );
+
+    it("Spec 032 AC-9: a refused letter does not count, so a job that hit the daily limit can send", async () => {
+      const worker = await setup({ brokerIds: ["spokeo", "whitepages"], maxEmailsPerDay: 1 });
+      const { previewId } = await worker.preview();
+      worker.mail.isHeld = true;
+      worker.mail.answer = () => {
+        throw new SmtpTransportError("Mailbox unavailable.", { mayHaveSent: false });
+      };
+      const slow = worker.send(previewId);
+      await waitForLetters(worker, 1);
+      worker.mail.isHeld = false;
+      const id = await worker.queue("email_opt_out", {}, "whitepages");
+      await waitForJob(worker, id, { status: "queued", lastErrorCode: "DAILY_LIMIT_REACHED" });
+
+      worker.release();
+      expect((await slow).status).toBe(502);
+      worker.mail.answer = undefined;
+      // Skips the wait before the next try.
+      await worker.withDb((db) => db.cancelJob(id) && db.retryJob(id));
+      await waitForJob(worker, id, { status: "completed" });
+      expect(worker.received).toHaveLength(2);
+    }, 20_000);
+
+    it("Spec 032 AC-9: the preview counts a letter that is still being sent", async () => {
+      const worker = await setup({ brokerIds: ["spokeo", "whitepages"] });
+      const { previewId, emailTransport } = await worker.preview();
+      expect(emailTransport.sentLast24h).toBe(0);
+      worker.mail.isHeld = true;
+      const slow = worker.send(previewId);
+      await waitForLetters(worker, 1);
+      expect((await worker.preview("whitepages")).emailTransport.sentLast24h).toBe(1);
+
+      worker.release();
+      expect((await slow).status).toBe(200);
+      expect((await worker.preview("whitepages")).emailTransport.sentLast24h).toBe(1);
+    }, 20_000);
+
+    it("Spec 032 AC-10: the answer has no request details if the vault was locked after the send", async () => {
+      const worker = await setup();
+      const { previewId } = await worker.preview();
+      const record = vi.spyOn(JsonlRunLogger.prototype, "record").mockImplementationOnce(async () => {
+        await worker.lock();
+      });
+      try {
+        const res = await worker.send(previewId);
+        expect(record).toHaveBeenCalledTimes(1);
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ sent: { sentAt: expect.any(String) } });
+      } finally {
+        record.mockRestore();
+      }
+      expect((await worker.storedRequest())?.messageId).toBe(worker.received[0]!.messageId);
+    }, 20_000);
+
+    it("Spec 032 AC-1: a link opened during the send does not let the same preview send again", async () => {
+      const worker = await setup();
+      const store = new LocalEncryptedFileStore(storePath, PASSPHRASE);
+      const changeVault = async (change: Partial<BrokerEmailRequest>) => {
+        const vault = await store.load();
+        vault.people[0]!.brokerRunHistory.spokeo!.emailRequest = { ...openRequest, ...change };
+        await store.save(vault);
+      };
+      // The broker did not answer in time, so the next first letter starts a new request.
+      const expired = { dueAt: "2026-12-02T00:00:00.000Z" };
+      await changeVault(expired);
+      const { previewId } = await worker.preview();
+      worker.mail.isHeld = true;
+      const slow = worker.send(previewId);
+      await waitForLetters(worker, 1);
+      await changeVault({ ...expired, confirmationLinkStatus: "failed" });
+      worker.release();
+      expect((await slow).status).toBe(200);
+
+      expect((await worker.storedRequest())?.messageId).toBe(worker.received[0]!.messageId);
+      expect((await worker.send(previewId)).status).toBe(409);
+      expect(worker.received).toHaveLength(1);
+    }, 20_000);
+
+    it("Spec 032 AC-3: a letter sent by the user is saved later if the vault was locked meanwhile", async () => {
+      const worker = await setup();
+      const { previewId } = await worker.preview();
+      worker.mail.isHeld = true;
+      const slow = worker.send(previewId);
+      await waitForLetters(worker, 1);
+      expect((await worker.lock()).status).toBe(200);
+      worker.release();
+      const res = await slow;
+      expect(res.status).toBe(500);
+      expect(await res.json()).toMatchObject({ emailSent: true });
+      expect(await worker.storedRequest()).toBeUndefined();
+
+      await worker.restart();
+      const id = await worker.withDb(
+        (db) => db.enqueueJob({ personId: PERSON_ID, brokerId: "spokeo", jobType: "email_opt_out", status: "queued" }).id,
+      );
+      await waitForJob(worker, id, { status: "failed", lastErrorCode: "NO_CONFIRMED_LISTING" });
+      expect(worker.received).toHaveLength(1);
+      expect((await worker.storedRequest())?.messageId).toBe(worker.received[0]!.messageId);
+    }, 20_000);
+
+    it("Spec 032 AC-7: a job whose letter could not be saved saves it on the next try", async () => {
+      const worker = await setup();
+      worker.mail.answer = () => {
+        renameSync(storePath, `${storePath}.aside`);
+        mkdirSync(storePath);
+      };
+      // The database is opened first, because the vault that holds its key is unreadable for a while.
+      const id = await worker.withDb(async (db) => {
+        const jobId = await worker.queue("email_opt_out");
+        await vi.waitFor(
+          () =>
+            expect(db.listJobs({ personId: PERSON_ID, limit: 100 }).find((job) => job.id === jobId)).toMatchObject({
+              status: "queued",
+              lastErrorCode: "SENT_LETTER_NOT_SAVED",
+            }),
+          { timeout: 8000, interval: 50 },
+        );
+        return jobId;
+      });
+      worker.mail.answer = undefined;
+      rmSync(storePath, { recursive: true });
+      renameSync(`${storePath}.aside`, storePath);
+      expect(await worker.storedRequest()).toBeUndefined();
+
+      // Skips the wait before the next try.
+      await worker.withDb((db) => db.cancelJob(id) && db.retryJob(id));
+      await waitForJob(worker, id, { status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
+      expect(worker.received).toHaveLength(1);
+      expect((await worker.storedRequest())?.messageId).toBe(worker.received[0]!.messageId);
+    }, 20_000);
+
+    it("Spec 032 AC-7: a letter accepted after the vault was locked is saved and not sent again", async () => {
+      const worker = await setup();
+      worker.mail.isHeld = true;
+      const id = await worker.queue("email_opt_out");
+      await waitForLetters(worker, 1);
+      expect((await worker.lock()).status).toBe(200);
+      worker.release();
+      // A locked vault must not change, so the letter waits in the engine database.
+      await vi.waitFor(
+        async () =>
+          expect(await worker.withDb((db) => db.getOpenEmailSend(PERSON_ID, "spokeo"))).toMatchObject({
+            id,
+            status: "accepted",
+          }),
+        { timeout: 8000, interval: 100 },
+      );
+      expect(await worker.storedRequest()).toBeUndefined();
+
+      await worker.restart();
+      await waitForJob(worker, id, { status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
+      expect(worker.received).toHaveLength(1);
+      expect((await worker.storedRequest())?.messageId).toBe(worker.received[0]!.messageId);
+    }, 20_000);
+
+    it("Spec 032 AC-7: a job that is stopped just before its letter goes out sends nothing", async () => {
+      const worker = await setup();
+      const stopServer = cleanups.at(-1)!;
+      const listings = EngineDatabase.prototype.listObservedListings;
+      const spy = vi.spyOn(EngineDatabase.prototype, "listObservedListings").mockImplementation(function (
+        this: EngineDatabase,
+        ...args: Parameters<typeof listings>
+      ) {
+        const found = listings.apply(this, args);
+        // Runs at the next await, which is after the job has started to write its letter.
+        queueMicrotask(stopServer);
+        return found;
+      });
+      const runs = vi.spyOn(DurableJobRunner.prototype, "runNext");
+      try {
+        await worker.queue("email_opt_out");
+        await vi.waitFor(() => expect(spy).toHaveBeenCalled(), { timeout: 8000, interval: 50 });
+        // Once the run of this job has ended, no letter can follow.
+        await Promise.all(runs.mock.results.map((run) => run.value));
+      } finally {
+        spy.mockRestore();
+        runs.mockRestore();
+      }
+      expect(worker.received).toEqual([]);
+      expect(await worker.storedRequest()).toBeUndefined();
+    }, 20_000);
+
+    it("Spec 032 AC-7: a job without a clear answer stops, and the next preview warns", async () => {
+      const worker = await setup();
+      worker.mail.answer = () => {
+        throw new SmtpTransportError("Connection closed", { mayHaveSent: true });
+      };
+      const id = await worker.queue("email_opt_out");
+      await waitForJob(worker, id, { status: "failed", lastErrorCode: "SEND_UNCONFIRMED" });
+      const again = await worker.queue("email_opt_out");
+      await waitForJob(worker, again, { status: "failed", lastErrorCode: "SEND_UNCONFIRMED" });
+      expect(worker.received).toHaveLength(1);
+      expect((await worker.preview()).sendWarning).toMatch(/may have been sent/);
+    }, 20_000);
+
+    it.each([
+      ["resolved", { action: "classify_reply", replyText: RESOLVED_REPLY }],
+      ["marked as sent again", { action: "mark_sent", referenceId: "req-0a1b2c3d" }],
+    ])("Spec 032 AC-5: drops an approved follow-up if its request was %s first", async (_change, action) => {
+      const worker = await setup({ request: openRequest });
+      const id = await worker.queue("email_follow_up", {
+        approvalPolicy: "require_approval",
+        // The server decides which request a job is for, so the caller cannot claim another version.
+        payload: { kind: "final_notice", requestVersion: "f".repeat(64) },
+      });
+      expect((await worker.setStatus(action)).status).toBe(200);
+      const changed = await worker.storedRequest();
+      expect(changed).not.toEqual(openRequest);
+
+      await worker.approveAll();
+      await waitForJob(worker, id, { status: "completed", resultSummaryCode: "FOLLOW_UP_OUTDATED" });
+      expect(worker.received).toEqual([]);
+      expect(await worker.storedRequest()).toEqual(changed);
+    }, 20_000);
+
+    it("Spec 032 AC-5: sends no follow-up if its request is resolved just before the letter goes out", async () => {
+      const worker = await setup({ request: openRequest });
+      const id = await worker.queue("email_follow_up", {
+        approvalPolicy: "require_approval",
+        payload: { kind: "final_notice", fromSweep: true },
+      });
+      const resolvedPath = `${storePath}.resolved`;
+      const resolved = await new LocalEncryptedFileStore(storePath, PASSPHRASE).load();
+      resolved.people[0]!.brokerRunHistory.spokeo!.emailRequest = { ...openRequest, state: "done_claimed" };
+      await new LocalEncryptedFileStore(resolvedPath, PASSPHRASE).save(resolved);
+
+      const sentLetters = EngineDatabase.prototype.listSentLetters;
+      const spy = vi.spyOn(EngineDatabase.prototype, "listSentLetters").mockImplementation(function (
+        this: EngineDatabase,
+        ...args: Parameters<typeof sentLetters>
+      ) {
+        // The job has already read the request here, but has not written its letter yet.
+        copyFileSync(resolvedPath, storePath);
+        return sentLetters.apply(this, args);
+      });
+      try {
+        await worker.approveAll();
+        await waitForJob(worker, id, { status: "queued", lastErrorCode: "REQUEST_CHANGED" });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(worker.received).toEqual([]);
+      expect((await worker.storedRequest())?.state).toBe("done_claimed");
+    }, 20_000);
+
+    it("Spec 032 AC-6: a status change while a follow-up is being sent is kept", async () => {
+      const worker = await setup({ request: openRequest });
+      worker.mail.isHeld = true;
+      const id = await worker.queue("email_follow_up", {
+        // A wrong version from the caller must not matter, or this notice would be dropped.
+        payload: { kind: "final_notice", requestVersion: "f".repeat(64) },
+      });
+      await waitForLetters(worker, 1);
+      expect((await worker.setStatus({ action: "classify_reply", replyText: RESOLVED_REPLY })).status).toBe(200);
+      const resolved = (await worker.storedRequest())!;
+      expect(resolved.state).toBe("done_claimed");
+
+      worker.release();
+      await waitForJob(worker, id, { status: "completed", resultSummaryCode: "FINAL_NOTICE_SENT" });
+      // Only the Message-ID is added, so a reply to the notice is still recognized.
+      expect(await worker.storedRequest()).toEqual({ ...resolved, messageId: worker.received[0]!.messageId });
+      const lifecycle = await worker.withDb((db) => db.getBrokerLifecycle(PERSON_ID, "spokeo", new Date()));
+      expect(lifecycle?.stage).not.toBe("escalated");
     }, 20_000);
   });
 });

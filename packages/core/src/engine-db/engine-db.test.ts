@@ -8,6 +8,7 @@ import { personToPiiProfile } from "../people/person-commands.js";
 import type { Household, PersonRecord } from "../people/types.js";
 import { EngineDatabase } from "./database.js";
 import { ensureHouseholdEngineDbKey } from "./crypto.js";
+import type { EmailSendLetter } from "./types.js";
 
 const PERSON_ID = "11111111-1111-4111-8111-111111111111";
 
@@ -368,5 +369,301 @@ describe("Spec 022 EngineDatabase", () => {
     expect(posture.maxPageCount).toBe(262144);
     // load_extension SQL function MUST be disabled (allowExtension: false)
     expect(() => db.unsafeExecForTest("SELECT load_extension('nonexistent');")).toThrow();
+  });
+});
+
+describe("Spec 032 open email sends", () => {
+  const OTHER_PERSON_ID = "22222222-2222-4222-8222-222222222222";
+  const START = new Date("2026-12-27T12:00:00.000Z");
+  const after = (ms: number) => new Date(START.getTime() + ms);
+  const FIVE_MINUTES = 5 * 60_000;
+  const target = { personId: PERSON_ID, brokerId: "spokeo" };
+  const claimOf = (id: string, claimedAt = START) => ({ id, ...target, claimedAt: claimedAt.toISOString() });
+
+  function makeLetter(overrides: Partial<EmailSendLetter> = {}): EmailSendLetter {
+    return {
+      kind: "initial",
+      message: {
+        from: "optout_spokeo@example.com",
+        to: "privacy@broker.example",
+        subject: "Deletion Request for Jordan Canary",
+        text: "Please delete 742 Evergreen Canary Terrace.",
+        messageId: "<letter-1@example.com>",
+      },
+      request: {
+        ref: "req-aa11bb22",
+        state: "sent",
+        sentAt: START.toISOString(),
+        dueAt: after(45 * 86_400_000).toISOString(),
+        refusalCount: 0,
+        lastUpdatedAt: START.toISOString(),
+        transport: "smtp",
+        messageId: "<letter-1@example.com>",
+      },
+      stageUpdate: {
+        stage: "awaiting_broker_response",
+        optOutChannel: "email",
+        eventType: "email_sent",
+        summaryCode: "EMAIL_OPT_OUT_SENT",
+        at: START.toISOString(),
+      },
+      ...overrides,
+    };
+  }
+
+  function openTwoConnections() {
+    const dbPath = createTempDbPath();
+    const key = ensureHouseholdEngineDbKey(makeHousehold(makeSyntheticPerson()));
+    return {
+      dbPath,
+      first: trackDb(new EngineDatabase(dbPath, key)),
+      second: trackDb(new EngineDatabase(dbPath, key)),
+    };
+  }
+
+  it("Spec 032 AC-2: two connections cannot open a send for the same member and broker", () => {
+    const { first, second } = openTwoConnections();
+
+    expect(first.openEmailSend({ id: "send-1", ...target, now: START }).outcome).toBe("opened");
+    expect(second.openEmailSend({ id: "send-2", ...target, now: START })).toMatchObject({
+      outcome: "blocked",
+      send: { id: "send-1", status: "claimed" },
+    });
+    // The same job cannot take over its own running send either.
+    expect(second.openEmailSend({ id: "send-1", ...target, now: START }).outcome).toBe("blocked");
+
+    expect(second.openEmailSend({ id: "send-3", ...target, brokerId: "beenverified", now: START }).outcome).toBe(
+      "opened",
+    );
+    expect(second.openEmailSend({ id: "send-4", ...target, personId: OTHER_PERSON_ID, now: START }).outcome).toBe(
+      "opened",
+    );
+  });
+
+  it("Spec 032 AC-2: a claim is ignored after 5 minutes, and its late owner cannot send", () => {
+    const { first, second } = openTwoConnections();
+    first.openEmailSend({ id: "send-1", ...target, now: START });
+
+    expect(second.openEmailSend({ id: "send-2", ...target, now: after(FIVE_MINUTES - 1) }).outcome).toBe("blocked");
+    expect(second.openEmailSend({ id: "send-2", ...target, now: after(FIVE_MINUTES) }).outcome).toBe("opened");
+
+    expect(() => first.startEmailSend(claimOf("send-1"), makeLetter(), after(FIVE_MINUTES))).toThrow(/no longer open/i);
+    expect(second.getOpenEmailSend(target.personId, target.brokerId, after(FIVE_MINUTES))).toMatchObject({
+      id: "send-2",
+      status: "claimed",
+    });
+  });
+
+  it("Spec 032 AC-2: a claim that is 5 minutes old cannot send, even if no one else has tried", () => {
+    const { first, second } = openTwoConnections();
+    first.openEmailSend({ id: "send-1", ...target, now: START });
+
+    // Others may already have changed the request, because they ignore this claim.
+    expect(second.getOpenEmailSend(target.personId, target.brokerId, after(FIVE_MINUTES))).toBeUndefined();
+    expect(() => first.startEmailSend(claimOf("send-1"), makeLetter(), after(FIVE_MINUTES))).toThrow(/no longer open/i);
+    first.startEmailSend(claimOf("send-1"), makeLetter(), after(FIVE_MINUTES - 1));
+    expect(first.getOpenEmailSend(target.personId, target.brokerId, after(FIVE_MINUTES))?.status).toBe("sending");
+  });
+
+  it("Spec 032 AC-9: lists a letter for a day from the hand-over on, unless it is unconfirmed", () => {
+    const { first, second } = openTwoConnections();
+    const sent = [{ messageId: "<letter-1@example.com>", sentAt: START.toISOString() }];
+    first.openEmailSend({ id: "send-1", ...target, now: START });
+    expect(second.listRecentSmtpLetters(START)).toEqual([]);
+
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
+    expect(second.listRecentSmtpLetters(after(FIVE_MINUTES - 1))).toEqual(sent);
+    expect(second.listRecentSmtpLetters(after(FIVE_MINUTES))).toEqual([]);
+
+    first.markEmailSendAccepted("send-1", makeLetter());
+    expect(second.listRecentSmtpLetters(after(FIVE_MINUTES))).toEqual(sent);
+    // The vault may have no place for the letter, for example because its member was removed.
+    first.finishEmailSend({ id: "send-1", ...target }, { requestSaved: false });
+    expect(second.listRecentSmtpLetters(after(86_400_000))).toEqual(sent);
+    expect(second.listRecentSmtpLetters(after(86_400_001))).toEqual([]);
+  });
+
+  it("Spec 032 AC-9: does not list replies or letters that were marked as sent by hand", () => {
+    const { first } = openTwoConnections();
+    const at = { ...target, createdAt: START.toISOString() };
+    first.recordEmailMessage({ ...at, direction: "outbound", kind: "initial" });
+    first.recordEmailMessage({ ...at, direction: "inbound", kind: "reply", messageId: "<reply-1@example.com>" });
+    expect(first.listRecentSmtpLetters(START)).toEqual([]);
+  });
+
+  it("Spec 032 AC-2: a paused job cannot use the claim of its restarted copy", () => {
+    const { first, second } = openTwoConnections();
+    first.openEmailSend({ id: "job-1", ...target, now: START });
+    const restartedAt = after(FIVE_MINUTES);
+    expect(second.openEmailSend({ id: "job-1", ...target, now: restartedAt }).outcome).toBe("opened");
+
+    // Its letter is older than the checks that the restarted copy still has to make.
+    expect(() => first.startEmailSend(claimOf("job-1"), makeLetter(), restartedAt)).toThrow(/no longer open/i);
+    first.cancelEmailSend(claimOf("job-1"));
+    second.startEmailSend(claimOf("job-1", restartedAt), makeLetter(), restartedAt);
+    expect(first.getOpenEmailSend(target.personId, target.brokerId, restartedAt)?.status).toBe("sending");
+  });
+
+  it("Spec 032 AC-7: a send that never reported back becomes unconfirmed after 5 minutes", () => {
+    const { first, second } = openTwoConnections();
+    first.openEmailSend({ id: "send-1", ...target, now: START });
+    // The 5 minutes start again when the letter is handed over.
+    first.startEmailSend(claimOf("send-1"), makeLetter(), after(60_000));
+
+    const statusAt = (ms: number) =>
+      second.getOpenEmailSend(target.personId, target.brokerId, after(60_000 + ms))?.status;
+    expect(statusAt(FIVE_MINUTES - 1)).toBe("sending");
+    expect(statusAt(FIVE_MINUTES)).toBe("unconfirmed");
+
+    const later = after(60_000 + FIVE_MINUTES);
+    expect(second.openEmailSend({ id: "send-1", ...target, now: later })).toMatchObject({
+      outcome: "blocked",
+      send: { id: "send-1", status: "unconfirmed" },
+    });
+  });
+
+  it("Spec 032 AC-4: only the named unconfirmed send can be replaced", () => {
+    const { first, second } = openTwoConnections();
+    first.openEmailSend({ id: "send-1", ...target, now: START });
+    expect(second.openEmailSend({ id: "send-2", ...target, replacesId: "send-1", now: START }).outcome).toBe("blocked");
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
+    expect(second.openEmailSend({ id: "send-2", ...target, replacesId: "send-1", now: START }).outcome).toBe("blocked");
+    first.markEmailSendUnconfirmed("send-1");
+
+    expect(second.openEmailSend({ id: "send-2", ...target, replacesId: "send-0", now: START }).outcome).toBe("blocked");
+    expect(second.openEmailSend({ id: "send-2", ...target, replacesId: "send-1", now: START }).outcome).toBe("opened");
+    expect(first.openEmailSend({ id: "send-3", ...target, replacesId: "send-1", now: START }).outcome).toBe("blocked");
+  });
+
+  it("Spec 032 AC-4: a refused or abandoned resend brings back the warning about the first letter", () => {
+    const { first } = openTwoConnections();
+    first.openEmailSend({ id: "send-1", ...target, now: START });
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
+    first.markEmailSendUnconfirmed("send-1");
+    const unconfirmed = { id: "send-1", status: "unconfirmed", letter: makeLetter() };
+
+    first.openEmailSend({ id: "send-2", ...target, replacesId: "send-1", now: START });
+    first.cancelEmailSend(claimOf("send-2"));
+    expect(first.getOpenEmailSend(target.personId, target.brokerId, START)).toMatchObject(unconfirmed);
+
+    // Refused by the server after it was started.
+    first.openEmailSend({ id: "send-3", ...target, replacesId: "send-1", now: START });
+    first.startEmailSend(claimOf("send-3"), makeLetter({ kind: "follow_up" }), START);
+    first.cancelEmailSend(claimOf("send-3"));
+    expect(first.getOpenEmailSend(target.personId, target.brokerId, START)).toMatchObject({
+      id: "send-3",
+      status: "sending",
+    });
+    first.cancelEmailSend(claimOf("send-3"), { wasRefused: true });
+    expect(first.getOpenEmailSend(target.personId, target.brokerId, START)).toMatchObject(unconfirmed);
+
+    // Abandoned while the letter was still being prepared.
+    first.openEmailSend({ id: "send-4", ...target, replacesId: "send-1", now: START });
+    const later = after(FIVE_MINUTES);
+    expect(first.getOpenEmailSend(target.personId, target.brokerId, later)).toMatchObject(unconfirmed);
+    expect(first.openEmailSend({ id: "send-5", ...target, now: later })).toMatchObject({
+      outcome: "blocked",
+      send: unconfirmed,
+    });
+  });
+
+  it("Spec 032 AC-8: only an unconfirmed send can be dismissed", () => {
+    const { first } = openTwoConnections();
+    first.openEmailSend({ id: "send-1", ...target, now: START });
+    const send = { id: "send-1", ...target };
+    expect(first.dismissEmailSend(send, START)).toBe(false);
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
+    expect(first.dismissEmailSend(send, START)).toBe(false);
+    first.markEmailSendUnconfirmed("send-1");
+    expect(first.dismissEmailSend({ ...send, id: "send-0" }, START)).toBe(false);
+    expect(first.dismissEmailSend(send, START)).toBe(true);
+    expect(first.getOpenEmailSend(target.personId, target.brokerId, START)).toBeUndefined();
+  });
+
+  it("Spec 032 AC-7: finishing records the letter once, and its job can never open it again", () => {
+    const { first, second } = openTwoConnections();
+    const person = makeSyntheticPerson();
+    first.recordSearchListings(PERSON_ID, "spokeo", makeScoredCandidates(2, person), {
+      observedAt: START.toISOString(),
+    });
+    const send = { id: "job-1", ...target };
+    first.openEmailSend({ ...send, now: START });
+    first.startEmailSend(claimOf("job-1"), makeLetter(), START);
+    first.markEmailSendAccepted("job-1", makeLetter());
+    expect(second.getOpenEmailSend(target.personId, target.brokerId, after(FIVE_MINUTES * 10))?.status).toBe("accepted");
+
+    expect(first.finishEmailSend(send, { requestSaved: true })).toBe(true);
+    expect(second.finishEmailSend(send, { requestSaved: true })).toBe(false);
+
+    expect(second.getOpenEmailSend(target.personId, target.brokerId, START)).toBeUndefined();
+    expect(second.listEmailMessages(PERSON_ID, "spokeo")).toMatchObject([
+      {
+        id: "job-1",
+        kind: "initial",
+        referenceId: "req-aa11bb22",
+        recipient: "privacy@broker.example",
+        messageId: "<letter-1@example.com>",
+        createdAt: START.toISOString(),
+      },
+    ]);
+    expect(second.listObservedListings(PERSON_ID, "spokeo", { status: "active" })).toEqual([]);
+    expect(second.getBrokerLifecycle(PERSON_ID, "spokeo")?.stage).toBe("awaiting_broker_response");
+    expect(second.openEmailSend({ ...send, now: after(FIVE_MINUTES) })).toEqual({
+      outcome: "already_sent",
+      sentAt: START.toISOString(),
+    });
+  });
+
+  it("Spec 032 AC-6: finishing leaves the stage alone when a newer status was kept", () => {
+    const { first } = openTwoConnections();
+    first.recordSearchListings(PERSON_ID, "spokeo", makeScoredCandidates(2, makeSyntheticPerson()), {
+      observedAt: START.toISOString(),
+    });
+    const stage = first.getBrokerLifecycle(PERSON_ID, "spokeo")?.stage;
+    const send = { id: "send-1", ...target };
+    first.openEmailSend({ ...send, now: START });
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
+    first.markEmailSendAccepted("send-1", makeLetter());
+
+    expect(first.finishEmailSend(send, { requestSaved: false })).toBe(true);
+    expect(first.listEmailMessages(PERSON_ID, "spokeo")).toHaveLength(1);
+    expect(first.getBrokerLifecycle(PERSON_ID, "spokeo")?.stage).toBe(stage);
+    // The letter went out, so no other first letter may be sent for these listings.
+    expect(first.listObservedListings(PERSON_ID, "spokeo", { status: "active" })).toEqual([]);
+  });
+
+  it.each([{ requestSaved: true }, { requestSaved: false }])(
+    "Spec 032 AC-2: a first letter covers only listings found before it was handed over ($requestSaved)",
+    ({ requestSaved }) => {
+      const { first, second } = openTwoConnections();
+      const [known, foundLater] = makeScoredCandidates(2, makeSyntheticPerson());
+      first.recordSearchListings(PERSON_ID, "spokeo", [known!], { observedAt: START.toISOString() });
+      const send = { id: "send-1", ...target };
+      first.openEmailSend({ ...send, now: START });
+      first.startEmailSend(claimOf("send-1"), makeLetter(), START);
+      second.recordSearchListings(PERSON_ID, "spokeo", [known!, foundLater!], { observedAt: after(1_000).toISOString() });
+      first.markEmailSendAccepted("send-1", makeLetter());
+      first.finishEmailSend(send, { requestSaved });
+
+      const active = first.listObservedListings(PERSON_ID, "spokeo", { status: "active" });
+      expect(active.map((listing) => listing.candidate.candidateId)).toEqual([foundLater!.candidate.candidateId]);
+      expect(first.getBrokerLifecycle(PERSON_ID, "spokeo")?.activeListingCount).toBe(1);
+    },
+  );
+
+  it("Spec 032 AC-2: an open send is unreadable in the database files", () => {
+    const { first, dbPath } = openTwoConnections();
+    first.openEmailSend({ id: "send-1", ...target, now: START });
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
+    first.markEmailSendUnconfirmed("send-1");
+    first.openEmailSend({ id: "send-2", ...target, replacesId: "send-1", now: START });
+
+    for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+      if (!existsSync(file)) continue;
+      const bytes = readFileSync(file).toString("latin1");
+      for (const secret of ["Jordan Canary", "Evergreen", "privacy@broker.example", "letter-1@", "req-aa11bb22"]) {
+        expect(bytes).not.toContain(secret);
+      }
+    }
   });
 });
