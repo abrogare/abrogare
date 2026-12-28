@@ -4,7 +4,7 @@ title: "Send each broker letter at most once"
 status: approved # draft | approved | implemented | superseded
 lane: full
 created: "2026-12-27"
-updated: "2026-12-27"
+updated: "2026-12-28"
 pr: ""
 ---
 
@@ -45,6 +45,9 @@ pr: ""
 ## Non-Goals
 
 - Two devices that send for the same vault before they sync.
+- Two server processes that save the same vault at the same moment (#170). The later
+  save can drop the earlier one, including a sent letter.
+- One letter for several listings at a broker, or one request per listing (#187).
 - Copies of sent letters in the mailbox, or looking there after an unclear send.
 - Letters sent by hand through `mailto:` or Copy.
 - Counting unconfirmed sends toward the daily limit.
@@ -96,8 +99,9 @@ pr: ""
 - **Slow start:** a claim that is 5 minutes old can no longer send, because others
   already ignore it. Nothing is sent. The user can try again, and a job does so itself.
   A job that restarts gets a new claim, and its paused older run cannot use that one.
-- **New listings:** a first letter covers the listings that were known when it was
-  handed over. A listing found while it is being sent stays open for its own letter.
+- **New listings:** a first letter names one listing, but closes every listing at that
+  broker that was known when it was handed over, as before this change (#187). A
+  listing found while the letter is being sent stays open for its own letter.
 - **Clear refusal:** any 4xx or 5xx answer, or a failure before the letter was
   handed over. Nothing was sent.
 - **No clear answer:** the connection was lost after the letter was handed over,
@@ -106,6 +110,14 @@ pr: ""
   saved. Other reference, no request, or a later letter already saved: nothing is
   saved. The stage stays, and the sweep does not repeat a final notice that was
   already sent for the same deadline.
+- **Request changed just before the hand-over:** the request is read again once the send
+  is open. If it changed, nothing is sent.
+- **Sweep while a letter is being saved:** the changed request briefly looks as if it had
+  no letter, so the sweep can queue the same one again. A job from the sweep checks the
+  letters already sent before it sends its own. One that the user queued is still sent.
+- **Warning cleared:** sending again, or marking another letter as sent, cancels the job
+  behind the unconfirmed letter. After a restart, that job would otherwise send it again.
+  A late error from its paused older run does not start it again.
 - **Two server processes on one vault:** each checks the vault again after its send
   is open, so a letter that the other one just sent makes the preview outdated.
 - **Vault locked or server stopped:** before the hand-over nothing is sent. After

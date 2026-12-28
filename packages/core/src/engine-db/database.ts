@@ -1468,6 +1468,7 @@ export class EngineDatabase {
       if (open && !isReplacement) return { outcome: "blocked", send: open };
 
       this.deleteEmailSend(personId, brokerId);
+      if (open) this.cancelJobOfSend(open.id, now);
       const claimedAt = now.toISOString();
       this.insertEmailSend(
         { id, personId, brokerId, status: "claimed", startedAt: claimedAt },
@@ -1504,7 +1505,8 @@ export class EngineDatabase {
   /**
    * Stores the letter just before it is handed to the mail server. Throws if the claim was
    * lost or ran out, because others may have sent a letter or changed the request since.
-   * A first letter covers the listings that are active now, not ones found while it is sent.
+   * For a first letter, it also stores which listings are active now. Only those are closed
+   * once the letter is accepted, not ones found while it is being sent.
    */
   startEmailSend(claim: EmailSendClaim, letter: EmailSendLetter, now: Date = new Date()): void {
     const { id, personId, brokerId, claimedAt } = claim;
@@ -1565,8 +1567,24 @@ export class EngineDatabase {
       const open = this.getOpenEmailSend(send.personId, send.brokerId, now);
       if (open?.id !== send.id || open.status !== "unconfirmed") return false;
       this.deleteEmailSend(send.personId, send.brokerId);
+      this.cancelJobOfSend(send.id, now);
       return true;
     });
+  }
+
+  /**
+   * Stops the job behind an unconfirmed letter once the user has dealt with the warning.
+   * Without the warning, nothing else would keep a restarted job from sending it again.
+   */
+  private cancelJobOfSend(id: string, now: Date): void {
+    const nowIso = now.toISOString();
+    this.db
+      .prepare(
+        `UPDATE jobs
+            SET status = 'cancelled', finished_at = ?, updated_at = ?
+          WHERE id = ? AND status IN ('queued', 'awaiting_approval', 'running', 'failed')`,
+      )
+      .run(nowIso, nowIso, id);
   }
 
   /**
@@ -1804,11 +1822,13 @@ export class EngineDatabase {
 
     return this.runInTransaction(() => {
       const row = this.db
-        .prepare("SELECT attempts, max_attempts FROM jobs WHERE id = ?")
-        .get(jobId) as { attempts: number; max_attempts: number } | undefined;
+        .prepare("SELECT status, attempts, max_attempts FROM jobs WHERE id = ?")
+        .get(jobId) as { status: EngineJobStatus; attempts: number; max_attempts: number } | undefined;
       if (!row) {
         return { status: "failed" as const };
       }
+      // A job that was cancelled while it ran must not start again because of a late error.
+      if (row.status === "cancelled") return { status: row.status };
 
       if (opts.retryable && row.attempts < row.max_attempts) {
         const delayMs = schedule[Math.min(Math.max(0, row.attempts - 1), schedule.length - 1)] ?? 60_000;

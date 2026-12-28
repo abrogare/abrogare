@@ -764,6 +764,38 @@ describe("Spec 032: the worker sends each letter once", () => {
     expect(worker.openSend(after(6))).toMatchObject({ id, status: "unconfirmed" });
   });
 
+  it.each(["marked another letter as sent", "sent another letter"])(
+    "Spec 032 AC-7: a job does not repeat its unconfirmed letter after the user %s",
+    async (action) => {
+      const worker = setup();
+      const id = worker.queue("email_opt_out");
+      const send = { id, ...worker.target };
+      worker.db.openEmailSend({ ...send, now: NOW });
+      worker.db.startEmailSend(claimedNow(send), letter(), NOW);
+      // Its process stopped before the mail server answered, and both actions clear the warning.
+      if (action === "sent another letter") {
+        const other = { id: "manual-1", ...worker.target };
+        const notice: EmailSendLetter = { ...letter(), kind: "final_notice" };
+        worker.db.openEmailSend({ ...other, replacesId: id, now: after(6) });
+        worker.db.startEmailSend({ ...other, claimedAt: after(6).toISOString() }, notice, after(6));
+        worker.db.markEmailSendAccepted(other.id, notice);
+        worker.db.finishEmailSend(other, { requestSaved: true, now: after(6) });
+      } else {
+        expect(worker.db.dismissEmailSend(send, after(6))).toBe(true);
+      }
+
+      await worker.run(after(6));
+      expect(worker.emailed).toEqual([]);
+      expect(worker.job(id)?.status).toBe("cancelled");
+
+      // The first run was only paused, and now reports an error that would normally be retried.
+      worker.db.failJob(id, "SENT_LETTER_NOT_SAVED", { retryable: true, now: after(7) });
+      await worker.run(after(24 * 60));
+      expect(worker.emailed).toEqual([]);
+      expect(worker.job(id)?.status).toBe("cancelled");
+    },
+  );
+
   it("Spec 032 AC-7: a restarted job saves its accepted letter instead of sending it again", async () => {
     const settled: string[] = [];
     const worker = setup({
@@ -914,6 +946,45 @@ describe("Spec 032: the worker sends each letter once", () => {
         });
       }
       expect(worker.followUps()).toEqual([]);
+    });
+
+    it.each([
+      { kind: "final_notice" as const, state: "final_notice_sent" as const, slaDueAt: OVERDUE },
+      { kind: "follow_up" as const, state: "sent" as const, slaDueAt: NOT_DUE },
+    ])("Spec 032 AC-7: a $kind is not repeated if the sweep ran while it was being saved", async ({ kind, state, slaDueAt }) => {
+      const worker = setupSweep(slaDueAt, makeRequest());
+      const saved = makeRequest({ state, messageId: "<sent@example.com>", lastUpdatedAt: SENT_AT });
+      const sent: EmailSendLetter = { ...letter(), kind, request: saved };
+      const send = { id: "send-1", ...worker.target };
+      worker.db.openEmailSend({ ...send, now: NOW });
+      worker.db.startEmailSend(claimedNow(send), sent, NOW);
+      worker.db.markEmailSendAccepted(send.id, sent);
+      // The vault is saved first, so for a moment the changed request seems to have had no letter.
+      setRequest(worker.person, BROKER, saved);
+      const [repeated] = worker.followUps();
+      worker.db.finishEmailSend(send, { requestSaved: true, now: NOW });
+
+      await worker.run(sweepAt);
+      await worker.run(sweepAt);
+      expect(worker.job(repeated!.jobId)?.resultSummaryCode).toBe("FOLLOW_UP_OUTDATED");
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 032 AC-5: a follow-up that the user queued is sent even after an earlier reminder", async () => {
+      const worker = setupSweep(NOT_DUE, makeRequest());
+      worker.db.recordEmailMessage({
+        ...worker.target,
+        direction: "outbound",
+        kind: "follow_up",
+        referenceId: makeRequest().ref,
+        createdAt: SENT_AT,
+        subject: "Follow-up",
+        body: "Status check",
+      });
+      const requestVersion = emailRequestVersion(makeRequest());
+      worker.queue("email_follow_up", { kind: "follow_up_1", requestVersion });
+      await worker.run(sweepAt);
+      expect(worker.emailed).toEqual(["follow_up_1"]);
     });
 
     it("Spec 032 AC-5: a reminder for an old request does not replace the one for the new request", () => {

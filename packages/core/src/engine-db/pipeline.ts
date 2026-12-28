@@ -412,6 +412,24 @@ export interface SlaSweepResult {
 const DAY_MS = 86_400_000;
 
 /**
+ * Whether the reminder or final notice that is due was already sent for this request.
+ * A final notice belongs to one deadline, so one from before `dueAt` does not count.
+ */
+function isFollowUpSent(
+  db: EngineDatabase,
+  request: { personId: string; brokerId: string; ref: string },
+  kind: "follow_up_1" | "final_notice",
+  dueAt?: string,
+): boolean {
+  const letters = db.listSentLetters(request.personId, request.brokerId, request.ref);
+  if (kind === "follow_up_1") return letters.some((m) => m.kind === "follow_up" || m.kind === "final_notice");
+  return (
+    dueAt !== undefined &&
+    letters.some((m) => m.kind === "final_notice" && Date.parse(m.createdAt) >= Date.parse(dueAt))
+  );
+}
+
+/**
  * Deterministic SLA Follow-Up, Confirmation-Link, IMAP Poll, and Re-Search
  * Verification Scheduler (Spec 023 AC-4 & AC-5).
  *
@@ -455,11 +473,10 @@ export function evaluateSlaAndVerificationJobs(
       const request = person.brokerRunHistory[lc.brokerId]?.emailRequest;
       const openRequest = request && !isEmailRequestDone(request) ? request : undefined;
       const requestVersion = emailRequestVersion(openRequest);
-      const lettersSent = () =>
-        openRequest ? db.listSentLetters(person.id, lc.brokerId, openRequest.ref) : [];
       // A reply that arrives during a final notice keeps the stage, so the stage alone cannot tell.
-      const isFinalNoticeSent = (dueAt: string) =>
-        lettersSent().some((m) => m.kind === "final_notice" && Date.parse(m.createdAt) >= Date.parse(dueAt));
+      const isSent = (kind: "follow_up_1" | "final_notice", dueAt?: string) =>
+        openRequest !== undefined &&
+        isFollowUpSent(db, { personId: person.id, brokerId: lc.brokerId, ref: openRequest.ref }, kind, dueAt);
 
       // 1. Overdue SLA -> Final Notice + Escalation
       if (
@@ -467,7 +484,7 @@ export function evaluateSlaAndVerificationJobs(
         (lc.stage === "awaiting_broker_response" || lc.stage === "email_sent") &&
         lc.slaDueAt &&
         Date.parse(lc.slaDueAt) <= nowMs &&
-        !isFinalNoticeSent(lc.slaDueAt)
+        !isSent("final_notice", lc.slaDueAt)
       ) {
         const res = db.enqueueJob({
           personId: person.id,
@@ -477,7 +494,7 @@ export function evaluateSlaAndVerificationJobs(
           priority: 15,
           runAfter: nowIso,
           dedupeKey: `final_notice:${person.id}:${lc.brokerId}:${lc.slaDueAt.slice(0, 10)}:${requestVersion}`,
-          payload: { kind: "final_notice", slaDueAt: lc.slaDueAt, requestVersion },
+          payload: { kind: "final_notice", slaDueAt: lc.slaDueAt, requestVersion, fromSweep: true },
         });
         enqueued.push({
           jobId: res.id,
@@ -496,8 +513,7 @@ export function evaluateSlaAndVerificationJobs(
         lc.lastActionAt &&
         nowMs - Date.parse(lc.lastActionAt) >= followUp1Ms
       ) {
-        const alreadyFollowedUp = lettersSent().some((m) => m.kind === "follow_up" || m.kind === "final_notice");
-        if (!alreadyFollowedUp) {
+        if (!isSent("follow_up_1")) {
           const res = db.enqueueJob({
             personId: person.id,
             brokerId: lc.brokerId,
@@ -506,7 +522,7 @@ export function evaluateSlaAndVerificationJobs(
             priority: 25,
             runAfter: nowIso,
             dedupeKey: `follow_up_1:${person.id}:${lc.brokerId}:${requestVersion}`,
-            payload: { kind: "follow_up_1", requestVersion },
+            payload: { kind: "follow_up_1", requestVersion, fromSweep: true },
           });
           enqueued.push({
             jobId: res.id,
@@ -1035,6 +1051,13 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
           }
 
           const kind = job.payload?.kind === "final_notice" ? "final_notice" : "follow_up_1";
+          // The sweep may have queued this job while the same letter was still being saved.
+          // A follow-up that the user queued is sent even if it is not the first one.
+          const dueAt = typeof job.payload?.slaDueAt === "string" ? job.payload.slaDueAt : undefined;
+          const target = { personId: person.id, brokerId: adapter.brokerId, ref: request.ref };
+          if (job.payload?.fromSweep === true && isFollowUpSent(deps.db, target, kind, dueAt)) {
+            return { summaryCode: "FOLLOW_UP_OUTDATED" };
+          }
           const summaryCode = kind === "final_notice" ? "FINAL_NOTICE_SENT" : "FOLLOW_UP_1_SENT";
           const stageUpdate: ClaimedEmail["stageUpdate"] = ({ sentAt, slaDueAt }) => ({
             stage: kind === "final_notice" ? "escalated" : "awaiting_broker_response",
