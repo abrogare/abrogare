@@ -80,7 +80,7 @@ All `ABROGARE_*` variables also honor legacy `OPTOUTOS_*` aliases where document
 
 | `email-send` answer | Meaning | What to do |
 |---|---|---|
-| `409` | The `previewId` is missing or outdated, or another letter to this broker is being sent. Nothing was sent | Request a new draft |
+| `409` | The `previewId` is missing, outdated, or from another member, broker, or kind of letter, or another letter to this broker is being sent. Nothing was sent | Request a new draft |
 | `502` | The mail server refused the letter, or it could not be handed over. Nothing was sent | Read `error`, fix the cause, and send again with the same `previewId` |
 | `502` with `emailMayHaveSent: true` | The mail server gave no clear answer | Request a new draft and show its `sendWarning`. Do not send again without asking the user |
 | `500` with `emailSent: true` | The letter was sent but not saved to the vault. Each later draft, send, or status change tries to save it again. If the engine database could not record the answer either, nothing is saved automatically: after five minutes, `email-draft` returns a `sendWarning` instead | Do not send again. If the warning appears, let the user record the letter with `email-status` |

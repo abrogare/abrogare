@@ -60,8 +60,8 @@ pr: ""
 ## Acceptance Criteria
 
 - **AC-1:** One `previewId` SHALL send at most one email, including when two
-  requests arrive together. IF `previewId` is missing or outdated, THEN THE
-  SYSTEM SHALL send nothing. (#171)
+  requests arrive together. IF `previewId` is missing, outdated, or from another
+  member, broker, or kind of letter, THEN THE SYSTEM SHALL send nothing. (#171)
 - **AC-2:** WHILE a send is open for a member and broker, THE SYSTEM SHALL refuse
   or postpone another send for them. It SHALL NOT refuse or postpone a send for
   another member or broker. (#174)

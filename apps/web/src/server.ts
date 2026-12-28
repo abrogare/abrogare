@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { serve, type ServerType } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer as createHttpsServer } from "node:https";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
@@ -438,14 +438,23 @@ function nextLetterReference(
   return reference && !isEmailReferenceUsed(household, reference) ? reference : undefined;
 }
 
-/** Identifies what a preview was based on. A letter is only sent while this is still the same. */
+/**
+ * Identifies one preview: who and what the letter is for, and what it was based on.
+ * A letter is only sent while all of this is still the same.
+ */
 function emailPreviewId(
+  letter: { personId: string; brokerId: string; kind: string },
   request: BrokerEmailRequest | undefined,
   openSend: OpenEmailSend | undefined,
 ): string {
-  const version = emailRequestVersion(request);
-  const unconfirmed = unconfirmedSend(openSend);
-  return unconfirmed ? `${version}.${unconfirmed.id}` : version;
+  const parts = [
+    letter.personId,
+    letter.brokerId,
+    letter.kind,
+    emailRequestVersion(request),
+    unconfirmedSend(openSend)?.id ?? null,
+  ];
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
 /** What the user must know before sending another letter to the same broker. */
@@ -4729,7 +4738,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
     return c.json({
       draft,
-      previewId: emailPreviewId(existing, openSend),
+      previewId: emailPreviewId({ personId, brokerId, kind: String(kind) }, existing, openSend),
       ...(sendWarning ? { sendWarning } : {}),
       broker: {
         brokerId: target.brokerId,
@@ -5269,7 +5278,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       }
 
       // Each confirmation is for one letter, so the request must still be as it was in the preview.
-      if (body.previewId !== emailPreviewId(existing, openSend)) {
+      if (body.previewId !== emailPreviewId({ personId, brokerId, kind }, existing, openSend)) {
         return c.json({ error: OUTDATED_LETTER_ERROR }, 409);
       }
 

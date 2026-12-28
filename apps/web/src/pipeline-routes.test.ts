@@ -739,7 +739,9 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
     };
 
     /** A server with a fake mail server that answers only when the test lets it. */
-    async function setup(opts: { request?: BrokerEmailRequest; brokerIds?: string[] } = {}) {
+    async function setup(
+      opts: { request?: BrokerEmailRequest; brokerIds?: string[]; otherPersonId?: string } = {},
+    ) {
       const store = new LocalEncryptedFileStore(storePath, PASSPHRASE);
       const seeded = await store.load();
       seeded.people[0]!.brokerRunHistory = Object.fromEntries(
@@ -769,6 +771,9 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
           maxEmailsPerDay: 15,
         },
       };
+      if (opts.otherPersonId) {
+        seeded.people.push({ ...structuredClone(seeded.people[0]!), id: opts.otherPersonId });
+      }
       await store.save(seeded);
 
       const received: SmtpMessage[] = [];
@@ -798,8 +803,8 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
           headers: { "content-type": "application/json", cookie, origin: ORIGIN },
           body: JSON.stringify(body),
         });
-      const broker = (brokerId: string, route: string, body: object) =>
-        post(`/api/people/${PERSON_ID}/brokers/${brokerId}/${route}`, body);
+      const broker = (brokerId: string, route: string, body: object, personId = PERSON_ID) =>
+        post(`/api/people/${personId}/brokers/${brokerId}/${route}`, body);
       const letterFor = (brokerId: string) => ({ kind: "initial", candidateId: `cand-${brokerId}` });
 
       return {
@@ -814,8 +819,8 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
           expect(res.status).toBe(200);
           return (await res.json()) as { previewId: string; sendWarning?: string };
         },
-        send: (previewId: string, brokerId = "spokeo") =>
-          broker(brokerId, "email-send", { ...letterFor(brokerId), previewId }),
+        send: (previewId: string, brokerId = "spokeo", personId = PERSON_ID) =>
+          broker(brokerId, "email-send", { ...letterFor(brokerId), previewId }, personId),
         setStatus: (body: object) => broker("spokeo", "email-status", body),
         queue: async (jobType: string, extra: object = {}, brokerId = "spokeo") => {
           const res = await post("/api/engine/jobs", {
@@ -856,6 +861,19 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
     const waitForLetters = (worker: Setup, count: number) =>
       vi.waitFor(() => expect(worker.received).toHaveLength(count), { timeout: 8000, interval: 50 });
     const settle = () => new Promise((resolve) => setTimeout(resolve, 700));
+
+    const OTHER_PERSON_ID = "55555555-5555-4555-8555-555555555555";
+    it.each([
+      { other: "member", brokerId: "spokeo", personId: OTHER_PERSON_ID },
+      { other: "broker", brokerId: "whitepages", personId: PERSON_ID },
+    ])("Spec 032 AC-1: a preview cannot send a letter for another $other", async ({ brokerId, personId }) => {
+      const worker = await setup({ brokerIds: ["spokeo", "whitepages"], otherPersonId: OTHER_PERSON_ID });
+      const { previewId } = await worker.preview();
+
+      expect((await worker.send(previewId, brokerId, personId)).status).toBe(409);
+      expect(worker.received).toEqual([]);
+      expect((await worker.send(previewId)).status).toBe(200);
+    });
 
     it("Spec 032 AC-2: refuses a manual send while the worker is sending", async () => {
       const worker = await setup();

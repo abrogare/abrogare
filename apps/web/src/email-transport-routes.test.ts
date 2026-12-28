@@ -477,6 +477,17 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
       expect(sendSmtpEmailFn).not.toHaveBeenCalled();
     });
 
+    it("Spec 032 AC-1: a preview cannot send another kind of letter", async () => {
+      const { sendSmtpEmailFn, request, preview, post } = await setupOldCaliforniaListing();
+      const { draft } = await preview(letter);
+      await post("email-status", { action: "mark_sent", candidateId: "cand-1", referenceId: draft.referenceId });
+      const { previewId } = await preview({ kind: "overdue_reminder" });
+
+      expect((await request("email-send", { kind: "final_notice", previewId })).status).toBe(409);
+      expect(sendSmtpEmailFn).not.toHaveBeenCalled();
+      expect((await request("email-send", { kind: "overdue_reminder", previewId })).status).toBe(200);
+    });
+
     it("Spec 032 AC-1: a second server process does not send a letter that the first one just sent", async () => {
       const { sendSmtpEmailFn, request, preview, personId, startServer } = await setupOldCaliforniaListing();
       const { previewId } = await preview(letter);
