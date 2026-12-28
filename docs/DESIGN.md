@@ -360,6 +360,19 @@ headers, and CIS/DISA STIG container hardening.
   `broker_events`, encrypted `email_messages`, and a crash-recoverable `jobs` queue exposed via
   `GET /api/people/:id/brokers/:brokerId/timeline`, `GET /api/engine/queue`, and
   `POST /api/engine/jobs` (`/approve`, `/approve-all`, `/cancel`, `/retry`).
+- **One email per broker letter (Spec 032):** sending an email cannot be undone or
+  repeated safely, so every letter is recorded before it is handed to the mail
+  server. The encrypted `open_email_sends` table holds at most one row per member and
+  broker, and both the web app and the worker must claim it first. The row moves from
+  `claimed` to `sending` to `accepted`, and is deleted once the letter is saved to the
+  vault and to `email_messages`. If the save fails, the next preview, send, status
+  change, or job saves the letter without sending it again. If the mail server gives
+  no clear answer, the row becomes `unconfirmed`: jobs stop, and only a user who has
+  seen the warning can send again. A preview (`previewId`) and a queued follow-up
+  (`requestVersion`) are both tied to the request they were made for, so an outdated
+  one sends nothing, and a send never overwrites a newer status. The send uses its own
+  database connection (`apps/web/src/tracked-email-send.ts`), because locking the vault
+  closes the shared one while the mail server may still answer.
 - **Email deletion letters, reply triage, and encrypted lifecycle (issue
   #9, shipped 2026-12-14):**
   `packages/core/src/email/` (`jurisdictions.ts`, `letter-generator.ts`,

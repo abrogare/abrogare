@@ -94,6 +94,8 @@ pr: ""
   or the error is unknown.
 - **Request changed during the send:** same reference: only the new Message-ID is
   saved. Other reference, or no request: nothing is saved. The stage stays.
+- **Vault locked or server stopped:** before the hand-over nothing is sent. After
+  it, the answer is still recorded, and the vault is updated after the next unlock.
 - **Upgrade:** follow-ups queued by an older version carry no request version.
   They are dropped, and the next sweep queues them again if still due.
 

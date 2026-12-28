@@ -66,12 +66,26 @@ All `ABROGARE_*` variables also honor legacy `OPTOUTOS_*` aliases where document
 | **Scans & Removals** | `POST /api/runs`, `GET /api/runs`, `GET /api/runs/:id`, `POST /api/runs/:id/cancel` | Execute search-only scans, dry-run previews, or match-gated removals with SSE/polling status |
 | **Matches & Anti-Enrichment** | `POST /api/matches/:id/confirm`, `POST /api/matches/:id/not-me`, `POST /api/matches/:id/optout-letter` | Confirm listings, permanently suppress doppelgängers, and generate observed-only statutory letters |
 | **Proofs & Escalation** | `GET /api/proofs/:id/image`, `POST /api/escalation/packet` | Decrypt AES-256-GCM before/after PNG proofs and build printable regulator complaint packets |
-| **Email Transport & Verification** | `GET/PUT /api/settings`, `POST /api/settings/test-email`, `POST /api/people/:id/brokers/:brokerId/email-send`, `POST /api/people/:id/brokers/:brokerId/confirm-link/{inspect,execute}` | Zero-credential `mailto:`/copy or optional TLS SMTP/IMAPS with domain-verified confirmation-link safety |
+| **Email Transport & Verification** | `GET/PUT /api/settings`, `POST /api/settings/test-email`, `POST /api/people/:id/brokers/:brokerId/email-draft`, `POST /api/people/:id/brokers/:brokerId/email-send`, `POST /api/people/:id/brokers/:brokerId/confirm-link/{inspect,execute}` | Zero-credential `mailto:`/copy or optional TLS SMTP/IMAPS with domain-verified confirmation-link safety. Each `email-send` needs the `previewId` from `email-draft` (see below) |
 | **Broker Replies** | `POST /api/people/:id/brokers/:brokerId/email-sync`, `POST /api/reply-reviews/:replyId/dismiss` | Check the mailbox for replies to one request. When a reply could be about several requests, send `assignReplyId` to apply it to this one, or dismiss it to change none |
 | **Scheduler** | `GET/PUT /api/scheduler`, `POST /api/scheduler/run-now` | Configure recurring search-only re-scans and optional keep-running-when-locked policy |
 | **BYO E2EE Sync** | `GET/PUT /api/sync/config`, `POST /api/sync/run` | Synchronize AES-256-GCM encrypted vault envelopes over Folder, WebDAV, or S3 SigV4 |
 | **Timeline & Durable Engine Queue** | `GET /api/people/:id/brokers/:brokerId/timeline`, `GET /api/engine/queue`, `POST /api/engine/jobs`, `POST /api/engine/jobs/:jobId/{approve,cancel,retry}`, `POST /api/engine/jobs/approve-all` | Query unlimited encrypted SQLite listings, broker lifecycle/SLA timelines, email ledgers, and durable background jobs |
 | **Privacy Shield & Jurisdictions** | `GET /api/privacy-shield`, `PUT /api/privacy-shield/:id`, `GET /api/jurisdictions` | Track 22 Direct Defense checklists and query 25 statutory privacy-law jurisdictions |
+
+#### Sending a broker letter
+
+1. `email-draft` returns the letter and a `previewId`. It also returns `sendWarning` if the last letter to this broker may already have been sent, is still being sent, or was only saved now. Show it to the user before sending.
+2. `email-send` requires that `previewId`. Each one sends at most one email.
+
+| `email-send` answer | Meaning | What to do |
+|---|---|---|
+| `409` | The `previewId` is missing or outdated, or another letter to this broker is being sent. Nothing was sent | Request a new draft |
+| `502` | The mail server refused the letter. Nothing was sent | Send again with the same `previewId` |
+| `502` with `emailMayHaveSent: true` | The mail server gave no clear answer | Request a new draft and show its `sendWarning`. Do not send again without asking the user |
+| `500` with `emailSent: true` | The letter was sent but not saved to the vault. It is saved the next time a draft, a send, or a status change is requested | Do not send again |
+
+For `email_follow_up` jobs, `POST /api/engine/jobs` records which version of the request the job is for and ignores any `requestVersion` from the caller. If the request changes before the job runs, the job sends nothing and ends with `FOLLOW_UP_OUTDATED`.
 
 ---
 
