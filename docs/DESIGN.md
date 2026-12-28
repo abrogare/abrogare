@@ -368,9 +368,12 @@ headers, and CIS/DISA STIG container hardening.
   vault and to `email_messages`. If the save fails, the next preview, send, status
   change, or job tries to save the letter again without sending it. If the mail server gives
   no clear answer, the row becomes `unconfirmed`: jobs stop, and only a user who has
-  seen the warning can send again. A preview (`previewId`) and a queued follow-up
+  seen the warning can send again. That also cancels the job behind the letter. A
+  preview (`previewId`) and a queued follow-up
   (`requestVersion`) are both tied to the request they were made for, so an outdated
-  one sends nothing, and a send never overwrites a newer status. The send uses its own
+  one sends nothing, and a send never overwrites a newer status. The vault is locked to
+  write and to save a letter, but not while the mail server answers, so a slow server
+  holds up nothing else. The send uses its own
   database connection (`apps/web/src/tracked-email-send.ts`), because locking the vault
   closes the shared one while the mail server may still answer.
 - **Email deletion letters, reply triage, and encrypted lifecycle (issue

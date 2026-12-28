@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -922,6 +922,49 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       expect(worker.received).toHaveLength(2);
     }, 20_000);
 
+    it("Spec 032 AC-2: a slow letter sent by the user does not hold up one to another broker", async () => {
+      const worker = await setup({ brokerIds: ["spokeo", "whitepages"] });
+      const first = await worker.preview();
+      const second = await worker.preview("whitepages");
+      worker.mail.isHeld = true;
+      const slow = worker.send(first.previewId);
+      await waitForLetters(worker, 1);
+
+      worker.mail.isHeld = false;
+      const other = worker.send(second.previewId, "whitepages");
+      try {
+        await waitForLetters(worker, 2);
+      } finally {
+        worker.release();
+      }
+      expect((await other).status).toBe(200);
+      expect((await slow).status).toBe(200);
+      expect((await worker.storedRequest())?.messageId).toBe(worker.received[0]!.messageId);
+      expect((await worker.storedRequest("whitepages"))?.messageId).toBe(worker.received[1]!.messageId);
+    }, 20_000);
+
+    it("Spec 032 AC-3: a letter sent by the user is saved later if the vault was locked meanwhile", async () => {
+      const worker = await setup();
+      const { previewId } = await worker.preview();
+      worker.mail.isHeld = true;
+      const slow = worker.send(previewId);
+      await waitForLetters(worker, 1);
+      expect((await worker.lock()).status).toBe(200);
+      worker.release();
+      const res = await slow;
+      expect(res.status).toBe(500);
+      expect(await res.json()).toMatchObject({ emailSent: true });
+      expect(await worker.storedRequest()).toBeUndefined();
+
+      await worker.restart();
+      const id = await worker.withDb(
+        (db) => db.enqueueJob({ personId: PERSON_ID, brokerId: "spokeo", jobType: "email_opt_out", status: "queued" }).id,
+      );
+      await waitForJob(worker, id, { status: "failed", lastErrorCode: "NO_CONFIRMED_LISTING" });
+      expect(worker.received).toHaveLength(1);
+      expect((await worker.storedRequest())?.messageId).toBe(worker.received[0]!.messageId);
+    }, 20_000);
+
     it("Spec 032 AC-7: a job whose letter could not be saved saves it on the next try", async () => {
       const worker = await setup();
       worker.mail.answer = () => {
@@ -1035,6 +1078,36 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       await waitForJob(worker, id, { status: "completed", resultSummaryCode: "FOLLOW_UP_OUTDATED" });
       expect(worker.received).toEqual([]);
       expect(await worker.storedRequest()).toEqual(changed);
+    }, 20_000);
+
+    it("Spec 032 AC-5: sends no follow-up if its request is resolved just before the letter goes out", async () => {
+      const worker = await setup({ request: openRequest });
+      const id = await worker.queue("email_follow_up", {
+        approvalPolicy: "require_approval",
+        payload: { kind: "final_notice", fromSweep: true },
+      });
+      const resolvedPath = `${storePath}.resolved`;
+      const resolved = await new LocalEncryptedFileStore(storePath, PASSPHRASE).load();
+      resolved.people[0]!.brokerRunHistory.spokeo!.emailRequest = { ...openRequest, state: "done_claimed" };
+      await new LocalEncryptedFileStore(resolvedPath, PASSPHRASE).save(resolved);
+
+      const sentLetters = EngineDatabase.prototype.listSentLetters;
+      const spy = vi.spyOn(EngineDatabase.prototype, "listSentLetters").mockImplementation(function (
+        this: EngineDatabase,
+        ...args: Parameters<typeof sentLetters>
+      ) {
+        // The job has already read the request here, but has not written its letter yet.
+        copyFileSync(resolvedPath, storePath);
+        return sentLetters.apply(this, args);
+      });
+      try {
+        await worker.approveAll();
+        await waitForJob(worker, id, { status: "queued", lastErrorCode: "REQUEST_CHANGED" });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(worker.received).toEqual([]);
+      expect((await worker.storedRequest())?.state).toBe("done_claimed");
     }, 20_000);
 
     it("Spec 032 AC-6: a status change while a follow-up is being sent is kept", async () => {
