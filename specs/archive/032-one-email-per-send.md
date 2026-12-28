@@ -67,7 +67,7 @@ pr: ""
   member, broker, or kind of letter, THEN THE SYSTEM SHALL send nothing. (#171)
 - **AC-2:** WHILE a send is open for a member and broker, THE SYSTEM SHALL refuse
   or postpone another send for them. It SHALL NOT refuse or postpone a send for
-  another member or broker. (#174)
+  another member or broker, except for the daily limit (AC-9). (#174)
 - **AC-3:** IF the mail server accepted the letter but the vault save failed,
   THEN THE SYSTEM SHALL save it later without sending again. (#171)
 - **AC-4:** IF the mail server clearly refused the letter, THEN the same preview
@@ -78,9 +78,16 @@ pr: ""
 - **AC-6:** IF the request changes during a send, THEN THE SYSTEM SHALL keep the
   newer status. (#169)
 - **AC-7:** A restarted or retried job SHALL NOT send a letter that was already
-  accepted, and SHALL NOT resend one that is unconfirmed.
+  accepted, and SHALL NOT resend one that is unconfirmed, even after the user has
+  cleared the warning.
 - **AC-8:** "Mark as Sent" SHALL close an unconfirmed send. IF the send is still
   running, THEN THE SYSTEM SHALL refuse it.
+- **AC-9:** Letters on their way at the same time SHALL NOT go over the daily limit
+  together. Each letter SHALL count for 24 hours from the hand-over on, also if it is
+  one of several to the same broker. An unconfirmed letter SHALL NOT count. IF the limit
+  is reached, THEN THE SYSTEM SHALL refuse a manual send, and a job SHALL try again later.
+- **AC-10:** IF the vault is locked after a letter was sent and saved, THEN the answer
+  SHALL say only when it was sent.
 
 ## Boundaries & Failure Modes
 
@@ -118,16 +125,17 @@ pr: ""
   letters already sent before it sends its own. One that the user queued is still sent.
 - **Warning cleared:** sending again, or marking another letter as sent, cancels the job
   behind the unconfirmed letter. After a restart, that job would otherwise send it again.
-  A late error from its paused older run does not start it again.
+  A late error from its paused older run does not start it again, and neither does
+  **Retry**. The job shows `SEND_SUPERSEDED`.
 - **Two server processes on one vault:** each checks the vault again after its send
   is open, so a letter that the other one just sent makes the preview outdated.
 - **Vault locked or server stopped:** before the hand-over nothing is sent. After
   it, the answer is still recorded, and the vault is updated after the next unlock.
-  If the vault is locked once the letter is saved, the answer to the user only says
-  when it was sent.
-- **Daily limit:** letters to different brokers can be on their way at the same time.
-  One that was handed over but is not saved yet already counts, so together they cannot
-  go over the limit.
+- **Daily limit:** letters to different brokers can be on their way at the same time, and
+  the vault keeps only the last letter to each broker. The count therefore uses the open
+  sends and the recorded letters as well, by Message-ID. A job that hits the limit tries
+  again after 5 minutes, 30 minutes, and 2 hours. Then it fails with
+  `DAILY_LIMIT_REACHED`, and the user can start it again.
 - **Upgrade:** follow-ups queued by an older version carry no request version, so nothing
   shows whether the request changed since then or whether the letter was already sent. They
   send nothing. If the request is still open, the job fails with `FOLLOW_UP_UNVERIFIED` and
@@ -152,3 +160,7 @@ None.
 | AC-6 | `packages/core/src/people/person-commands.test.ts` | Vault reloaded after the save |
 | AC-7 | `apps/web/src/pipeline-routes.test.ts` | Job run again after acceptance and after a lost answer |
 | AC-8 | `apps/web/src/email-transport-routes.test.ts` | Status action while the fake mail server is held, and after |
+| AC-9 | `apps/web/src/pipeline-routes.test.ts` | Count of letters that the held fake mail server received, with a limit of one |
+| AC-9 | `apps/web/src/tracked-email-send.test.ts` | Two letters to one broker, and a member removed during the send |
+| AC-9 | `packages/core/src/engine-db/engine-db.test.ts` | Two connections to one real database file |
+| AC-10 | `apps/web/src/pipeline-routes.test.ts` | Answer to a send during which the vault was locked |

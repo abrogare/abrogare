@@ -6249,7 +6249,8 @@ async function refreshEngineQueue(renderModal = false) {
         });
         actions.appendChild(approveBtn);
       }
-      if (job.status === "failed" || job.status === "cancelled") {
+      // A job whose letter the user already dealt with must not send it again.
+      if ((job.status === "failed" || job.status === "cancelled") && job.lastErrorCode !== "SEND_SUPERSEDED") {
         const retryBtn = document.createElement("button");
         retryBtn.type = "button";
         retryBtn.className = "btn btn-secondary btn-sm";

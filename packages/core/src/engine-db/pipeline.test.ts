@@ -796,6 +796,26 @@ describe("Spec 032: the worker sends each letter once", () => {
     },
   );
 
+  it.each(["failed", "cancelled"])(
+    "Spec 032 AC-7: Retry on a %s job does not repeat its unconfirmed letter after the user cleared the warning",
+    async (status) => {
+      const worker = setup();
+      const id = worker.queue("email_opt_out");
+      const send = { id, ...worker.target };
+      worker.db.openEmailSend({ ...send, now: NOW });
+      worker.db.startEmailSend(claimedNow(send), letter(), NOW);
+      await worker.run(after(6));
+      if (status === "cancelled") worker.db.cancelJob(id, after(6).toISOString());
+      expect(worker.job(id)).toMatchObject({ status, lastErrorCode: "SEND_UNCONFIRMED" });
+      expect(worker.db.dismissEmailSend(send, after(6))).toBe(true);
+
+      expect(worker.db.retryJob(id, after(7).toISOString())).toBe(false);
+      await worker.run(after(7));
+      expect(worker.emailed).toEqual([]);
+      expect(worker.job(id)).toMatchObject({ status: "cancelled", lastErrorCode: "SEND_SUPERSEDED" });
+    },
+  );
+
   it("Spec 032 AC-7: a restarted job saves its accepted letter instead of sending it again", async () => {
     const settled: string[] = [];
     const worker = setup({

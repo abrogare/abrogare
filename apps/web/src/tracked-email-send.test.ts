@@ -201,6 +201,44 @@ describe("Spec 032 sendTrackedEmail", () => {
     expect(openSend()).toBeUndefined();
   });
 
+  /** Tries to send a letter to another broker when at most `maxEmailsPerDay` may go out. */
+  function sendToOtherBroker(maxEmailsPerDay: number) {
+    const other = { ...send, id: "send-other", brokerId: "whitepages" };
+    db.openEmailSend({ ...other, now: NOW });
+    const input = trackedEmail(accept, { send: other });
+    input.email.transport.maxEmailsPerDay = maxEmailsPerDay;
+    return sendTrackedEmail(input);
+  }
+
+  it("Spec 032 AC-9: a saved letter and a follow-up to the same broker that is being sent both count", async () => {
+    await sendTrackedEmail(trackedEmail(accept));
+    const followUp = { ...send, id: "send-2" };
+    db.openEmailSend({ ...followUp, now: NOW });
+    let answer: () => void = () => undefined;
+    const slow = sendTrackedEmail(
+      trackedEmail(
+        (message) =>
+          new Promise((resolve) => {
+            answer = () => resolve(accept(message));
+          }),
+        { send: followUp, kind: "follow_up", basedOn: savedRequest()! },
+      ),
+    );
+    await expect(sendToOtherBroker(2)).rejects.toBeInstanceOf(EmailRateLimitError);
+    answer();
+    await slow;
+  });
+
+  it("Spec 032 AC-9: a letter still counts if its member was removed while it was being sent", async () => {
+    await sendTrackedEmail(
+      trackedEmail((message) => {
+        household = { ...household, people: [] };
+        return accept(message);
+      }),
+    );
+    await expect(sendToOtherBroker(1)).rejects.toBeInstanceOf(EmailRateLimitError);
+  });
+
   it.each([
     { name: "a lost connection", error: new SmtpTransportError("Connection closed", { mayHaveSent: true }) },
     { name: "an unknown error", error: new Error("boom") },

@@ -465,20 +465,30 @@ describe("Spec 032 open email sends", () => {
     expect(first.getOpenEmailSend(target.personId, target.brokerId, after(FIVE_MINUTES))?.status).toBe("sending");
   });
 
-  it("Spec 032 AC-2: lists a letter as unsaved from the hand-over until it is saved or unconfirmed", () => {
+  it("Spec 032 AC-9: lists a letter for a day from the hand-over on, unless it is unconfirmed", () => {
     const { first, second } = openTwoConnections();
-    const unsaved = [{ personId: target.personId, brokerId: target.brokerId, startedAt: START.toISOString() }];
+    const sent = [{ messageId: "<letter-1@example.com>", sentAt: START.toISOString() }];
     first.openEmailSend({ id: "send-1", ...target, now: START });
-    expect(second.listUnsavedEmailSends(START)).toEqual([]);
+    expect(second.listRecentSmtpLetters(START)).toEqual([]);
 
     first.startEmailSend(claimOf("send-1"), makeLetter(), START);
-    expect(second.listUnsavedEmailSends(after(FIVE_MINUTES - 1))).toEqual(unsaved);
-    expect(second.listUnsavedEmailSends(after(FIVE_MINUTES))).toEqual([]);
+    expect(second.listRecentSmtpLetters(after(FIVE_MINUTES - 1))).toEqual(sent);
+    expect(second.listRecentSmtpLetters(after(FIVE_MINUTES))).toEqual([]);
 
     first.markEmailSendAccepted("send-1", makeLetter());
-    expect(second.listUnsavedEmailSends(after(FIVE_MINUTES))).toEqual(unsaved);
-    first.finishEmailSend({ id: "send-1", ...target }, { requestSaved: true });
-    expect(second.listUnsavedEmailSends(after(FIVE_MINUTES))).toEqual([]);
+    expect(second.listRecentSmtpLetters(after(FIVE_MINUTES))).toEqual(sent);
+    // The vault may have no place for the letter, for example because its member was removed.
+    first.finishEmailSend({ id: "send-1", ...target }, { requestSaved: false });
+    expect(second.listRecentSmtpLetters(after(86_400_000))).toEqual(sent);
+    expect(second.listRecentSmtpLetters(after(86_400_001))).toEqual([]);
+  });
+
+  it("Spec 032 AC-9: does not list replies or letters that were marked as sent by hand", () => {
+    const { first } = openTwoConnections();
+    const at = { ...target, createdAt: START.toISOString() };
+    first.recordEmailMessage({ ...at, direction: "outbound", kind: "initial" });
+    first.recordEmailMessage({ ...at, direction: "inbound", kind: "reply", messageId: "<reply-1@example.com>" });
+    expect(first.listRecentSmtpLetters(START)).toEqual([]);
   });
 
   it("Spec 032 AC-2: a paused job cannot use the claim of its restarted copy", () => {

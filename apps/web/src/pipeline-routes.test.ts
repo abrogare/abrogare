@@ -819,7 +819,11 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         preview: async (brokerId = "spokeo") => {
           const res = await broker(brokerId, "email-draft", letterFor(brokerId));
           expect(res.status).toBe(200);
-          return (await res.json()) as { previewId: string; sendWarning?: string };
+          return (await res.json()) as {
+            previewId: string;
+            sendWarning?: string;
+            emailTransport: { sentLast24h: number };
+          };
         },
         send: (previewId: string, brokerId = "spokeo", personId = PERSON_ID) =>
           broker(brokerId, "email-send", { ...letterFor(brokerId), previewId }, personId),
@@ -944,38 +948,74 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       expect((await worker.storedRequest("whitepages"))?.messageId).toBe(worker.received[1]!.messageId);
     }, 20_000);
 
-    it.each(["user", "worker"])("Spec 032 AC-2: a letter that the %s is sending counts toward the daily limit", async (sender) => {
+    it.each([
+      { sender: "user", other: "user" },
+      { sender: "worker", other: "user" },
+      { sender: "user", other: "worker" },
+    ])(
+      "Spec 032 AC-9: a letter that the $sender is sending counts when the $other sends the next one",
+      async ({ sender, other }) => {
+        const worker = await setup({ brokerIds: ["spokeo", "whitepages"], maxEmailsPerDay: 1 });
+        const first = await worker.preview();
+        const second = await worker.preview("whitepages");
+        worker.mail.isHeld = true;
+        const slow = sender === "user" ? worker.send(first.previewId) : undefined;
+        const id = sender === "worker" ? await worker.queue("email_opt_out") : undefined;
+        await waitForLetters(worker, 1);
+
+        worker.mail.isHeld = false;
+        if (other === "user") {
+          expect((await worker.send(second.previewId, "whitepages")).status).toBe(429);
+        } else {
+          const postponed = await worker.queue("email_opt_out", {}, "whitepages");
+          await waitForJob(worker, postponed, { status: "queued", lastErrorCode: "DAILY_LIMIT_REACHED" });
+        }
+        worker.release();
+        if (slow) expect((await slow).status).toBe(200);
+        if (id) await waitForJob(worker, id, { status: "completed" });
+        expect(worker.received).toHaveLength(1);
+        expect(await worker.withDb((db) => db.getOpenEmailSend(PERSON_ID, "whitepages"))).toBeUndefined();
+      },
+      20_000,
+    );
+
+    it("Spec 032 AC-9: a refused letter does not count, so a job that hit the daily limit can send", async () => {
       const worker = await setup({ brokerIds: ["spokeo", "whitepages"], maxEmailsPerDay: 1 });
-      const first = await worker.preview();
-      const second = await worker.preview("whitepages");
+      const { previewId } = await worker.preview();
       worker.mail.isHeld = true;
-      const slow = sender === "user" ? worker.send(first.previewId) : undefined;
-      const id = sender === "worker" ? await worker.queue("email_opt_out") : undefined;
-      await waitForLetters(worker, 1);
-
-      worker.mail.isHeld = false;
-      const refused = await worker.send(second.previewId, "whitepages");
-      worker.release();
-      expect(refused.status).toBe(429);
-      if (slow) expect((await slow).status).toBe(200);
-      if (id) await waitForJob(worker, id, { status: "completed" });
-      expect(worker.received).toHaveLength(1);
-      expect(await worker.withDb((db) => db.getOpenEmailSend(PERSON_ID, "whitepages"))).toBeUndefined();
-    }, 20_000);
-
-    it("Spec 032 AC-2: a letter that the mail server refused does not count toward the daily limit", async () => {
-      const worker = await setup({ brokerIds: ["spokeo", "whitepages"], maxEmailsPerDay: 1 });
-      const first = await worker.preview();
-      const second = await worker.preview("whitepages");
       worker.mail.answer = () => {
         throw new SmtpTransportError("Mailbox unavailable.", { mayHaveSent: false });
       };
-      expect((await worker.send(first.previewId)).ok).toBe(false);
+      const slow = worker.send(previewId);
+      await waitForLetters(worker, 1);
+      worker.mail.isHeld = false;
+      const id = await worker.queue("email_opt_out", {}, "whitepages");
+      await waitForJob(worker, id, { status: "queued", lastErrorCode: "DAILY_LIMIT_REACHED" });
+
+      worker.release();
+      expect((await slow).status).toBe(502);
       worker.mail.answer = undefined;
-      expect((await worker.send(second.previewId, "whitepages")).status).toBe(200);
+      // Skips the wait before the next try.
+      await worker.withDb((db) => db.cancelJob(id) && db.retryJob(id));
+      await waitForJob(worker, id, { status: "completed" });
+      expect(worker.received).toHaveLength(2);
     }, 20_000);
 
-    it("Spec 032 AC-3: the answer has no request details if the vault was locked after the send", async () => {
+    it("Spec 032 AC-9: the preview counts a letter that is still being sent", async () => {
+      const worker = await setup({ brokerIds: ["spokeo", "whitepages"] });
+      const { previewId, emailTransport } = await worker.preview();
+      expect(emailTransport.sentLast24h).toBe(0);
+      worker.mail.isHeld = true;
+      const slow = worker.send(previewId);
+      await waitForLetters(worker, 1);
+      expect((await worker.preview("whitepages")).emailTransport.sentLast24h).toBe(1);
+
+      worker.release();
+      expect((await slow).status).toBe(200);
+      expect((await worker.preview("whitepages")).emailTransport.sentLast24h).toBe(1);
+    }, 20_000);
+
+    it("Spec 032 AC-10: the answer has no request details if the vault was locked after the send", async () => {
       const worker = await setup();
       const { previewId } = await worker.preview();
       const record = vi.spyOn(JsonlRunLogger.prototype, "record").mockImplementationOnce(async () => {

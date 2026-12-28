@@ -50,6 +50,8 @@ import type {
 const DAY_MS = 86_400_000;
 /** A send ends itself after `MAX_SMTP_SEND_MS`. This much later, whoever opened it is gone. */
 const EMAIL_SEND_TIMEOUT_MS = MAX_SMTP_SEND_MS + 3 * 60_000;
+/** Marks a job whose unconfirmed letter the user already dealt with. It must never run again. */
+const SEND_SUPERSEDED = "SEND_SUPERSEDED";
 
 interface StoredListingPayload {
   candidate: SearchCandidate;
@@ -1502,15 +1504,48 @@ export class EngineDatabase {
     };
   }
 
-  /** Every letter that was handed to the mail server but is not saved in the vault yet, except unconfirmed ones. */
-  listUnsavedEmailSends(now: Date = new Date()): Array<{ personId: string; brokerId: string; startedAt: string }> {
+  /**
+   * Every letter that was handed to the mail server in the last 24 hours, except unconfirmed
+   * ones. Letters that the user marked as sent have no Message-ID, so they are not listed.
+   */
+  listRecentSmtpLetters(now: Date = new Date()): Array<{ messageId: string; sentAt: string }> {
     this.assertOpen();
-    const rows = this.db
+    const since = new Date(now.getTime() - DAY_MS).toISOString();
+    // Open sends come first: one that is recorded in the meantime is then listed twice, not missed.
+    const openRows = this.db
       .prepare("SELECT * FROM open_email_sends WHERE status IN ('sending', 'accepted')")
       .all() as unknown as EmailSendRow[];
-    return rows
+    const open = openRows
       .filter((row) => row.status === "accepted" || now.getTime() - Date.parse(row.started_at) < EMAIL_SEND_TIMEOUT_MS)
-      .map((row) => ({ personId: row.person_id, brokerId: row.broker_id, startedAt: row.started_at }));
+      .map((row) => {
+        const request = this.readEmailSend(row).letter?.request;
+        return { messageId: request?.messageId, sentAt: request?.lastUpdatedAt ?? row.started_at };
+      });
+    const recordedRows = this.db
+      .prepare(
+        `SELECT id, person_id, broker_id, created_at, encrypted_payload
+           FROM email_messages
+          WHERE direction = 'outbound' AND created_at >= ?`,
+      )
+      .all(since) as Array<{
+      id: string;
+      person_id: string;
+      broker_id: string;
+      created_at: string;
+      encrypted_payload: Uint8Array;
+    }>;
+    const recorded = recordedRows.map((row) => {
+      const { messageId } = decryptEnginePayload<StoredEmailPayload>(row.encrypted_payload, this.key, {
+        table: "email_messages",
+        rowId: row.id,
+        personId: row.person_id,
+        brokerId: row.broker_id,
+      });
+      return { messageId, sentAt: row.created_at };
+    });
+    return [...open, ...recorded].flatMap(({ messageId, sentAt }) =>
+      messageId && sentAt >= since ? [{ messageId, sentAt }] : [],
+    );
   }
 
   /**
@@ -1586,16 +1621,17 @@ export class EngineDatabase {
   /**
    * Stops the job behind an unconfirmed letter once the user has dealt with the warning.
    * Without the warning, nothing else would keep a restarted job from sending it again.
+   * The code also keeps `retryJob` from starting it, even if the user had cancelled it before.
    */
   private cancelJobOfSend(id: string, now: Date): void {
     const nowIso = now.toISOString();
     this.db
       .prepare(
         `UPDATE jobs
-            SET status = 'cancelled', finished_at = ?, updated_at = ?
-          WHERE id = ? AND status IN ('queued', 'awaiting_approval', 'running', 'failed')`,
+            SET status = 'cancelled', last_error_code = ?, finished_at = ?, updated_at = ?
+          WHERE id = ? AND status <> 'completed'`,
       )
-      .run(nowIso, nowIso, id);
+      .run(SEND_SUPERSEDED, nowIso, nowIso, id);
   }
 
   /**
@@ -1915,15 +1951,16 @@ export class EngineDatabase {
     return Number(res.changes) > 0;
   }
 
+  /** Starts a stopped job again, except one whose unconfirmed letter the user already dealt with. */
   retryJob(jobId: string, nowIso: string = new Date().toISOString()): boolean {
     this.assertOpen();
     const res = this.db
       .prepare(
         `UPDATE jobs
             SET status = 'queued', attempts = 0, run_after = ?, last_error_code = NULL, finished_at = NULL, updated_at = ?
-          WHERE id = ? AND status IN ('failed', 'cancelled')`,
+          WHERE id = ? AND status IN ('failed', 'cancelled') AND last_error_code IS NOT ?`,
       )
-      .run(nowIso, nowIso, jobId);
+      .run(nowIso, nowIso, jobId, SEND_SUPERSEDED);
     return Number(res.changes) > 0;
   }
 

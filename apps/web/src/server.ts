@@ -4762,6 +4762,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
 
+    const recentLetters = await withEngineDb(ctx, household, (db) => db.listRecentSmtpLetters(new Date(now())));
     return c.json({
       draft,
       previewId: emailPreviewId({ personId, brokerId, kind: String(kind) }, existing, openSend),
@@ -4783,7 +4784,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         imapConfigured: runtimeMail.imapConfigured,
         replyAlias: replyAlias ?? null,
         maxEmailsPerDay: runtimeMail.maxEmailsPerDay,
-        sentLast24h: countSmtpEmailsSentLast24h(household, now()),
+        sentLast24h: countSmtpEmailsSentLast24h(household, now(), recentLetters),
       },
     });
   });
@@ -5436,7 +5437,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         return c.json(
           {
             error:
-              "The email was sent, but it could not be saved to your vault. Do not send it again. Mark it as sent instead.",
+              "The email was sent, but it is not saved in your vault yet. Do not send it again. When you generate the letter again, Abrogare saves it or tells you what to do.",
             emailSent: true,
           },
           500,

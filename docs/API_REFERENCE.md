@@ -81,7 +81,7 @@ All `ABROGARE_*` variables also honor legacy `OPTOUTOS_*` aliases where document
 | `email-send` answer | Meaning | What to do |
 |---|---|---|
 | `200` | The letter was sent. `emailRequest` is the request as it is now in the vault. It is missing if the request was removed during the send, or if the vault could not be read again. If the vault was locked in the meantime, the answer has only `sent.sentAt` | Nothing |
-| `429` | The daily limit is reached. Letters that are being sent count too. Nothing was sent | Send again later with the same `previewId` |
+| `429` | The daily limit is reached. Each letter that Abrogare handed to the mail server in the last 24 hours counts, including ones still being sent, but not ones without a clear answer. Nothing was sent | Send again later with the same `previewId`. If it is outdated by then, request a new draft |
 | `409` | The `previewId` is missing, outdated, or from another member, broker, or kind of letter, or another letter to this broker is being sent. Nothing was sent | Request a new draft |
 | `409` from `email-draft` too | The broker is excluded, or a broker with live search covers it. Nothing was sent | Read `error` and follow it. A new draft gets the same answer until then |
 | `502` | The mail server refused the letter, or it could not be handed over. Nothing was sent | Read `error`, fix the cause, and send again with the same `previewId` |
@@ -89,6 +89,8 @@ All `ABROGARE_*` variables also honor legacy `OPTOUTOS_*` aliases where document
 | `500` with `emailSent: true` | The letter was sent but not saved to the vault. Each later draft, send, or status change tries to save it again. If the engine database could not record the answer either, nothing is saved automatically: after five minutes, `email-draft` returns a `sendWarning` instead | Do not send again. If the warning appears, let the user record the letter with `email-status` |
 
 For `email_follow_up` jobs, `POST /api/engine/jobs` records which version of the request the job is for and ignores any `requestVersion` from the caller. If the request changes before the job runs, the job sends nothing and ends with `FOLLOW_UP_OUTDATED`. A follow-up that Abrogare 0.2.1 or older queued has no such version. If its request is still open, it sends nothing and fails with `FOLLOW_UP_UNVERIFIED`. **Retry** does not help: check whether the letter was already sent, and queue a new job if it is still needed.
+
+`POST /api/engine/jobs/:jobId/retry` answers `404` for a job with `SEND_SUPERSEDED`. The mail server gave no clear answer about its letter, and the user has since sent another one or marked it as sent.
 
 ---
 
