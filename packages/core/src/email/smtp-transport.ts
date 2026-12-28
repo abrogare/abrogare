@@ -16,6 +16,8 @@ export interface SmtpTransportConfig {
   username: string;
   password: string;
   timeoutMs?: number;
+  /** Limit for one whole send. `MAX_SMTP_SEND_MS` applies if this is missing or longer. */
+  maxDurationMs?: number;
   /**
    * Internal test-only override for self-signed loopback TLS servers.
    * Production callers and Web UI settings MUST NEVER expose this option.
@@ -63,6 +65,12 @@ interface SmtpResponse {
 }
 
 const DEFAULT_SMTP_TIMEOUT_MS = 20_000;
+/**
+ * A send never runs longer than this, even if the server keeps the connection busy.
+ * Another letter to the same broker is only allowed later than that.
+ */
+export const MAX_SMTP_SEND_MS = 2 * 60_000;
+const SEND_TOO_LONG = "The send took too long.";
 const SAFE_MESSAGE_ID_RE = /^<[^<>@\s\r\n]+@[^<>@\s\r\n]+>$/;
 
 function assertSafeHeaderValue(name: string, value: string): string {
@@ -279,9 +287,15 @@ class SmtpLineSession {
     return res;
   }
 
-  async upgradeToTls(host: string, rejectUnauthorized: boolean, timeoutMs: number): Promise<void> {
+  async upgradeToTls(
+    host: string,
+    rejectUnauthorized: boolean,
+    timeoutMs: number,
+    onSocket: (socket: net.Socket) => void,
+  ): Promise<void> {
     const oldSocket = this.socket;
     this.detachListeners(oldSocket);
+    oldSocket.setTimeout(0);
     this.buffer = "";
     const upgraded = await new Promise<tls.TLSSocket>((resolve, reject) => {
       const tlsSock = tls.connect(
@@ -290,15 +304,23 @@ class SmtpLineSession {
           ...(net.isIP(host) === 0 ? { servername: host } : {}),
           minVersion: "TLSv1.2",
           rejectUnauthorized,
-          timeout: timeoutMs,
         },
         () => resolve(tlsSock),
       );
+      onSocket(tlsSock);
+      // `tls.connect` ignores its own timeout option for a socket that is already connected.
+      tlsSock.setTimeout(timeoutMs);
+      tlsSock.once("timeout", () => {
+        tlsSock.destroy();
+        reject(new SmtpTransportError(`SMTP STARTTLS handshake with ${host} timed out.`));
+      });
       tlsSock.once("error", (err) => {
         reject(new SmtpTransportError(`SMTP STARTTLS handshake failed for ${host}: ${err.message}`, { cause: err }));
       });
+      tlsSock.once("close", () => {
+        reject(new SmtpTransportError(`SMTP server ${host} closed the connection during STARTTLS.`));
+      });
     });
-    upgraded.setTimeout(timeoutMs);
     this.socket = upgraded;
     this.attachListeners(upgraded);
   }
@@ -321,7 +343,11 @@ class SmtpLineSession {
   }
 }
 
-async function openAuthenticatedSmtpSession(config: SmtpTransportConfig): Promise<SmtpLineSession> {
+/** `onSocket` gets each socket as soon as it exists, so the caller can end the session at any point. */
+async function openAuthenticatedSmtpSession(
+  config: SmtpTransportConfig,
+  onSocket: (socket: net.Socket) => void = () => undefined,
+): Promise<SmtpLineSession> {
   const checkedHost = validateMailHost(config.host);
   if (!checkedHost.ok) {
     throw new SmtpTransportError(checkedHost.error);
@@ -354,6 +380,7 @@ async function openAuthenticatedSmtpSession(config: SmtpTransportConfig): Promis
         },
         () => resolve(sock),
       );
+      onSocket(sock);
       sock.once("error", (err) => {
         reject(new SmtpTransportError(`Could not connect to SMTP server ${host}:${config.port}: ${err.message}`, { cause: err }));
       });
@@ -363,6 +390,7 @@ async function openAuthenticatedSmtpSession(config: SmtpTransportConfig): Promis
       });
     } else {
       const sock = net.connect({ host, port: config.port, timeout: timeoutMs }, () => resolve(sock));
+      onSocket(sock);
       sock.once("error", (err) => {
         reject(new SmtpTransportError(`Could not connect to SMTP server ${host}:${config.port}: ${err.message}`, { cause: err }));
       });
@@ -394,7 +422,7 @@ async function openAuthenticatedSmtpSession(config: SmtpTransportConfig): Promis
         );
       }
       await session.command("STARTTLS", [220], "STARTTLS");
-      await session.upgradeToTls(host, rejectUnauthorized, timeoutMs);
+      await session.upgradeToTls(host, rejectUnauthorized, timeoutMs, onSocket);
       await session.command(`EHLO ${ehloHost}`, [250], "EHLO (post-STARTTLS)");
     }
 
@@ -429,12 +457,22 @@ export async function sendSmtpEmail(
   const from = message.from.trim();
   const to = message.to.trim();
 
-  const session = await openAuthenticatedSmtpSession(config);
+  const limitMs = Math.min(config.maxDurationMs ?? MAX_SMTP_SEND_MS, MAX_SMTP_SEND_MS);
+  const startedAt = Date.now();
+  let socket: net.Socket | undefined;
+  const limit = setTimeout(() => socket?.destroy(new Error(SEND_TOO_LONG)), limitMs);
+  let session: SmtpLineSession | undefined;
   try {
+    session = await openAuthenticatedSmtpSession(config, (current) => {
+      socket = current;
+    });
     await session.command(`MAIL FROM:<${from}>`, [250], "MAIL FROM");
     await session.command(`RCPT TO:<${to}>`, [250, 251], "RCPT TO");
     await session.command("DATA", [354], "DATA");
+    // Timers can stop while the computer sleeps, so the clock is checked as well.
+    if (Date.now() - startedAt >= limitMs) throw new SmtpTransportError(SEND_TOO_LONG);
     const delivered = await session.sendDataBlock(wireData);
+    clearTimeout(limit);
     await session.quit();
     return {
       messageId,
@@ -442,11 +480,13 @@ export async function sendSmtpEmail(
       serverResponse: delivered.lines[delivered.lines.length - 1] ?? "250 OK",
     };
   } catch (err) {
-    session.destroy();
+    session?.destroy();
     if (err instanceof SmtpTransportError) throw err;
     throw new SmtpTransportError(
       `SMTP send failed: ${err instanceof Error ? err.message : String(err)}`,
       { cause: err },
     );
+  } finally {
+    clearTimeout(limit);
   }
 }

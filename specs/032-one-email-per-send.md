@@ -88,6 +88,9 @@ pr: ""
 | `accepted` | Server said yes, vault not saved yet | Saved first, without sending |
 | `unconfirmed` | No clear answer | Only a warned user can send again |
 
+- **Slow mail server:** a send ends itself after 2 minutes, even if the server keeps
+  the connection busy. So it cannot still go through after the 5 minutes above, when
+  a warned user may send again.
 - **Clear refusal:** any 4xx or 5xx answer, or a failure before the letter was
   handed over. Nothing was sent.
 - **No clear answer:** the connection was lost after the letter was handed over,
@@ -114,6 +117,7 @@ None.
 | AC-1 | `apps/web/src/email-transport-routes.test.ts` | Count of letters the fake mail server received |
 | AC-2 | `apps/web/src/pipeline-routes.test.ts` | Slow fake mail server, both orders, plus a second broker |
 | AC-2 | `packages/core/src/engine-db/engine-db.test.ts` | Two connections to one real database file |
+| AC-2 | `packages/core/src/email/smtp-transport.test.ts` | Loopback server that never finishes its answer |
 | AC-3 | `apps/web/src/tracked-email-send.test.ts` | Vault save that fails once |
 | AC-4 | `packages/core/src/email/smtp-transport.test.ts` | Loopback TLS server that refuses or drops the letter |
 | AC-4 | `apps/web/src/email-transport-routes.test.ts` | Count of letters, and the warning in the next preview |

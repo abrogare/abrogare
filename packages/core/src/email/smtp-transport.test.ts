@@ -1,6 +1,6 @@
 import * as net from "node:net";
 import * as tls from "node:tls";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateLoopbackTestCert } from "./__test-tls.js";
 import {
   buildRfc5322Message,
@@ -33,8 +33,16 @@ function attachMockSmtpHandler(
     rejectAuth?: boolean;
     /** What happens to the letter instead of a 250 answer. */
     letter?: "refuse-550" | "refuse-451" | "odd-250-class" | "drop-after" | "drop-before";
+    /** Where the server keeps the connection open without ever finishing its answer. */
+    neverFinishes?: "greeting" | "STARTTLS" | "letter";
+    /** Called when the client asks to hand over the letter. */
+    onDataCommand?: () => void;
   },
 ): void {
+  const keepBusy = (line: string): void => {
+    const timer = setInterval(() => sock.write(`${line}\r\n`), 20);
+    sock.on("close", () => clearInterval(timer));
+  };
   let buf = "";
   let inData = false;
   let dataBuf = "";
@@ -49,6 +57,10 @@ function attachMockSmtpHandler(
         buf = buf.slice(endIdx + 5);
         inData = false;
         capture.data = dataBuf;
+        if (opts.neverFinishes === "letter") {
+          keepBusy("250-Still checking");
+          return;
+        }
         if (opts.letter === "drop-after") {
           sock.destroy();
           return;
@@ -75,6 +87,7 @@ function attachMockSmtpHandler(
       } else if (/^STARTTLS$/i.test(line) && opts.tlsMaterial) {
         sock.write("220 Ready to start TLS\r\n");
         sock.off("data", handleChunk);
+        if (opts.neverFinishes === "STARTTLS") return;
         const tlsSock = new tls.TLSSocket(sock, {
           isServer: true,
           cert: opts.tlsMaterial.cert,
@@ -96,6 +109,7 @@ function attachMockSmtpHandler(
           return;
         }
         inData = true;
+        opts.onDataCommand?.();
         sock.write("354 End data with <CR><LF>.<CR><LF>\r\n");
       } else if (/^QUIT$/i.test(line)) {
         sock.write("221 2.0.0 Bye\r\n");
@@ -107,7 +121,9 @@ function attachMockSmtpHandler(
   };
 
   sock.on("data", handleChunk);
-  if (!capture.upgradedToTls) {
+  if (opts.neverFinishes === "greeting") {
+    keepBusy("220-Please wait");
+  } else if (!capture.upgradedToTls) {
     sock.write("220 mock.local ESMTP ready\r\n");
   }
 }
@@ -272,6 +288,87 @@ describe("smtp-transport", () => {
       expect(capture.data.length > 0).toBe(letter !== "drop-before");
     },
   );
+
+  describe("Spec 032 AC-2: a send ends before another one is allowed", () => {
+    /** Sends one letter to a server that behaves as described, and returns the error. */
+    async function failedSend(
+      security: "tls" | "starttls",
+      behavior: Pick<Parameters<typeof attachMockSmtpHandler>[2], "neverFinishes" | "onDataCommand">,
+      limits: { timeoutMs?: number; maxDurationMs?: number },
+    ) {
+      const cert = generateLoopbackTestCert();
+      const capture: CapturedSmtpSession = { commands: [], data: "", upgradedToTls: false };
+      const connected = (sock: net.Socket) => {
+        sock.on("error", () => undefined);
+        attachMockSmtpHandler(sock, capture, {
+          ...behavior,
+          advertiseStarttls: security === "starttls",
+          tlsMaterial: cert,
+        });
+      };
+      const server =
+        security === "tls"
+          ? tls.createServer({ cert: cert.cert, key: cert.key }, connected)
+          : net.createServer(connected);
+      servers.push(server);
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+      const error = await sendSmtpEmail(
+        {
+          host: "127.0.0.1",
+          port: (server.address() as net.AddressInfo).port,
+          security,
+          username: "optout@example.com",
+          password: "test-pw",
+          ...limits,
+          tlsRejectUnauthorized: false,
+        },
+        { from: "optout@example.com", to: "privacy@broker.example", subject: "Hi", text: "Body" },
+      ).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(SmtpTransportError);
+      return { error: error as SmtpTransportError, capture };
+    }
+
+    it.each([
+      { neverFinishes: "greeting", security: "tls", mayHaveSent: false },
+      { neverFinishes: "STARTTLS", security: "starttls", mayHaveSent: false },
+      { neverFinishes: "letter", security: "tls", mayHaveSent: true },
+    ] as const)(
+      "Spec 032 AC-2: a server that never finishes its answer cannot keep a send running ($neverFinishes)",
+      async ({ neverFinishes, security, mayHaveSent }) => {
+        // Only the limit on the whole send can end it, because the other one is longer than the test.
+        const { error, capture } = await failedSend(
+          security,
+          { neverFinishes },
+          { timeoutMs: 60_000, maxDurationMs: 500 },
+        );
+        expect(error.message).toContain("took too long");
+        expect(error.mayHaveSent).toBe(mayHaveSent);
+        expect(capture.data.length > 0).toBe(mayHaveSent);
+      },
+    );
+
+    it("Spec 032 AC-2: a server that goes silent during STARTTLS ends the send", async () => {
+      const { error } = await failedSend("starttls", { neverFinishes: "STARTTLS" }, { timeoutMs: 200 });
+      expect(error.message).toContain("timed out");
+      expect(error.mayHaveSent).toBe(false);
+    });
+
+    it("Spec 032 AC-2: a letter is not handed over after the computer slept past the limit", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const sleep = () => vi.setSystemTime(Date.now() + 10 * 60_000);
+        // A longer limit from the caller does not count.
+        const { error, capture } = await failedSend("tls", { onDataCommand: sleep }, { maxDurationMs: 60 * 60_000 });
+        expect(error.message).toContain("took too long");
+        expect(error.mayHaveSent).toBe(false);
+        expect(capture.commands).toContain("DATA");
+        expect(capture.data).toBe("");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
 
   it("Spec 032 AC-4: a refused login or an unreachable server means nothing was sent", async () => {
     const cert = generateLoopbackTestCert();

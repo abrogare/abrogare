@@ -8,6 +8,7 @@ import {
   type MatchScoreResult,
   type SearchCandidate,
 } from "../brokers/matching.js";
+import { MAX_SMTP_SEND_MS } from "../email/smtp-transport.js";
 import { personToPiiProfile } from "../people/person-commands.js";
 import type { Household, PersonRecord } from "../people/types.js";
 import {
@@ -46,8 +47,8 @@ import type {
 } from "./types.js";
 
 const DAY_MS = 86_400_000;
-/** Sending a letter takes seconds. After this long, whoever opened the send is gone. */
-const EMAIL_SEND_TIMEOUT_MS = 5 * 60_000;
+/** A send ends itself after `MAX_SMTP_SEND_MS`. This much later, whoever opened it is gone. */
+const EMAIL_SEND_TIMEOUT_MS = MAX_SMTP_SEND_MS + 3 * 60_000;
 
 interface StoredListingPayload {
   candidate: SearchCandidate;
