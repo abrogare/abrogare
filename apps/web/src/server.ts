@@ -1298,9 +1298,9 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         },
         hasMailbox,
         recordIfInSentFolder: (send) => recordIfInSentFolder(ctx, send),
-        saveSentCopy: async (message) => {
+        saveSentCopy: async (message, signal) => {
           const { imap } = resolveEmailTransportRuntimeConfig((await ctx.store.load()).settings, process.env);
-          return imap ? (options.saveSentCopyFn ?? saveSentCopy)(imap, message) : "no_mailbox";
+          return imap ? (options.saveSentCopyFn ?? saveSentCopy)(imap, message, signal) : "no_mailbox";
         },
         executeImapSync: async function* () {
           await recordLettersInSentFolder(ctx);

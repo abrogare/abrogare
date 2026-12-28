@@ -62,8 +62,12 @@ pr: ""
 - **Timing:** the job waits 1 minute, so that a provider that saves its own copy
   can do so first. A later provider copy gives two copies, which is accepted.
 - **Sent folder:** the one that the server marks as `\Sent`, otherwise one named
-  `Sent`. If none or several match, nothing is uploaded and the job fails as
-  `NO_SENT_FOLDER`. The connection test shows the folder without writing to it.
+  `Sent`. If none or several match, or the server's folder list has a line that
+  cannot be read, nothing is uploaded and the job fails as `NO_SENT_FOLDER`. The
+  connection test shows the folder without writing to it.
+- **Vault locked during an upload:** the connection is closed at once, and the job
+  looks in Sent again after the next unlock. If the whole letter was already handed
+  over but is not in Sent yet by then, there are two copies, which is accepted.
 - **Retries:** 10 attempts over about 3 days, each looking in Sent first. After
   that the job shows as failed and can be retried by hand.
 - **Unclear send:** Sent is checked before a preview (10-second limit), before a

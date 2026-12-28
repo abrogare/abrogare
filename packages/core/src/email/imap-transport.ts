@@ -539,45 +539,73 @@ export async function testImapConnection(
   }
 }
 
-/**
- * The folder that the server marks for sent mail, or else the one named Sent. Returns
- * nothing if there is none or more than one, because a guess could put letters in the
- * wrong place.
- */
-async function findSentFolder(session: ImapSession): Promise<string | undefined> {
-  const { raw } = await session.command('LIST "" "*"', "LIST");
-  const folders = raw
-    .toString("utf-8")
-    .split(/\r?\n/)
-    .flatMap((line) => {
-      const match = /^\* LIST \(([^)]*)\) (?:NIL|"((?:\\.|[^"\\])*)") (?:"((?:\\.|[^"\\])*)"|([^\s"{]+))$/i.exec(line);
-      if (!match) return [];
-      const [, flags = "", separator = "", quotedName, plainName = ""] = match;
-      return [
-        {
-          flags: flags.toLowerCase().split(" "),
-          separator: separator.replace(/\\(.)/g, "$1"),
-          name: quotedName?.replace(/\\(.)/g, "$1") ?? plainName,
-        },
-      ];
-    })
-    .filter(({ flags }) => !flags.includes("\\noselect") && !flags.includes("\\nonexistent"));
+/** Splits an answer into lines. Each literal becomes the quoted string that it stands for. */
+function readAnswerLines(raw: Buffer): string[] {
+  const lines: string[] = [];
+  let line = "";
+  let position = 0;
+  while (position < raw.length) {
+    const newline = raw.indexOf("\n", position);
+    const end = newline === -1 ? raw.length : newline;
+    line += raw.subarray(position, end).toString("utf-8").trimEnd();
+    position = end + 1;
+    const literal = /\{(\d+)\+?\}$/.exec(line);
+    if (literal) {
+      const text = raw.subarray(position, position + Number(literal[1])).toString("utf-8");
+      line = `${line.slice(0, literal.index)}"${text.replace(/[\\"]/g, "\\$&")}"`;
+      position += Number(literal[1]);
+    } else {
+      lines.push(line);
+      line = "";
+    }
+  }
+  return line ? [...lines, line] : lines;
+}
 
-  const marked = folders.filter(({ flags }) => flags.includes("\\sent"));
-  const named = folders.filter(({ name, separator }) => {
+/**
+ * The folder that the server marks for sent mail, or else the one named Sent. `raw` is the
+ * answer to `LIST`. Returns nothing if there is none or more than one, or if a line cannot
+ * be read, because a guess could put letters in the wrong place.
+ */
+export function chooseSentFolder(raw: Buffer): string | undefined {
+  const folders: Array<{ flags: string[]; separator: string; name: string }> = [];
+  for (const line of readAnswerLines(raw)) {
+    if (!/^\* LIST\b/i.test(line)) continue;
+    const match = /^\* LIST \(([^)]*)\) (?:NIL|"((?:\\.|[^"\\])*)") (?:"((?:\\.|[^"\\])*)"|([^\s"{]+))$/i.exec(line);
+    if (!match) return undefined;
+    const [, flags = "", separator = "", quotedName, plainName = ""] = match;
+    folders.push({
+      flags: flags.toLowerCase().split(" "),
+      separator: separator.replace(/\\(.)/g, "$1"),
+      name: quotedName?.replace(/\\(.)/g, "$1") ?? plainName,
+    });
+  }
+
+  const usable = folders.filter(({ flags }) => !flags.includes("\\noselect") && !flags.includes("\\nonexistent"));
+  const marked = usable.filter(({ flags }) => flags.includes("\\sent"));
+  const named = usable.filter(({ name, separator }) => {
     const lowerName = name.toLowerCase();
     return lowerName === "sent" || (separator !== "" && lowerName === `inbox${separator}sent`);
   });
   const candidates = marked.length > 0 ? marked : named;
-  return candidates.length === 1 ? candidates[0]!.name : undefined;
+  const name = candidates.length === 1 ? candidates[0]!.name : undefined;
+  return name && !hasControlCharacters(name) ? name : undefined;
 }
 
-/** Opens the Sent folder read-only and runs `visit`. */
+async function findSentFolder(session: ImapSession): Promise<string | undefined> {
+  return chooseSentFolder((await session.command('LIST "" "*"', "LIST")).raw);
+}
+
+/** Opens the Sent folder read-only and runs `visit`. Ends the connection at once if `signal` aborts. */
 async function visitSentFolder<T>(
   config: ImapTransportConfig,
   visit: (session: ImapSession, folder: string) => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
+  if (signal?.aborted) throw new ImapTransportError("The visit to the Sent folder was stopped.");
   let socket: tls.TLSSocket | undefined;
+  const onAbort = () => socket?.destroy(new Error("The visit to the Sent folder was stopped."));
+  signal?.addEventListener("abort", onAbort, { once: true });
   const limit = setTimeout(
     () => socket?.destroy(new Error("The visit to the Sent folder took too long.")),
     config.maxDurationMs ?? MAX_SENT_FOLDER_VISIT_MS,
@@ -598,6 +626,7 @@ async function visitSentFolder<T>(
     throw err;
   } finally {
     clearTimeout(limit);
+    signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -616,13 +645,15 @@ export function findSentCopy(config: ImapTransportConfig, messageId: string): Pr
 
 /**
  * Saves a copy of a sent letter in the Sent folder, unless it is already there. This is
- * the only place where Abrogare changes the mailbox.
+ * the only place where Abrogare changes the mailbox. An aborted `signal` stops the upload,
+ * so that a later try cannot save the letter next to this one.
  */
 export function saveSentCopy(
   config: ImapTransportConfig,
   letter: SmtpMessage & { messageId: string },
+  signal?: AbortSignal,
 ): Promise<"saved" | "already_there"> {
-  return visitSentFolder(config, async (session, folder) => {
+  const save = async (session: ImapSession, folder: string) => {
     if (await hasMessage(session, letter.messageId)) return "already_there";
     const message = Buffer.from(buildRfc5322Message(letter).plainMessage, "utf-8");
     await session.command(
@@ -631,7 +662,8 @@ export function saveSentCopy(
       Buffer.concat([message, Buffer.from("\r\n")]),
     );
     return "saved";
-  });
+  };
+  return visitSentFolder(config, save, signal);
 }
 
 function parseSearchSequenceNumbers(raw: Buffer): number[] {

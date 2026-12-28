@@ -802,6 +802,8 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         searches: [] as Array<{ messageId: string; maxDurationMs?: number }>,
         /** Runs during each search, for example to fail or to wait. */
         duringSearch: undefined as undefined | (() => void | Promise<void>),
+        /** Runs before each upload. */
+        beforeSave: undefined as undefined | (() => Promise<void>),
       };
       let resolveMcpDeps: () => AbrogareMcpDeps = () => {
         throw new Error("The server has not started.");
@@ -833,8 +835,10 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
             await sentFolder.duringSearch?.();
             return sentFolder.letters.some((letter) => letter.messageId === messageId);
           },
-          saveSentCopyFn: async (_cfg, message) => {
+          saveSentCopyFn: async (_cfg, message, signal) => {
             if (sentFolder.isFull) throw new Error("Mailbox is full");
+            await sentFolder.beforeSave?.();
+            signal?.throwIfAborted();
             sentFolder.letters.push(message);
             return "saved";
           },
@@ -1313,6 +1317,27 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         expect(worker.sentFolder.letters).toEqual(worker.received);
         expect(worker.received).toHaveLength(1);
         expect(await copyJobs(worker)).toHaveLength(1);
+      }, 20_000);
+
+      it("Spec 033 AC-2: locking the vault stops an upload, so only the next one saves the letter", async () => {
+        const worker = await setup({ hasMailbox: true });
+        await worker.queue("email_opt_out");
+        const { id } = await waitForCopyJob(worker);
+        let continueUpload: (() => void) | undefined;
+        worker.sentFolder.beforeSave = () =>
+          new Promise<void>((resolve) => {
+            continueUpload = resolve;
+          });
+        await skipWait(worker, id);
+        await vi.waitFor(() => expect(continueUpload).toBeDefined(), { timeout: 8000, interval: 50 });
+
+        expect((await worker.lock()).status).toBe(200);
+        worker.sentFolder.beforeSave = undefined;
+        await worker.restart();
+        await waitForJob(worker, id, { status: "completed", resultSummaryCode: "SENT_COPY_SAVED" });
+        continueUpload!();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(worker.sentFolder.letters).toEqual(worker.received);
       }, 20_000);
 
       it("Spec 033 AC-3: a failed upload changes nothing about the letter and is tried again", async () => {

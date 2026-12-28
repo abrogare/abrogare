@@ -668,8 +668,11 @@ export interface AutonomousJobDeps {
   hasMailbox?: (household: Household) => boolean;
   /** Records an unconfirmed letter as sent if it is in the Sent folder. Returns whether it did. */
   recordIfInSentFolder?: (send: OpenEmailSend) => Promise<boolean>;
-  /** Saves a sent letter in the Sent folder. `no_mailbox` means that no mailbox is set up any more. */
-  saveSentCopy?: (message: SentLetterMessage) => Promise<keyof typeof SENT_COPY_CODES>;
+  /**
+   * Saves a sent letter in the Sent folder. `no_mailbox` means that no mailbox is set up any more.
+   * It must stop when `signal` aborts, because the job then runs again after the next unlock.
+   */
+  saveSentCopy?: (message: SentLetterMessage, signal: AbortSignal) => Promise<keyof typeof SENT_COPY_CODES>;
   /**
    * Checks each mailbox and yields every new reply right after it is saved. A saved reply
    * is not found again, so it must be handled before a later check can fail.
@@ -1315,13 +1318,13 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
       return { summaryCode: isReappearance ? "LISTING_REAPPEARED" : "LISTING_STILL_ACTIVE" };
     },
 
-    async save_sent_copy(job: EngineJobRecord) {
+    async save_sent_copy(job: EngineJobRecord, signal: AbortSignal) {
       const message = job.payload?.message as SentLetterMessage | undefined;
       if (!message?.messageId || !deps.saveSentCopy) {
         throw makeNonRetryableError("SENT_COPY_UNAVAILABLE", "There is no letter to copy, or no way to copy it.");
       }
       try {
-        const result = await deps.saveSentCopy(message);
+        const result = await deps.saveSentCopy(message, signal);
         return { summaryCode: SENT_COPY_CODES[result] };
       } catch (err) {
         throw err instanceof NoSentFolderError

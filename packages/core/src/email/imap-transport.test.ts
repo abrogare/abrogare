@@ -1,6 +1,6 @@
 import * as net from "node:net";
 import * as tls from "node:tls";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateLoopbackTestCert } from "./__test-tls.js";
 import { syncBrokerRepliesViaImap } from "./email-service.js";
 import { replyReviewId } from "./reply-attribution.js";
@@ -201,6 +201,9 @@ async function startSentMailbox(mailbox: SentMailbox = {}) {
   };
 }
 
+/** A folder whose name the server sends as a literal, which may hold any text. */
+const asLiteral = (start: string, name: string) => [`${start} {${Buffer.byteLength(name)}}`, name].join("\r\n");
+
 describe("sent letters in the mailbox", () => {
   const letter = {
     from: "optout@example.com",
@@ -226,6 +229,7 @@ describe("sent letters in the mailbox", () => {
     { name: "a folder named Sent", folders: [`() "/" "INBOX"`, `() "/" "Sent"`, `() "/" "Old/Sent"`], expected: "Sent" },
     { name: "a name without quotes", folders: ["() NIL SENT"], expected: "SENT" },
     { name: "a folder inside the inbox", folders: [`() "." "INBOX"`, `() "." "INBOX.Sent"`], expected: "INBOX.Sent" },
+    { name: "a name sent as a literal", folders: [asLiteral(String.raw`(\Sent) "/"`, 'My "Sent"')], expected: 'My "Sent"' },
   ])("Spec 033 AC-1: saves to $name", async ({ folders, expected }) => {
     const { config, commands, stored } = await startSentMailbox({ folders });
     await saveSentCopy(config, letter);
@@ -239,6 +243,12 @@ describe("sent letters in the mailbox", () => {
     { name: "two are marked", folders: [String.raw`(\Sent) "/" "Sent"`, String.raw`(\Sent) "/" "Sent Items"`] },
     { name: "two have the name", folders: [`() "/" "Sent"`, `() "/" "INBOX/Sent"`] },
     { name: "it cannot hold messages", folders: [String.raw`(\Noselect \Sent) "/" "Sent"`] },
+    {
+      name: "two are marked, one of them as a literal",
+      folders: [String.raw`(\Sent) "/" "Sent"`, asLiteral(String.raw`(\Sent) "/"`, "Sent Items")],
+    },
+    { name: "another folder cannot be read", folders: [String.raw`(\Sent) "/" "Sent"`, String.raw`(\Sent) "/" Sent Items`] },
+    { name: "its name has a line break", folders: [asLiteral(String.raw`(\Sent) "/"`, "Sent\r\nA9 DELETE INBOX")] },
   ])("Spec 033 AC-5: uploads nothing if the Sent folder is unclear because $name", async ({ folders }) => {
     const { config, commands } = await startSentMailbox({ folders });
     await expect(saveSentCopy(config, letter)).rejects.toBeInstanceOf(NoSentFolderError);
@@ -263,6 +273,23 @@ describe("sent letters in the mailbox", () => {
     delete server.mailbox.append;
     await expect(saveSentCopy(server.config, letter)).resolves.toBe("already_there");
     expect(server.stored).toHaveLength(1);
+  });
+
+  it.each([/^SEARCH/, /^APPEND/])("Spec 033 AC-2: uploads nothing if it is stopped during %s", async (ignores) => {
+    const { config, commands, stored } = await startSentMailbox({ ignores });
+    const stop = new AbortController();
+    const saving = expect(saveSentCopy(config, letter, stop.signal)).rejects.toBeInstanceOf(ImapTransportError);
+    await vi.waitFor(() => expect(commands).toContainEqual(expect.stringMatching(ignores)), { timeout: 5_000 });
+    stop.abort();
+    await saving;
+    expect(stored).toEqual([]);
+    expect(commands.at(-1)).toMatch(ignores);
+  }, 10_000);
+
+  it("Spec 033 AC-2: does not even connect if it was stopped before", async () => {
+    const { config, commands } = await startSentMailbox();
+    await expect(saveSentCopy(config, letter, AbortSignal.abort())).rejects.toBeInstanceOf(ImapTransportError);
+    expect(commands).toEqual([]);
   });
 
   it("Spec 033 AC-2: uploads nothing if it cannot look first", async () => {
