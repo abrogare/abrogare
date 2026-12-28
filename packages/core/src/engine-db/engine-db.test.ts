@@ -453,6 +453,17 @@ describe("Spec 032 open email sends", () => {
     });
   });
 
+  it("Spec 032 AC-2: a claim that is 5 minutes old cannot send, even if no one else has tried", () => {
+    const { first, second } = openTwoConnections();
+    first.openEmailSend({ id: "send-1", ...target, now: START });
+
+    // Others may already have changed the request, because they ignore this claim.
+    expect(second.getOpenEmailSend(target.personId, target.brokerId, after(FIVE_MINUTES))).toBeUndefined();
+    expect(() => first.startEmailSend("send-1", makeLetter(), after(FIVE_MINUTES))).toThrow(/no longer open/i);
+    first.startEmailSend("send-1", makeLetter(), after(FIVE_MINUTES - 1));
+    expect(first.getOpenEmailSend(target.personId, target.brokerId, after(FIVE_MINUTES))?.status).toBe("sending");
+  });
+
   it("Spec 032 AC-7: a send that never reported back becomes unconfirmed after 5 minutes", () => {
     const { first, second } = openTwoConnections();
     first.openEmailSend({ id: "send-1", ...target, now: START });
@@ -563,7 +574,7 @@ describe("Spec 032 open email sends", () => {
     });
   });
 
-  it("Spec 032 AC-6: finishing leaves the stage and listings alone when a newer status was kept", () => {
+  it("Spec 032 AC-6: finishing leaves the stage alone when a newer status was kept", () => {
     const { first } = openTwoConnections();
     first.recordSearchListings(PERSON_ID, "spokeo", makeScoredCandidates(2, makeSyntheticPerson()), {
       observedAt: START.toISOString(),
@@ -577,7 +588,8 @@ describe("Spec 032 open email sends", () => {
     expect(first.finishEmailSend(send, { requestSaved: false })).toBe(true);
     expect(first.listEmailMessages(PERSON_ID, "spokeo")).toHaveLength(1);
     expect(first.getBrokerLifecycle(PERSON_ID, "spokeo")?.stage).toBe(stage);
-    expect(first.listObservedListings(PERSON_ID, "spokeo", { status: "active" })).toHaveLength(2);
+    // The letter went out, so no other first letter may be sent for these listings.
+    expect(first.listObservedListings(PERSON_ID, "spokeo", { status: "active" })).toEqual([]);
   });
 
   it("Spec 032 AC-2: an open send is unreadable in the database files", () => {

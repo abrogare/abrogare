@@ -706,7 +706,10 @@ describe("Spec 032: the worker sends each letter once", () => {
     expect(worker.openSend()).toBeUndefined();
   });
 
-  it("Spec 032 AC-2: waits for another sender, and then finds nothing left to send", async () => {
+  it.each([
+    { during: "nothing else changed", requestSaved: true },
+    { during: "the request changed during that send", requestSaved: false },
+  ])("Spec 032 AC-2: waits for another sender, and then finds nothing left to send if $during", async ({ requestSaved }) => {
     const worker = setup();
     const manual = { id: "manual-1", ...worker.target };
     worker.db.openEmailSend({ ...manual, now: NOW });
@@ -717,12 +720,26 @@ describe("Spec 032: the worker sends each letter once", () => {
 
     worker.db.startEmailSend(manual.id, letter(), NOW);
     worker.db.markEmailSendAccepted(manual.id, letter());
-    worker.db.finishEmailSend(manual, { requestSaved: true, now: NOW });
+    worker.db.finishEmailSend(manual, { requestSaved, now: NOW });
     await worker.run(after(6));
     expect(worker.job(id)).toMatchObject({ status: "failed", lastErrorCode: "NO_CONFIRMED_LISTING" });
     expect(worker.emailed).toEqual([]);
     // The failed job must not keep the broker blocked.
     expect(worker.openSend(after(6))).toBeUndefined();
+  });
+
+  it("Spec 032 AC-2: a job whose claim ran out sends nothing and tries again later", async () => {
+    const worker = setup({
+      executeEmailOptOut: async (_person, _household, _adapter, _listing, { send }) => {
+        // The computer slept while the letter was being prepared.
+        worker.db.startEmailSend(send.id, letter(), after(6));
+        return { sentAt: SENT_AT };
+      },
+    });
+    const id = worker.queue("email_opt_out");
+    await worker.run();
+    expect(worker.job(id)).toMatchObject({ status: "queued", lastErrorCode: "SEND_CLAIM_EXPIRED" });
+    expect(worker.openSend()).toBeUndefined();
   });
 
   it("Spec 032 AC-2: a letter to another broker or for another member does not make it wait", async () => {

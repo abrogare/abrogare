@@ -1492,10 +1492,22 @@ export class EngineDatabase {
     };
   }
 
-  /** Stores the letter just before it is handed to the mail server. Throws if the claim was lost. */
+  /**
+   * Stores the letter just before it is handed to the mail server. Throws if the claim was
+   * lost or ran out, because others may have sent a letter or changed the request since.
+   */
   startEmailSend(id: string, letter: EmailSendLetter, now: Date = new Date()): void {
-    if (!this.updateEmailSend(id, "claimed", "sending", letter, now)) {
-      throw new Error("This email send is no longer open.");
+    const isStarted = this.runInTransaction(() => {
+      const row = this.findEmailSend(id);
+      const open = row && this.getOpenEmailSend(row.person_id, row.broker_id, now);
+      return open?.id === id && this.updateEmailSend(id, "claimed", "sending", letter, now);
+    });
+    if (!isStarted) {
+      // Nothing was sent, so a job can safely start over.
+      throw Object.assign(new Error("This email send is no longer open, so nothing was sent. Try again."), {
+        errorCode: "SEND_CLAIM_EXPIRED",
+        retryable: true,
+      });
     }
   }
 
@@ -1544,8 +1556,9 @@ export class EngineDatabase {
 
   /**
    * Records a sent letter and closes its send. The message keeps the ID of the
-   * send, so its job can never send it again. If the vault kept a newer status
-   * (`requestSaved` is false), the stage and listings stay as they are.
+   * send, so its job can never send it again. A first letter covers all listings found
+   * so far, so no waiting job sends another one. If the vault kept a newer status
+   * (`requestSaved` is false), the stage stays as it is.
    * Returns false if the send was already finished.
    */
   finishEmailSend(send: EmailSendRef, opts: { requestSaved: boolean; now?: Date }): boolean {
@@ -1569,10 +1582,8 @@ export class EngineDatabase {
         sender: message.from,
         ...(request.messageId ? { messageId: request.messageId } : {}),
       });
-      if (opts.requestSaved) {
-        if (kind === "initial") this.markBrokerListingsSubmitted(personId, brokerId);
-        this.transitionBrokerStage(personId, brokerId, stageUpdate);
-      }
+      if (kind === "initial") this.markBrokerListingsSubmitted(personId, brokerId);
+      if (opts.requestSaved) this.transitionBrokerStage(personId, brokerId, stageUpdate);
       this.deleteEmailSend(personId, brokerId);
       return true;
     });

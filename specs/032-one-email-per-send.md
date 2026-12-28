@@ -88,10 +88,13 @@ pr: ""
 | `accepted` | Server said yes, vault not saved yet | Saved first, without sending |
 | `unconfirmed` | No clear answer | Only a warned user can send again |
 
-- **Slow mail server:** a send ends itself if the letter is not accepted within
-  2 minutes, even if the server keeps the connection busy. The 5 minutes of `sending`
-  start when the letter is handed over. So the first letter cannot still go through
-  when a warned user may send again.
+- **Slow mail server:** a send ends itself after 2 minutes, even if the server keeps
+  the connection busy. The 5 minutes of `sending` start when the letter is handed over,
+  so Abrogare is no longer sending the first letter when a warned user may send again.
+  The mail server may still deliver a letter it already received, so the warning says
+  that both can arrive.
+- **Slow start:** a claim that is 5 minutes old can no longer send, because others
+  already ignore it. Nothing is sent. The user can try again, and a job does so itself.
 - **Clear refusal:** any 4xx or 5xx answer, or a failure before the letter was
   handed over. Nothing was sent.
 - **No clear answer:** the connection was lost after the letter was handed over,
