@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BrokerAdapter } from "../brokers/types.js";
 import type { SearchCandidate } from "../brokers/matching.js";
+import { ImapTransportError, NoSentFolderError } from "../email/imap-transport.js";
 import type { BrokerEmailRequest, Household, PersonRecord } from "../people/types.js";
 import { emailRequestVersion, personToPiiProfile } from "../people/person-commands.js";
 import { ensureHouseholdEngineDbKey } from "./crypto.js";
@@ -837,6 +838,75 @@ describe("Spec 032: the worker sends each letter once", () => {
     expect(worker.db.listJobs({ personId: worker.person.id, status: "queued" }).map((job) => job.jobType)).toEqual([
       "verify_removal",
     ]);
+  });
+
+  describe("the copy for the Sent folder", () => {
+    const { message } = letter();
+
+    function setupCopy(saveSentCopy?: AutonomousJobDeps["saveSentCopy"]) {
+      const worker = setup(saveSentCopy ? { saveSentCopy } : {});
+      const { id } = worker.db.enqueueJob({
+        ...worker.target,
+        jobType: "save_sent_copy",
+        maxAttempts: 10,
+        runAfter: SENT_AT,
+        payload: { message },
+      });
+      return { ...worker, id };
+    }
+
+    it.each([
+      { result: "saved", code: "SENT_COPY_SAVED" },
+      { result: "already_there", code: "SENT_COPY_ALREADY_THERE" },
+      { result: "no_mailbox", code: "IMAP_NOT_CONFIGURED" },
+    ] as const)("Spec 033 AC-1: a copy job hands over the stored letter and ends as $code", async ({ result, code }) => {
+      const copied: unknown[] = [];
+      const worker = setupCopy(async (copy) => {
+        copied.push(copy);
+        return result;
+      });
+      await worker.run();
+      expect(copied).toEqual([message]);
+      expect(worker.job(worker.id)).toMatchObject({ status: "completed", resultSummaryCode: code });
+      expect(worker.db.getJob(worker.id)?.payload).toBeUndefined();
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-3: a failed copy is tried 10 times over about 3 days, and again by hand", async () => {
+      let attempts = 0;
+      let isMailboxFull = true;
+      const worker = setupCopy(async () => {
+        attempts += 1;
+        if (isMailboxFull) throw new ImapTransportError("IMAP APPEND failed on imap.example.com.");
+        return "saved";
+      });
+      await worker.run();
+      expect(worker.job(worker.id)).toMatchObject({ status: "queued", lastErrorCode: "SENT_COPY_FAILED" });
+
+      let at = NOW;
+      while (worker.job(worker.id)?.status === "queued") {
+        at = new Date(worker.job(worker.id)!.runAfter);
+        await worker.run(at);
+      }
+      expect(attempts).toBe(10);
+      expect((at.getTime() - NOW.getTime()) / 86_400_000).toBeCloseTo(3, 0);
+      expect(worker.job(worker.id)).toMatchObject({ status: "failed", lastErrorCode: "SENT_COPY_FAILED" });
+
+      isMailboxFull = false;
+      expect(worker.db.retryJob(worker.id, at.toISOString())).toBe(true);
+      await worker.run(at);
+      expect(worker.job(worker.id)).toMatchObject({ status: "completed", resultSummaryCode: "SENT_COPY_SAVED" });
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-5: a copy job stops at once if the Sent folder is unclear", async () => {
+      const worker = setupCopy(async () => {
+        throw new NoSentFolderError();
+      });
+      await worker.run();
+      expect(worker.job(worker.id)).toMatchObject({ status: "failed", lastErrorCode: "NO_SENT_FOLDER" });
+      expect(worker.db.getJob(worker.id)?.payload).toEqual({ message });
+    });
   });
 
   it.each([

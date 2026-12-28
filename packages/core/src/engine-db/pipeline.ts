@@ -4,7 +4,9 @@ import { scoreCandidate } from "../brokers/matching.js";
 import type { PiiField, PiiProfile } from "../pii.js";
 import type { Household, PersonRecord } from "../people/types.js";
 import { emailRequestVersion, personToPiiProfile } from "../people/person-commands.js";
+import { NoSentFolderError } from "../email/imap-transport.js";
 import { isEmailRequestDone } from "../email/reply-attribution.js";
+import type { SmtpMessage } from "../email/smtp-transport.js";
 import type { EngineDatabase } from "./database.js";
 import type { EngineJobHandlers } from "./job-runner.js";
 import type {
@@ -614,6 +616,14 @@ export interface ClaimedEmail {
   stageUpdate: (sent: { sentAt: string; slaDueAt: string }) => BrokerStageUpdate;
 }
 
+type SentLetterMessage = SmtpMessage & { messageId: string };
+
+const SENT_COPY_CODES = {
+  saved: "SENT_COPY_SAVED",
+  already_there: "SENT_COPY_ALREADY_THERE",
+  no_mailbox: "IMAP_NOT_CONFIGURED",
+} as const;
+
 export interface AutonomousJobDeps {
   db: EngineDatabase;
   getHousehold: () => Promise<Household>;
@@ -654,6 +664,8 @@ export interface AutonomousJobDeps {
   ) => Promise<{ sentAt: string }>;
   /** Records a letter that the mail server accepted but that was not recorded yet. Sends nothing. */
   settleEmailSend: (send: OpenEmailSend) => Promise<void>;
+  /** Saves a sent letter in the Sent folder. `no_mailbox` means that no mailbox is set up any more. */
+  saveSentCopy?: (message: SentLetterMessage) => Promise<keyof typeof SENT_COPY_CODES>;
   /**
    * Checks each mailbox and yields every new reply right after it is saved. A saved reply
    * is not found again, so it must be handled before a later check can fail.
@@ -1284,6 +1296,21 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
       }
 
       return { summaryCode: isReappearance ? "LISTING_REAPPEARED" : "LISTING_STILL_ACTIVE" };
+    },
+
+    async save_sent_copy(job: EngineJobRecord) {
+      const message = job.payload?.message as SentLetterMessage | undefined;
+      if (!message?.messageId || !deps.saveSentCopy) {
+        throw makeNonRetryableError("SENT_COPY_UNAVAILABLE", "There is no letter to copy, or no way to copy it.");
+      }
+      try {
+        const result = await deps.saveSentCopy(message);
+        return { summaryCode: SENT_COPY_CODES[result] };
+      } catch (err) {
+        throw err instanceof NoSentFolderError
+          ? makeNonRetryableError("NO_SENT_FOLDER", err.message)
+          : makeRetryableError("SENT_COPY_FAILED", "The letter could not be saved in the Sent folder.");
+      }
     },
 
     async health_probe(job: EngineJobRecord, signal: AbortSignal) {

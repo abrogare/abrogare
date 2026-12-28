@@ -111,6 +111,9 @@ function computeSlaDaysRemaining(slaDueAt: string | undefined, nowDate: Date): n
   return Math.ceil((dueMs - nowDate.getTime()) / DAY_MS);
 }
 
+/** Some mail providers save sent letters themselves. This gives them time to do it first. */
+const SENT_COPY_DELAY_MS = 60_000;
+
 const DEFAULT_BACKOFF_SCHEDULE_MS = [
   5 * 60_000, // 5 min
   30 * 60_000, // 30 min
@@ -1639,9 +1642,10 @@ export class EngineDatabase {
    * send, so its job can never send it again. The listings that a first letter covers
    * are closed, so no waiting job sends another one for them. If the vault kept a newer
    * status (`requestSaved` is false), the stage stays as it is.
+   * `queueCopy` also queues a copy of the letter for the Sent folder.
    * Returns false if the send was already finished.
    */
-  finishEmailSend(send: EmailSendRef, opts: { requestSaved: boolean; now?: Date }): boolean {
+  finishEmailSend(send: EmailSendRef, opts: { requestSaved: boolean; queueCopy?: boolean; now?: Date }): boolean {
     return this.runInTransaction(() => {
       const { personId, brokerId } = send;
       const open = this.getOpenEmailSend(personId, brokerId, opts.now);
@@ -1664,6 +1668,16 @@ export class EngineDatabase {
       });
       if (kind === "initial") this.markBrokerListingsSubmitted(personId, brokerId, coveredListingIds);
       if (opts.requestSaved) this.transitionBrokerStage(personId, brokerId, stageUpdate);
+      if (opts.queueCopy) {
+        this.enqueueJob({
+          personId,
+          brokerId,
+          jobType: "save_sent_copy",
+          maxAttempts: 10,
+          runAfter: new Date((opts.now ?? new Date()).getTime() + SENT_COPY_DELAY_MS).toISOString(),
+          payload: { message },
+        });
+      }
       this.deleteEmailSend(personId, brokerId);
       return true;
     });
@@ -1839,12 +1853,14 @@ export class EngineDatabase {
     });
   }
 
+  /** Also deletes the letter of a finished `save_sent_copy` job, because it is no longer needed. */
   completeJob(jobId: string, resultSummaryCode?: string, nowIso: string = new Date().toISOString()): void {
     this.assertOpen();
     this.db
       .prepare(
         `UPDATE jobs
             SET status = 'completed',
+                encrypted_payload = CASE job_type WHEN 'save_sent_copy' THEN NULL ELSE encrypted_payload END,
                 result_summary_code = ?,
                 finished_at = ?,
                 updated_at = ?

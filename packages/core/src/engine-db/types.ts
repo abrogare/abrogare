@@ -204,7 +204,9 @@ export type EngineJobType =
   | "imap_sync"
   | "confirm_link"
   | "verify_removal"
-  | "health_probe";
+  | "health_probe"
+  /** Saves a letter in the Sent folder. Only `finishEmailSend` may create it, never the job API. */
+  | "save_sent_copy";
 
 export type EngineJobStatus =
   | "queued"

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { scoreCandidate, type SearchCandidate } from "../brokers/matching.js";
 import { personToPiiProfile } from "../people/person-commands.js";
 import type { Household, PersonRecord } from "../people/types.js";
@@ -650,6 +650,61 @@ describe("Spec 032 open email sends", () => {
       expect(first.getBrokerLifecycle(PERSON_ID, "spokeo")?.activeListingCount).toBe(1);
     },
   );
+
+  describe("the copy for the Sent folder", () => {
+    const send = { id: "send-1", ...target };
+    const copyJobs = (db: EngineDatabase) =>
+      db.listJobs({ personId: PERSON_ID, limit: 100 }).filter((job) => job.jobType === "save_sent_copy");
+
+    function finishLetter(db: EngineDatabase, queueCopy?: boolean) {
+      db.openEmailSend({ ...send, now: START });
+      db.startEmailSend(claimOf(send.id), makeLetter(), START);
+      db.markEmailSendAccepted(send.id, makeLetter());
+      return db.finishEmailSend(send, { requestSaved: true, now: START, ...(queueCopy === undefined ? {} : { queueCopy }) });
+    }
+
+    it("Spec 033 AC-1: recording a letter queues one copy, which waits a minute", () => {
+      const { first, second } = openTwoConnections();
+      expect(finishLetter(first, true)).toBe(true);
+      expect(second.finishEmailSend(send, { requestSaved: true, queueCopy: true, now: START })).toBe(false);
+
+      expect(copyJobs(second)).toMatchObject([
+        { brokerId: "spokeo", status: "queued", maxAttempts: 10, runAfter: after(60_000).toISOString() },
+      ]);
+      expect(second.getJob(copyJobs(second)[0]!.id)?.payload).toEqual({ message: makeLetter().message });
+    });
+
+    it("Spec 033 AC-1: a letter is not recorded without its copy job", () => {
+      const { first } = openTwoConnections();
+      vi.spyOn(first, "enqueueJob").mockImplementation(() => {
+        throw new Error("disk is full");
+      });
+      expect(() => finishLetter(first, true)).toThrow("disk is full");
+      expect(first.listEmailMessages(PERSON_ID, "spokeo")).toEqual([]);
+      expect(first.getOpenEmailSend(target.personId, target.brokerId, START)?.status).toBe("accepted");
+    });
+
+    it.each([false, undefined])("queues no copy unless asked (%s)", (queueCopy) => {
+      const { first } = openTwoConnections();
+      expect(finishLetter(first, queueCopy)).toBe(true);
+      expect(copyJobs(first)).toEqual([]);
+    });
+
+    it("Spec 033 AC-1: the queued letter is deleted once its copy is saved, and kept while it is not", () => {
+      const { first } = openTwoConnections();
+      finishLetter(first, true);
+      const { id } = copyJobs(first)[0]!;
+      first.failJob(id, "SENT_COPY_FAILED", { now: START });
+      expect(first.getJob(id)?.payload).toEqual({ message: makeLetter().message });
+      first.completeJob(id, "SENT_COPY_SAVED");
+      expect(first.getJob(id)).toMatchObject({ status: "completed" });
+      expect(first.getJob(id)?.payload).toBeUndefined();
+
+      const other = first.enqueueJob({ ...target, jobType: "verify_removal", payload: { source: "email_opt_out" } });
+      first.completeJob(other.id, "OK");
+      expect(first.getJob(other.id)?.payload).toEqual({ source: "email_opt_out" });
+    });
+  });
 
   it("Spec 032 AC-2: an open send is unreadable in the database files", () => {
     const { first, dbPath } = openTwoConnections();
