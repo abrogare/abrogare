@@ -80,7 +80,8 @@ All `ABROGARE_*` variables also honor legacy `OPTOUTOS_*` aliases where document
 
 | `email-send` answer | Meaning | What to do |
 |---|---|---|
-| `200` | The letter was sent. `emailRequest` is the request as it is now in the vault. It is missing if the request was removed during the send, or if the vault could not be read again | Nothing |
+| `200` | The letter was sent. `emailRequest` is the request as it is now in the vault. It is missing if the request was removed during the send, or if the vault could not be read again. If the vault was locked in the meantime, the answer has only `sent.sentAt` | Nothing |
+| `429` | The daily limit is reached. Letters that are being sent count too. Nothing was sent | Send again later with the same `previewId` |
 | `409` | The `previewId` is missing, outdated, or from another member, broker, or kind of letter, or another letter to this broker is being sent. Nothing was sent | Request a new draft |
 | `409` from `email-draft` too | The broker is excluded, or a broker with live search covers it. Nothing was sent | Read `error` and follow it. A new draft gets the same answer until then |
 | `502` | The mail server refused the letter, or it could not be handed over. Nothing was sent | Read `error`, fix the cause, and send again with the same `previewId` |

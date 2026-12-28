@@ -9,6 +9,7 @@ import {
 } from "../people/settings.js";
 import { draftRemovalEmail } from "./letter-generator.js";
 import {
+  countSmtpEmailsSentLast24h,
   EmailRateLimitError,
   sendRemovalEmailViaTransport,
   syncBrokerRepliesViaImap,
@@ -196,6 +197,38 @@ describe("email-service", () => {
         sendFn: vi.fn(),
       }),
     ).rejects.toThrow(EmailRateLimitError);
+  });
+
+  it("Spec 032 AC-2: counts a letter that is not saved yet, but never twice and only for a day", () => {
+    const now = new Date("2026-12-15T12:00:00.000Z");
+    const startedAt = "2026-12-15T11:59:00.000Z";
+    const request: BrokerEmailRequest = {
+      ref: "req-a1b2c3d4",
+      state: "sent",
+      sentAt: startedAt,
+      dueAt: "2027-01-29T11:59:00.000Z",
+      refusalCount: 0,
+      lastUpdatedAt: startedAt,
+      transport: "smtp",
+    };
+    const person = SAMPLE_HOUSEHOLD.people[0]!;
+    const household = {
+      ...SAMPLE_HOUSEHOLD,
+      people: [
+        {
+          ...person,
+          brokerRunHistory: { spokeo: { lastRunAt: startedAt, lastStatus: "submitted" as const, emailRequest: request } },
+        },
+      ],
+    };
+    const count = (...unsaved: Array<{ personId: string; brokerId: string; startedAt: string }>) =>
+      countSmtpEmailsSentLast24h(household, now.getTime(), unsaved);
+
+    expect(count()).toBe(1);
+    expect(count({ personId: person.id, brokerId: "whitepages", startedAt })).toBe(2);
+    expect(count({ personId: "another-member", brokerId: "spokeo", startedAt })).toBe(2);
+    expect(count({ personId: person.id, brokerId: "spokeo", startedAt })).toBe(1);
+    expect(count({ personId: person.id, brokerId: "whitepages", startedAt: "2026-12-14T11:59:00.000Z" })).toBe(1);
   });
 
   it("classifies unseen IMAP broker replies and deduplicates repeated polls", async () => {

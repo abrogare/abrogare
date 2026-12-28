@@ -1502,6 +1502,17 @@ export class EngineDatabase {
     };
   }
 
+  /** Every letter that was handed to the mail server but is not saved in the vault yet, except unconfirmed ones. */
+  listUnsavedEmailSends(now: Date = new Date()): Array<{ personId: string; brokerId: string; startedAt: string }> {
+    this.assertOpen();
+    const rows = this.db
+      .prepare("SELECT * FROM open_email_sends WHERE status IN ('sending', 'accepted')")
+      .all() as unknown as EmailSendRow[];
+    return rows
+      .filter((row) => row.status === "accepted" || now.getTime() - Date.parse(row.started_at) < EMAIL_SEND_TIMEOUT_MS)
+      .map((row) => ({ personId: row.person_id, brokerId: row.broker_id, startedAt: row.started_at }));
+  }
+
   /**
    * Stores the letter just before it is handed to the mail server. Throws if the claim was
    * lost or ran out, because others may have sent a letter or changed the request since.

@@ -123,6 +123,11 @@ pr: ""
   is open, so a letter that the other one just sent makes the preview outdated.
 - **Vault locked or server stopped:** before the hand-over nothing is sent. After
   it, the answer is still recorded, and the vault is updated after the next unlock.
+  If the vault is locked once the letter is saved, the answer to the user only says
+  when it was sent.
+- **Daily limit:** letters to different brokers can be on their way at the same time.
+  One that was handed over but is not saved yet already counts, so together they cannot
+  go over the limit.
 - **Upgrade:** follow-ups queued by an older version carry no request version, so nothing
   shows whether the request changed since then or whether the letter was already sent. They
   send nothing. If the request is still open, the job fails with `FOLLOW_UP_UNVERIFIED` and

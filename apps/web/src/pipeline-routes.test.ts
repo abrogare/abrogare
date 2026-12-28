@@ -7,6 +7,7 @@ import {
   EngineDatabase,
   engineDbPathForStore,
   ensureHouseholdEngineDbKey,
+  JsonlRunLogger,
   LocalEncryptedFileStore,
   SmtpTransportError,
   getJurisdiction,
@@ -741,7 +742,7 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
 
     /** A server with a fake mail server that answers only when the test lets it. */
     async function setup(
-      opts: { request?: BrokerEmailRequest; brokerIds?: string[]; otherPersonId?: string } = {},
+      opts: { request?: BrokerEmailRequest; brokerIds?: string[]; otherPersonId?: string; maxEmailsPerDay?: number } = {},
     ) {
       const store = new LocalEncryptedFileStore(storePath, PASSPHRASE);
       const seeded = await store.load();
@@ -769,7 +770,7 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
           fromAddress: "optout@example.com",
           password: "test-pw",
           aliasStrategy: "symbolic_subaddress",
-          maxEmailsPerDay: 15,
+          maxEmailsPerDay: opts.maxEmailsPerDay ?? 15,
         },
       };
       if (opts.otherPersonId) {
@@ -941,6 +942,54 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       expect((await slow).status).toBe(200);
       expect((await worker.storedRequest())?.messageId).toBe(worker.received[0]!.messageId);
       expect((await worker.storedRequest("whitepages"))?.messageId).toBe(worker.received[1]!.messageId);
+    }, 20_000);
+
+    it.each(["user", "worker"])("Spec 032 AC-2: a letter that the %s is sending counts toward the daily limit", async (sender) => {
+      const worker = await setup({ brokerIds: ["spokeo", "whitepages"], maxEmailsPerDay: 1 });
+      const first = await worker.preview();
+      const second = await worker.preview("whitepages");
+      worker.mail.isHeld = true;
+      const slow = sender === "user" ? worker.send(first.previewId) : undefined;
+      const id = sender === "worker" ? await worker.queue("email_opt_out") : undefined;
+      await waitForLetters(worker, 1);
+
+      worker.mail.isHeld = false;
+      const refused = await worker.send(second.previewId, "whitepages");
+      worker.release();
+      expect(refused.status).toBe(429);
+      if (slow) expect((await slow).status).toBe(200);
+      if (id) await waitForJob(worker, id, { status: "completed" });
+      expect(worker.received).toHaveLength(1);
+      expect(await worker.withDb((db) => db.getOpenEmailSend(PERSON_ID, "whitepages"))).toBeUndefined();
+    }, 20_000);
+
+    it("Spec 032 AC-2: a letter that the mail server refused does not count toward the daily limit", async () => {
+      const worker = await setup({ brokerIds: ["spokeo", "whitepages"], maxEmailsPerDay: 1 });
+      const first = await worker.preview();
+      const second = await worker.preview("whitepages");
+      worker.mail.answer = () => {
+        throw new SmtpTransportError("Mailbox unavailable.", { mayHaveSent: false });
+      };
+      expect((await worker.send(first.previewId)).ok).toBe(false);
+      worker.mail.answer = undefined;
+      expect((await worker.send(second.previewId, "whitepages")).status).toBe(200);
+    }, 20_000);
+
+    it("Spec 032 AC-3: the answer has no request details if the vault was locked after the send", async () => {
+      const worker = await setup();
+      const { previewId } = await worker.preview();
+      const record = vi.spyOn(JsonlRunLogger.prototype, "record").mockImplementationOnce(async () => {
+        await worker.lock();
+      });
+      try {
+        const res = await worker.send(previewId);
+        expect(record).toHaveBeenCalledTimes(1);
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ sent: { sentAt: expect.any(String) } });
+      } finally {
+        record.mockRestore();
+      }
+      expect((await worker.storedRequest())?.messageId).toBe(worker.received[0]!.messageId);
     }, 20_000);
 
     it("Spec 032 AC-1: a link opened during the send does not let the same preview send again", async () => {

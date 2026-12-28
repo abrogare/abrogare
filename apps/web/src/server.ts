@@ -5062,6 +5062,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
   });
 
   app.post("/api/people/:id/brokers/:brokerId/email-send", async (c) => {
+    const gen = unlockGeneration;
     const ctx = resolveHouseholdContext();
     if (!ctx) return c.json({ error: "Household store is locked or not configured." }, 423);
 
@@ -5415,6 +5416,10 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         // Audit log failure must not fail an already-persisted encrypted store update.
       }
 
+      if (gen !== unlockGeneration || !isSessionUnlocked()) {
+        // The letter was sent and saved, so an error would wrongly suggest sending it again.
+        return c.json({ sent: { sentAt: sent.sentAt } });
+      }
       return c.json({
         sent: {
           messageId: sent.messageId,

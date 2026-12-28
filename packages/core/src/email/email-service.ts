@@ -71,19 +71,34 @@ export interface ResolvedEmailTransportConfig {
   maxEmailsPerDay: number;
 }
 
+/** A letter that was handed to the mail server but is not saved in the household yet. */
+export interface UnsavedEmailSend {
+  personId: string;
+  brokerId: string;
+  startedAt: string;
+}
+
 /**
  * Counts automated SMTP removal emails sent across the entire household within
  * the trailing 24-hour window so rate-sensitive mail hosts (e.g. Migadu Micro)
- * stay safely within their daily send budget.
+ * stay safely within their daily send budget. `unsavedSends` are letters that are not
+ * in the household yet. One that was saved in the meantime counts only once.
  */
 export function countSmtpEmailsSentLast24h(
   household: Household,
   nowMs = Date.now(),
+  unsavedSends: readonly UnsavedEmailSend[] = [],
 ): number {
   const cutoff = nowMs - 86_400_000;
-  let count = 0;
+  const unsaved = new Set(
+    unsavedSends
+      .filter(({ startedAt }) => Date.parse(startedAt) >= cutoff)
+      .map(({ personId, brokerId }) => JSON.stringify([personId, brokerId])),
+  );
+  let count = unsaved.size;
   for (const person of household.people) {
-    for (const history of Object.values(person.brokerRunHistory)) {
+    for (const [brokerId, history] of Object.entries(person.brokerRunHistory)) {
+      if (unsaved.has(JSON.stringify([person.id, brokerId]))) continue;
       const req = history.emailRequest;
       if (!req || req.transport !== "smtp") continue;
       const sentMs = Date.parse(req.sentAt);
@@ -103,6 +118,8 @@ export interface SendRemovalEmailInput {
   brokerId: string;
   transport: ResolvedEmailTransportConfig;
   household: Household;
+  /** Other letters that count toward the daily limit but are not in the household yet. */
+  unsavedSends?: readonly UnsavedEmailSend[];
   /** Existing request when sending a follow-up so Message-ID threading is preserved. */
   existingRequest?: BrokerEmailRequest;
   /** Optional explicit reply/from alias (defaults to buildBrokerAliasAddress). */
@@ -130,7 +147,7 @@ export async function sendRemovalEmailViaTransport(
 
   const nowMs = (input.now ?? new Date()).getTime();
   const maxPerDay = input.transport.maxEmailsPerDay || DEFAULT_MAX_EMAILS_PER_DAY;
-  const sentToday = countSmtpEmailsSentLast24h(input.household, nowMs);
+  const sentToday = countSmtpEmailsSentLast24h(input.household, nowMs, input.unsavedSends);
   if (sentToday >= maxPerDay) {
     throw new EmailRateLimitError(sentToday, maxPerDay);
   }

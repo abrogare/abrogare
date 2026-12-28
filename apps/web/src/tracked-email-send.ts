@@ -49,7 +49,7 @@ export interface TrackedEmail {
   kind: EmailSendLetter["kind"];
   /** The request as it was when the letter was written. */
   basedOn?: BrokerEmailRequest;
-  email: Omit<SendRemovalEmailInput, "beforeSend" | "now">;
+  email: Omit<SendRemovalEmailInput, "beforeSend" | "now" | "unsavedSends">;
   /** Read again when the letter is handed over, because the time limit of the send starts there. */
   now: () => Date;
   /** What to record for the letter. Called before the send and again with the final date. */
@@ -80,8 +80,10 @@ export async function sendTrackedEmail(input: TrackedEmail): Promise<TrackedEmai
   let handedOver: EmailSendLetter["message"] | undefined;
   let sent: SendRemovalEmailOutput;
   try {
+    // Nothing may wait between this list and `beforeSend`, or two letters could both take the last place of the day.
     sent = await sendRemovalEmailViaTransport({
       ...email,
+      unsavedSends: db.listUnsavedEmailSends(now()),
       now: now(),
       beforeSend: (message) => {
         const startedAt = now();
