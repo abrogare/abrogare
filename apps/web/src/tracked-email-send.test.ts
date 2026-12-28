@@ -26,7 +26,7 @@ import {
 const PERSON_ID = "11111111-1111-4111-8111-111111111111";
 const NOW = new Date("2026-12-27T12:00:00.000Z");
 const ACCEPTED_AT = "2026-12-27T12:00:03.000Z";
-const send = { id: "send-1", personId: PERSON_ID, brokerId: "spokeo" };
+const send = { id: "send-1", personId: PERSON_ID, brokerId: "spokeo", claimedAt: NOW.toISOString() };
 
 const draft = {
   to: "privacy@broker.example",

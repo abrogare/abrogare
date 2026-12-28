@@ -151,6 +151,8 @@ export interface EmailSendLetter extends SentLetterRecord {
   kind: Extract<EmailMessageKind, "initial" | "follow_up" | "final_notice">;
   message: SmtpMessage & { messageId: string };
   stageUpdate: BrokerStageUpdate;
+  /** The listings that a first letter covers. Set by `startEmailSend`. */
+  coveredListingIds?: string[];
 }
 
 /**
@@ -174,6 +176,11 @@ export interface OpenEmailSend {
 
 export type EmailSendRef = Pick<OpenEmailSend, "id" | "personId" | "brokerId">;
 
+/** A send that was opened with `openEmailSend`. A restarted job has the same ID, but another `claimedAt`. */
+export interface EmailSendClaim extends EmailSendRef {
+  claimedAt: string;
+}
+
 export interface OpenEmailSendInput {
   /** A job uses its own ID, so it recognizes its letter after a restart. */
   id: string;
@@ -185,7 +192,7 @@ export interface OpenEmailSendInput {
 }
 
 export type OpenEmailSendResult =
-  | { outcome: "opened" }
+  | { outcome: "opened"; claim: EmailSendClaim }
   | { outcome: "blocked"; send: OpenEmailSend }
   | { outcome: "already_sent"; sentAt: string };
 

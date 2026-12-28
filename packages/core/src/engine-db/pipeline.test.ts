@@ -9,7 +9,7 @@ import { emailRequestVersion, personToPiiProfile } from "../people/person-comman
 import { ensureHouseholdEngineDbKey } from "./crypto.js";
 import { EngineDatabase } from "./database.js";
 import { DurableJobRunner } from "./job-runner.js";
-import type { EmailSendLetter, OpenEmailSend } from "./types.js";
+import type { EmailSendLetter, EmailSendRef, OpenEmailSend } from "./types.js";
 import {
   buildMinimizedRemovalProfile,
   buildPipelinePlanForPerson,
@@ -131,7 +131,7 @@ function recordAsSent(
     request: makeRequest({ ref: letter.referenceId, dueAt: slaDueAt, lastUpdatedAt: SENT_AT, messageId }),
     stageUpdate: stageUpdate({ sentAt: SENT_AT, slaDueAt }),
   };
-  db.startEmailSend(send.id, sent, new Date(SENT_AT));
+  db.startEmailSend(send, sent, new Date(SENT_AT));
   db.markEmailSendAccepted(send.id, sent);
   db.finishEmailSend(send, { requestSaved: true, now: new Date(SENT_AT) });
   return { sentAt: SENT_AT };
@@ -611,6 +611,7 @@ describe("Spec 032: the worker sends each letter once", () => {
   const NOW = new Date(SENT_AT);
   const BROKER = "usphonebook";
   const after = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
+  const claimedNow = (send: EmailSendRef) => ({ ...send, claimedAt: NOW.toISOString() });
 
   function setup(overrides: Partial<AutonomousJobDeps> = {}) {
     const db = createDb();
@@ -718,7 +719,7 @@ describe("Spec 032: the worker sends each letter once", () => {
     expect(worker.job(id)).toMatchObject({ status: "queued", lastErrorCode: "SEND_IN_PROGRESS" });
     expect(worker.openSend()?.id).toBe("manual-1");
 
-    worker.db.startEmailSend(manual.id, letter(), NOW);
+    worker.db.startEmailSend(claimedNow(manual), letter(), NOW);
     worker.db.markEmailSendAccepted(manual.id, letter());
     worker.db.finishEmailSend(manual, { requestSaved, now: NOW });
     await worker.run(after(6));
@@ -732,7 +733,7 @@ describe("Spec 032: the worker sends each letter once", () => {
     const worker = setup({
       executeEmailOptOut: async (_person, _household, _adapter, _listing, { send }) => {
         // The computer slept while the letter was being prepared.
-        worker.db.startEmailSend(send.id, letter(), after(6));
+        worker.db.startEmailSend(send, letter(), after(6));
         return { sentAt: SENT_AT };
       },
     });
@@ -755,7 +756,7 @@ describe("Spec 032: the worker sends each letter once", () => {
     const worker = setup();
     const id = worker.queue("email_opt_out");
     worker.db.openEmailSend({ id, ...worker.target, now: NOW });
-    worker.db.startEmailSend(id, letter(), NOW);
+    worker.db.startEmailSend(claimedNow({ id, ...worker.target }), letter(), NOW);
     // Its process stopped before the mail server answered.
     await worker.run(after(6));
     expect(worker.job(id)).toMatchObject({ status: "failed", lastErrorCode: "SEND_UNCONFIRMED" });
@@ -773,7 +774,7 @@ describe("Spec 032: the worker sends each letter once", () => {
     });
     const id = worker.queue("email_opt_out");
     worker.db.openEmailSend({ id, ...worker.target, now: NOW });
-    worker.db.startEmailSend(id, letter(), NOW);
+    worker.db.startEmailSend(claimedNow({ id, ...worker.target }), letter(), NOW);
     worker.db.markEmailSendAccepted(id, letter());
 
     await worker.run();
@@ -883,7 +884,7 @@ describe("Spec 032: the worker sends each letter once", () => {
       };
       const send = { id: "notice-1", ...worker.target };
       worker.db.openEmailSend({ ...send, now: NOW });
-      worker.db.startEmailSend(send.id, notice, NOW);
+      worker.db.startEmailSend(claimedNow(send), notice, NOW);
       worker.db.markEmailSendAccepted(send.id, notice);
       worker.db.finishEmailSend(send, { requestSaved: false, now: NOW });
 

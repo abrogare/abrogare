@@ -27,6 +27,7 @@ import type {
   EmailDirection,
   EmailMessageKind,
   EmailMessageRecord,
+  EmailSendClaim,
   EmailSendLetter,
   EmailSendRef,
   EmailSendStatus,
@@ -896,25 +897,32 @@ export class EngineDatabase {
   }
 
   /**
-   * Marks all active listings for a broker as `removed` when an opt-out is
-   * submitted or verified gone, preserving full historical records in SQLite.
+   * Marks active listings for a broker as `removed` when an opt-out is submitted or
+   * verified gone, preserving full historical records in SQLite. Marks all of them,
+   * or only the given ones.
    */
-  markBrokerListingsSubmitted(personId: string, brokerId: string): void {
+  markBrokerListingsSubmitted(personId: string, brokerId: string, listingIds?: readonly string[]): void {
+    const onlyThese = listingIds ? JSON.stringify(listingIds) : null;
     this.runInTransaction(() => {
       this.db
         .prepare(
           `UPDATE observed_listings
               SET status = 'removed'
-            WHERE person_id = ? AND broker_id = ? AND status = 'active'`,
+            WHERE person_id = ? AND broker_id = ? AND status = 'active'
+              AND (? IS NULL OR candidate_id IN (SELECT value FROM json_each(?)))`,
         )
-        .run(personId, brokerId);
+        .run(personId, brokerId, onlyThese, onlyThese);
       this.db
         .prepare(
           `UPDATE broker_lifecycle
-              SET active_listing_count = 0, updated_at = ?
+              SET active_listing_count = (
+                    SELECT COUNT(*) FROM observed_listings
+                     WHERE person_id = ? AND broker_id = ? AND status = 'active' AND score >= ?
+                  ),
+                  updated_at = ?
             WHERE person_id = ? AND broker_id = ?`,
         )
-        .run(new Date().toISOString(), personId, brokerId);
+        .run(personId, brokerId, MATCH_CONFIDENCE_THRESHOLD, new Date().toISOString(), personId, brokerId);
     });
   }
 
@@ -1460,11 +1468,12 @@ export class EngineDatabase {
       if (open && !isReplacement) return { outcome: "blocked", send: open };
 
       this.deleteEmailSend(personId, brokerId);
+      const claimedAt = now.toISOString();
       this.insertEmailSend(
-        { id, personId, brokerId, status: "claimed", startedAt: now.toISOString() },
+        { id, personId, brokerId, status: "claimed", startedAt: claimedAt },
         open?.letter ? { replaced: { id: open.id, startedAt: open.startedAt, letter: open.letter } } : undefined,
       );
-      return { outcome: "opened" };
+      return { outcome: "opened", claim: { id, personId, brokerId, claimedAt } };
     });
   }
 
@@ -1495,12 +1504,17 @@ export class EngineDatabase {
   /**
    * Stores the letter just before it is handed to the mail server. Throws if the claim was
    * lost or ran out, because others may have sent a letter or changed the request since.
+   * A first letter covers the listings that are active now, not ones found while it is sent.
    */
-  startEmailSend(id: string, letter: EmailSendLetter, now: Date = new Date()): void {
+  startEmailSend(claim: EmailSendClaim, letter: EmailSendLetter, now: Date = new Date()): void {
+    const { id, personId, brokerId, claimedAt } = claim;
     const isStarted = this.runInTransaction(() => {
-      const row = this.findEmailSend(id);
-      const open = row && this.getOpenEmailSend(row.person_id, row.broker_id, now);
-      return open?.id === id && this.updateEmailSend(id, "claimed", "sending", letter, now);
+      const open = this.getOpenEmailSend(personId, brokerId, now);
+      // A restarted job has the same ID, so the time tells its claim from this one.
+      if (open?.id !== id || open.startedAt !== claimedAt) return false;
+      const covered =
+        letter.kind === "initial" ? { coveredListingIds: this.listActiveListingIds(personId, brokerId) } : {};
+      return this.updateEmailSend(id, "claimed", "sending", { ...letter, ...covered }, now);
     });
     if (!isStarted) {
       // Nothing was sent, so a job can safely start over.
@@ -1524,10 +1538,11 @@ export class EngineDatabase {
    * Closes a send whose letter did not go out. The send it was meant to repeat counts again.
    * Once the letter was handed over, only a refusal by the mail server proves that.
    */
-  cancelEmailSend(id: string, opts: { wasRefused?: boolean } = {}): void {
+  cancelEmailSend(claim: EmailSendClaim, opts: { wasRefused?: boolean } = {}): void {
     this.runInTransaction(() => {
-      const row = this.findEmailSend(id);
-      if (row?.status !== "claimed" && !(row?.status === "sending" && opts.wasRefused)) return;
+      const row = this.findEmailSend(claim.id);
+      const isOwnClaim = row?.status === "claimed" && row.started_at === claim.claimedAt;
+      if (!row || !(isOwnClaim || (row.status === "sending" && opts.wasRefused))) return;
       const { replaced } = this.readEmailSend(row);
       this.deleteEmailSend(row.person_id, row.broker_id);
       if (!replaced) return;
@@ -1556,9 +1571,9 @@ export class EngineDatabase {
 
   /**
    * Records a sent letter and closes its send. The message keeps the ID of the
-   * send, so its job can never send it again. A first letter covers all listings found
-   * so far, so no waiting job sends another one. If the vault kept a newer status
-   * (`requestSaved` is false), the stage stays as it is.
+   * send, so its job can never send it again. The listings that a first letter covers
+   * are closed, so no waiting job sends another one for them. If the vault kept a newer
+   * status (`requestSaved` is false), the stage stays as it is.
    * Returns false if the send was already finished.
    */
   finishEmailSend(send: EmailSendRef, opts: { requestSaved: boolean; now?: Date }): boolean {
@@ -1567,7 +1582,7 @@ export class EngineDatabase {
       const open = this.getOpenEmailSend(personId, brokerId, opts.now);
       if (open?.id !== send.id || !open.letter) return false;
 
-      const { kind, message, request, stageUpdate } = open.letter;
+      const { kind, message, request, stageUpdate, coveredListingIds } = open.letter;
       this.recordEmailMessage({
         id: open.id,
         personId,
@@ -1582,11 +1597,18 @@ export class EngineDatabase {
         sender: message.from,
         ...(request.messageId ? { messageId: request.messageId } : {}),
       });
-      if (kind === "initial") this.markBrokerListingsSubmitted(personId, brokerId);
+      if (kind === "initial") this.markBrokerListingsSubmitted(personId, brokerId, coveredListingIds);
       if (opts.requestSaved) this.transitionBrokerStage(personId, brokerId, stageUpdate);
       this.deleteEmailSend(personId, brokerId);
       return true;
     });
+  }
+
+  private listActiveListingIds(personId: string, brokerId: string): string[] {
+    const rows = this.db
+      .prepare("SELECT candidate_id FROM observed_listings WHERE person_id = ? AND broker_id = ? AND status = 'active'")
+      .all(personId, brokerId) as Array<{ candidate_id: string }>;
+    return rows.map((row) => row.candidate_id);
   }
 
   private emailSendAad(id: string, personId: string, brokerId: string) {
@@ -1635,6 +1657,7 @@ export class EngineDatabase {
     return this.runInTransaction(() => {
       const row = this.findEmailSend(id);
       if (row?.status !== from) return false;
+      const stored = this.readEmailSend(row);
       this.deleteEmailSend(row.person_id, row.broker_id);
       this.insertEmailSend(
         {
@@ -1644,7 +1667,8 @@ export class EngineDatabase {
           status: to,
           startedAt: startedAt?.toISOString() ?? row.started_at,
         },
-        { ...this.readEmailSend(row), ...(letter ? { letter } : {}) },
+        // The covered listings are only known at the start, so a later letter keeps them.
+        { ...stored, ...(letter ? { letter: { ...stored.letter, ...letter } } : {}) },
       );
       return true;
     });

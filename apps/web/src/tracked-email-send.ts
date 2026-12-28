@@ -2,8 +2,8 @@ import {
   sendRemovalEmailViaTransport,
   SmtpTransportError,
   type BrokerEmailRequest,
+  type EmailSendClaim,
   type EmailSendLetter,
-  type EmailSendRef,
   type EngineDatabase,
   type OpenEmailSend,
   type SendRemovalEmailInput,
@@ -45,7 +45,7 @@ export interface TrackedEmail {
    */
   db: EngineDatabase;
   /** The send, already opened with `openEmailSend`. */
-  send: EmailSendRef;
+  send: EmailSendClaim;
   kind: EmailSendLetter["kind"];
   /** The request as it was when the letter was written. */
   basedOn?: BrokerEmailRequest;
@@ -85,7 +85,7 @@ export async function sendTrackedEmail(input: TrackedEmail): Promise<TrackedEmai
       now: now(),
       beforeSend: (message) => {
         const startedAt = now();
-        db.startEmailSend(send.id, letterFor(message, startedAt.toISOString()), startedAt);
+        db.startEmailSend(send, letterFor(message, startedAt.toISOString()), startedAt);
         handedOver = message;
       },
     });
@@ -95,7 +95,8 @@ export async function sendTrackedEmail(input: TrackedEmail): Promise<TrackedEmai
       ignoreFailure(() => db.markEmailSendUnconfirmed(send.id));
       throw new EmailUnconfirmedError(err);
     }
-    ignoreFailure(() => db.cancelEmailSend(send.id, { wasRefused }));
+    // A refusal only counts for a letter that this send handed over itself.
+    ignoreFailure(() => db.cancelEmailSend(send, { wasRefused: handedOver !== undefined }));
     throw err;
   }
 

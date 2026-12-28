@@ -10,6 +10,7 @@ import type { EngineJobHandlers } from "./job-runner.js";
 import type {
   BrokerLifecycleRecord,
   BrokerStageUpdate,
+  EmailSendClaim,
   EmailSendRef,
   EngineJobRecord,
   EngineJobType,
@@ -592,7 +593,7 @@ export interface PipelineReply {
 
 /** A letter that a job has claimed, so no one else can write to this broker for this member. */
 export interface ClaimedEmail {
-  send: EmailSendRef;
+  send: EmailSendClaim;
   /** The broker stage to record together with the sent letter. */
   stageUpdate: (sent: { sentAt: string; slaDueAt: string }) => BrokerStageUpdate;
 }
@@ -737,31 +738,32 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
   async function withClaimedEmail(
     job: EngineJobRecord,
     steps: {
-      send: (send: EmailSendRef) => Promise<{ summaryCode: string }>;
+      send: (send: EmailSendClaim) => Promise<{ summaryCode: string }>;
       onAlreadySent?: (sentAt: string) => void;
     },
   ): Promise<{ summaryCode: string }> {
     const send: EmailSendRef = { id: job.id, personId: job.personId, brokerId: job.brokerId };
-    let claim = deps.db.openEmailSend({ ...send, now: now() });
-    if (claim.outcome === "blocked" && claim.send.status === "accepted") {
-      await deps.settleEmailSend(claim.send);
-      claim = deps.db.openEmailSend({ ...send, now: now() });
+    let opened = deps.db.openEmailSend({ ...send, now: now() });
+    if (opened.outcome === "blocked" && opened.send.status === "accepted") {
+      await deps.settleEmailSend(opened.send);
+      opened = deps.db.openEmailSend({ ...send, now: now() });
     }
-    if (claim.outcome === "already_sent") {
-      steps.onAlreadySent?.(claim.sentAt);
+    if (opened.outcome === "already_sent") {
+      steps.onAlreadySent?.(opened.sentAt);
       return { summaryCode: "EMAIL_ALREADY_SENT" };
     }
-    if (claim.outcome === "blocked") {
-      throw claim.send.status === "unconfirmed"
+    if (opened.outcome === "blocked") {
+      throw opened.send.status === "unconfirmed"
         ? makeNonRetryableError("SEND_UNCONFIRMED", "The last letter may have been sent. The user must decide.")
         : makeRetryableError("SEND_IN_PROGRESS", "Another letter to this broker is being sent.");
     }
 
+    const { claim } = opened;
     try {
-      return await steps.send(send);
+      return await steps.send(claim);
     } finally {
       // Does nothing once the letter was handed to the mail server.
-      if (deps.db.isOpen()) deps.db.cancelEmailSend(send.id);
+      if (deps.db.isOpen()) deps.db.cancelEmailSend(claim);
     }
   }
 

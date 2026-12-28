@@ -378,6 +378,7 @@ describe("Spec 032 open email sends", () => {
   const after = (ms: number) => new Date(START.getTime() + ms);
   const FIVE_MINUTES = 5 * 60_000;
   const target = { personId: PERSON_ID, brokerId: "spokeo" };
+  const claimOf = (id: string, claimedAt = START) => ({ id, ...target, claimedAt: claimedAt.toISOString() });
 
   function makeLetter(overrides: Partial<EmailSendLetter> = {}): EmailSendLetter {
     return {
@@ -446,7 +447,7 @@ describe("Spec 032 open email sends", () => {
     expect(second.openEmailSend({ id: "send-2", ...target, now: after(FIVE_MINUTES - 1) }).outcome).toBe("blocked");
     expect(second.openEmailSend({ id: "send-2", ...target, now: after(FIVE_MINUTES) }).outcome).toBe("opened");
 
-    expect(() => first.startEmailSend("send-1", makeLetter(), after(FIVE_MINUTES))).toThrow(/no longer open/i);
+    expect(() => first.startEmailSend(claimOf("send-1"), makeLetter(), after(FIVE_MINUTES))).toThrow(/no longer open/i);
     expect(second.getOpenEmailSend(target.personId, target.brokerId, after(FIVE_MINUTES))).toMatchObject({
       id: "send-2",
       status: "claimed",
@@ -459,16 +460,29 @@ describe("Spec 032 open email sends", () => {
 
     // Others may already have changed the request, because they ignore this claim.
     expect(second.getOpenEmailSend(target.personId, target.brokerId, after(FIVE_MINUTES))).toBeUndefined();
-    expect(() => first.startEmailSend("send-1", makeLetter(), after(FIVE_MINUTES))).toThrow(/no longer open/i);
-    first.startEmailSend("send-1", makeLetter(), after(FIVE_MINUTES - 1));
+    expect(() => first.startEmailSend(claimOf("send-1"), makeLetter(), after(FIVE_MINUTES))).toThrow(/no longer open/i);
+    first.startEmailSend(claimOf("send-1"), makeLetter(), after(FIVE_MINUTES - 1));
     expect(first.getOpenEmailSend(target.personId, target.brokerId, after(FIVE_MINUTES))?.status).toBe("sending");
+  });
+
+  it("Spec 032 AC-2: a paused job cannot use the claim of its restarted copy", () => {
+    const { first, second } = openTwoConnections();
+    first.openEmailSend({ id: "job-1", ...target, now: START });
+    const restartedAt = after(FIVE_MINUTES);
+    expect(second.openEmailSend({ id: "job-1", ...target, now: restartedAt }).outcome).toBe("opened");
+
+    // Its letter is older than the checks that the restarted copy still has to make.
+    expect(() => first.startEmailSend(claimOf("job-1"), makeLetter(), restartedAt)).toThrow(/no longer open/i);
+    first.cancelEmailSend(claimOf("job-1"));
+    second.startEmailSend(claimOf("job-1", restartedAt), makeLetter(), restartedAt);
+    expect(first.getOpenEmailSend(target.personId, target.brokerId, restartedAt)?.status).toBe("sending");
   });
 
   it("Spec 032 AC-7: a send that never reported back becomes unconfirmed after 5 minutes", () => {
     const { first, second } = openTwoConnections();
     first.openEmailSend({ id: "send-1", ...target, now: START });
     // The 5 minutes start again when the letter is handed over.
-    first.startEmailSend("send-1", makeLetter(), after(60_000));
+    first.startEmailSend(claimOf("send-1"), makeLetter(), after(60_000));
 
     const statusAt = (ms: number) =>
       second.getOpenEmailSend(target.personId, target.brokerId, after(60_000 + ms))?.status;
@@ -486,7 +500,7 @@ describe("Spec 032 open email sends", () => {
     const { first, second } = openTwoConnections();
     first.openEmailSend({ id: "send-1", ...target, now: START });
     expect(second.openEmailSend({ id: "send-2", ...target, replacesId: "send-1", now: START }).outcome).toBe("blocked");
-    first.startEmailSend("send-1", makeLetter(), START);
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
     expect(second.openEmailSend({ id: "send-2", ...target, replacesId: "send-1", now: START }).outcome).toBe("blocked");
     first.markEmailSendUnconfirmed("send-1");
 
@@ -498,23 +512,23 @@ describe("Spec 032 open email sends", () => {
   it("Spec 032 AC-4: a refused or abandoned resend brings back the warning about the first letter", () => {
     const { first } = openTwoConnections();
     first.openEmailSend({ id: "send-1", ...target, now: START });
-    first.startEmailSend("send-1", makeLetter(), START);
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
     first.markEmailSendUnconfirmed("send-1");
     const unconfirmed = { id: "send-1", status: "unconfirmed", letter: makeLetter() };
 
     first.openEmailSend({ id: "send-2", ...target, replacesId: "send-1", now: START });
-    first.cancelEmailSend("send-2");
+    first.cancelEmailSend(claimOf("send-2"));
     expect(first.getOpenEmailSend(target.personId, target.brokerId, START)).toMatchObject(unconfirmed);
 
     // Refused by the server after it was started.
     first.openEmailSend({ id: "send-3", ...target, replacesId: "send-1", now: START });
-    first.startEmailSend("send-3", makeLetter({ kind: "follow_up" }), START);
-    first.cancelEmailSend("send-3");
+    first.startEmailSend(claimOf("send-3"), makeLetter({ kind: "follow_up" }), START);
+    first.cancelEmailSend(claimOf("send-3"));
     expect(first.getOpenEmailSend(target.personId, target.brokerId, START)).toMatchObject({
       id: "send-3",
       status: "sending",
     });
-    first.cancelEmailSend("send-3", { wasRefused: true });
+    first.cancelEmailSend(claimOf("send-3"), { wasRefused: true });
     expect(first.getOpenEmailSend(target.personId, target.brokerId, START)).toMatchObject(unconfirmed);
 
     // Abandoned while the letter was still being prepared.
@@ -532,7 +546,7 @@ describe("Spec 032 open email sends", () => {
     first.openEmailSend({ id: "send-1", ...target, now: START });
     const send = { id: "send-1", ...target };
     expect(first.dismissEmailSend(send, START)).toBe(false);
-    first.startEmailSend("send-1", makeLetter(), START);
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
     expect(first.dismissEmailSend(send, START)).toBe(false);
     first.markEmailSendUnconfirmed("send-1");
     expect(first.dismissEmailSend({ ...send, id: "send-0" }, START)).toBe(false);
@@ -548,7 +562,7 @@ describe("Spec 032 open email sends", () => {
     });
     const send = { id: "job-1", ...target };
     first.openEmailSend({ ...send, now: START });
-    first.startEmailSend("job-1", makeLetter(), START);
+    first.startEmailSend(claimOf("job-1"), makeLetter(), START);
     first.markEmailSendAccepted("job-1", makeLetter());
     expect(second.getOpenEmailSend(target.personId, target.brokerId, after(FIVE_MINUTES * 10))?.status).toBe("accepted");
 
@@ -582,7 +596,7 @@ describe("Spec 032 open email sends", () => {
     const stage = first.getBrokerLifecycle(PERSON_ID, "spokeo")?.stage;
     const send = { id: "send-1", ...target };
     first.openEmailSend({ ...send, now: START });
-    first.startEmailSend("send-1", makeLetter(), START);
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
     first.markEmailSendAccepted("send-1", makeLetter());
 
     expect(first.finishEmailSend(send, { requestSaved: false })).toBe(true);
@@ -592,10 +606,29 @@ describe("Spec 032 open email sends", () => {
     expect(first.listObservedListings(PERSON_ID, "spokeo", { status: "active" })).toEqual([]);
   });
 
+  it.each([{ requestSaved: true }, { requestSaved: false }])(
+    "Spec 032 AC-2: a first letter covers only listings found before it was handed over ($requestSaved)",
+    ({ requestSaved }) => {
+      const { first, second } = openTwoConnections();
+      const [known, foundLater] = makeScoredCandidates(2, makeSyntheticPerson());
+      first.recordSearchListings(PERSON_ID, "spokeo", [known!], { observedAt: START.toISOString() });
+      const send = { id: "send-1", ...target };
+      first.openEmailSend({ ...send, now: START });
+      first.startEmailSend(claimOf("send-1"), makeLetter(), START);
+      second.recordSearchListings(PERSON_ID, "spokeo", [known!, foundLater!], { observedAt: after(1_000).toISOString() });
+      first.markEmailSendAccepted("send-1", makeLetter());
+      first.finishEmailSend(send, { requestSaved });
+
+      const active = first.listObservedListings(PERSON_ID, "spokeo", { status: "active" });
+      expect(active.map((listing) => listing.candidate.candidateId)).toEqual([foundLater!.candidate.candidateId]);
+      expect(first.getBrokerLifecycle(PERSON_ID, "spokeo")?.activeListingCount).toBe(1);
+    },
+  );
+
   it("Spec 032 AC-2: an open send is unreadable in the database files", () => {
     const { first, dbPath } = openTwoConnections();
     first.openEmailSend({ id: "send-1", ...target, now: START });
-    first.startEmailSend("send-1", makeLetter(), START);
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
     first.markEmailSendUnconfirmed("send-1");
     first.openEmailSend({ id: "send-2", ...target, replacesId: "send-1", now: START });
 

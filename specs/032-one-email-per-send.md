@@ -95,6 +95,9 @@ pr: ""
   that both can arrive.
 - **Slow start:** a claim that is 5 minutes old can no longer send, because others
   already ignore it. Nothing is sent. The user can try again, and a job does so itself.
+  A job that restarts gets a new claim, and its paused older run cannot use that one.
+- **New listings:** a first letter covers the listings that were known when it was
+  handed over. A listing found while it is being sent stays open for its own letter.
 - **Clear refusal:** any 4xx or 5xx answer, or a failure before the letter was
   handed over. Nothing was sent.
 - **No clear answer:** the connection was lost after the letter was handed over,

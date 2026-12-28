@@ -576,7 +576,7 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
       expect(sendSmtpEmailFn).not.toHaveBeenCalled();
       expect(await storedRequest()).toBeUndefined();
 
-      await withOtherSender((db, send) => db.cancelEmailSend(send.id));
+      await withOtherSender((db, send) => db.cancelEmailSend({ ...send, claimedAt: START.toISOString() }));
       expect((await request("email-send", { ...letter, previewId })).status).toBe(200);
     });
 
@@ -746,7 +746,7 @@ describe("Web API automated SMTP / IMAP email transport routes", () => {
         const before = (await storedRequest())!;
         await withOtherSender((db, send) => {
           db.openEmailSend({ ...send, now: START });
-          db.startEmailSend(send.id, { kind: "follow_up", request: before } as EmailSendLetter, START);
+          db.startEmailSend({ ...send, claimedAt: START.toISOString() }, { kind: "follow_up", request: before } as EmailSendLetter, START);
         });
         const res = await request("email-status", { action, referenceId: before.ref });
         expect(res.status).toBe(409);
