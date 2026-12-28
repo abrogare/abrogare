@@ -455,9 +455,7 @@ export function evaluateSlaAndVerificationJobs(
       const openRequest = request && !isEmailRequestDone(request) ? request : undefined;
       const requestVersion = emailRequestVersion(openRequest);
       const lettersSent = () =>
-        db
-          .listEmailMessages(person.id, lc.brokerId, 50)
-          .filter((m) => m.direction === "outbound" && m.referenceId === openRequest?.ref);
+        openRequest ? db.listSentLetters(person.id, lc.brokerId, openRequest.ref) : [];
       // A reply that arrives during a final notice keeps the stage, so the stage alone cannot tell.
       const isFinalNoticeSent = (dueAt: string) =>
         lettersSent().some((m) => m.kind === "final_notice" && Date.parse(m.createdAt) >= Date.parse(dueAt));

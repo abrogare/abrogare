@@ -1242,6 +1242,22 @@ export class EngineDatabase {
     return id;
   }
 
+  /** Every letter sent for one request. Has no limit, so replies cannot hide a letter. */
+  listSentLetters(
+    personId: string,
+    brokerId: string,
+    referenceId: string,
+  ): Array<Pick<EmailMessageRecord, "kind" | "createdAt">> {
+    this.assertOpen();
+    return this.db
+      .prepare(
+        `SELECT kind, created_at AS createdAt
+           FROM email_messages
+          WHERE person_id = ? AND broker_id = ? AND direction = 'outbound' AND reference_id = ?`,
+      )
+      .all(personId, brokerId, referenceId) as Array<Pick<EmailMessageRecord, "kind" | "createdAt">>;
+  }
+
   listEmailMessages(personId: string, brokerId: string, limit = 100): EmailMessageRecord[] {
     this.assertOpen();
     const rows = this.db

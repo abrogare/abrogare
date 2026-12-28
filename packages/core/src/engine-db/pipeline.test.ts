@@ -873,6 +873,31 @@ describe("Spec 032: the worker sends each letter once", () => {
       expect(worker.followUps()).toHaveLength(queued);
     });
 
+    it.each([
+      { kind: "final_notice" as const, slaDueAt: OVERDUE },
+      { kind: "follow_up" as const, slaDueAt: NOT_DUE },
+    ])("Spec 032 AC-6: a $kind that was sent is not repeated after many replies", ({ kind, slaDueAt }) => {
+      const worker = setupSweep(slaDueAt, makeRequest({ state: "needs_info", lastUpdatedAt: SENT_AT }));
+      worker.db.recordEmailMessage({
+        ...worker.target,
+        direction: "outbound",
+        kind,
+        referenceId: "req-11111111",
+        createdAt: SENT_AT,
+      });
+      // More than the 500 messages that one read of the timeline can return.
+      for (let i = 0; i < 501; i += 1) {
+        worker.db.recordEmailMessage({
+          ...worker.target,
+          direction: "inbound",
+          kind: "reply",
+          referenceId: "req-11111111",
+          createdAt: new Date(Date.parse("2026-12-20T00:00:00.000Z") + i * 1000).toISOString(),
+        });
+      }
+      expect(worker.followUps()).toEqual([]);
+    });
+
     it("Spec 032 AC-5: a reminder for an old request does not replace the one for the new request", () => {
       const worker = setupSweep(NOT_DUE, makeRequest({ ref: "req-66666666" }));
       const reminder = (referenceId: string) =>
