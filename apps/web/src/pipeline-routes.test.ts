@@ -801,7 +801,7 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         isFull: false,
         searches: [] as Array<{ messageId: string; maxDurationMs?: number }>,
         /** Runs during each search, for example to fail or to wait. */
-        duringSearch: undefined as undefined | (() => void | Promise<void>),
+        duringSearch: undefined as undefined | ((signal?: AbortSignal) => void | Promise<void>),
         /** Runs before each upload. */
         beforeSave: undefined as undefined | (() => Promise<void>),
       };
@@ -830,9 +830,9 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
           onRegisterMcpResolver: ({ resolveDeps }) => {
             resolveMcpDeps = resolveDeps;
           },
-          findSentCopyFn: async ({ maxDurationMs }, messageId) => {
+          findSentCopyFn: async ({ maxDurationMs }, messageId, signal) => {
             sentFolder.searches.push({ messageId, maxDurationMs });
-            await sentFolder.duringSearch?.();
+            await sentFolder.duringSearch?.(signal);
             return sentFolder.letters.some((letter) => letter.messageId === messageId);
           },
           saveSentCopyFn: async (_cfg, message, signal) => {
@@ -855,6 +855,7 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
           onRegisterCleanup: (fn) => cleanups.push(fn),
         });
       const app = start();
+      const stop = cleanups.at(-1)!;
       const cookie = await unlockSession(app);
       const post = (path: string, body: object) =>
         app.request(path, {
@@ -871,7 +872,9 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         mail,
         clock,
         sentFolder,
-        beforeMcpReplyCheck: () => resolveMcpDeps().beforeReplyCheck?.(),
+        stop,
+        beforeMcpReplyCheck: async (target: { personId?: string; brokerId?: string } = {}) =>
+          resolveMcpDeps().beforeReplyCheck?.(target),
         checkReplies: () => broker("spokeo", "email-sync", {}),
         post,
         release: () => {
@@ -1402,9 +1405,13 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
 
       /** Sends a letter that the mail server never confirms. */
       async function sendWithoutAnswer(
-        opts: { isInSent?: boolean; hasMailbox?: boolean; hasScheduler?: boolean } = {},
+        opts: { isInSent?: boolean; hasMailbox?: boolean; hasScheduler?: boolean; brokerIds?: string[] } = {},
       ) {
-        const worker = await setup({ hasMailbox: opts.hasMailbox ?? true, hasScheduler: opts.hasScheduler });
+        const worker = await setup({
+          hasMailbox: opts.hasMailbox ?? true,
+          hasScheduler: opts.hasScheduler,
+          brokerIds: opts.brokerIds,
+        });
         const { previewId } = await worker.preview();
         worker.mail.answer = () => {
           throw new SmtpTransportError("The connection was lost.", { mayHaveSent: true });
@@ -1540,16 +1547,121 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         expect(await recordedLetters(worker)).toEqual([]);
       }, 20_000);
 
-      it("Spec 033 AC-4: a found letter that cannot be saved stays unconfirmed until the next search", async () => {
+      it("Spec 033 AC-4: a found letter that cannot be saved is saved later, without another search", async () => {
         const worker = await sendWithoutAnswer({ isInSent: true });
         const save = vi.spyOn(LocalEncryptedFileStore.prototype, "save").mockRejectedValue(new Error("disk full"));
-        expect((await worker.preview()).sendWarning).toContain("may have been sent");
-        save.mockRestore();
-        expect(await openSendOf(worker)).toMatchObject({ status: "unconfirmed" });
+        try {
+          await worker.beforeMcpReplyCheck();
+        } finally {
+          save.mockRestore();
+        }
+        expect(await openSendOf(worker)).toMatchObject({ status: "accepted" });
+        expect(await worker.storedRequest()).toBeUndefined();
 
         await worker.beforeMcpReplyCheck();
         expect(await openSendOf(worker)).toBeUndefined();
         expect((await worker.storedRequest())?.state).toBe("sent");
+        expect(await recordedLetters(worker)).toHaveLength(1);
+        expect(worker.sentFolder.searches).toHaveLength(1);
+      });
+
+      it("Spec 033 AC-4: a found letter cannot be replaced while it is being saved", async () => {
+        const worker = await sendWithoutAnswer({ isInSent: true });
+        const { id } = (await openSendOf(worker))!;
+        const originalSave = LocalEncryptedFileStore.prototype.save;
+        const outcomes: string[] = [];
+        const save = vi.spyOn(LocalEncryptedFileStore.prototype, "save").mockImplementation(async function (
+          this: LocalEncryptedFileStore,
+          ...args: Parameters<typeof originalSave>
+        ) {
+          const other = { id: "other-send", personId: PERSON_ID, brokerId: "spokeo", replacesId: id };
+          outcomes.push(await worker.withDb((db) => db.openEmailSend(other).outcome));
+          return originalSave.apply(this, args);
+        });
+        try {
+          await worker.beforeMcpReplyCheck();
+        } finally {
+          save.mockRestore();
+        }
+        expect(outcomes).toEqual(["blocked"]);
+        expect(await openSendOf(worker)).toBeUndefined();
+        expect(await recordedLetters(worker)).toHaveLength(1);
+      });
+
+      const ENDINGS: Array<{ ending: string; end: (worker: Setup) => unknown }> = [
+        { ending: "locking the vault", end: (worker) => worker.lock() },
+        { ending: "stopping the server", end: (worker) => worker.stop() },
+      ];
+      const SEARCHES: Array<{ by: string; search: (worker: Setup) => Promise<unknown> }> = [
+        { by: "a preview", search: (worker) => worker.preview() },
+        { by: "a reply check over MCP", search: (worker) => worker.beforeMcpReplyCheck() },
+        { by: "a job", search: (worker) => worker.queue("email_opt_out") },
+        { by: "a reply check by the worker", search: (worker) => worker.queue("imap_sync") },
+      ];
+      it.each(ENDINGS.flatMap((ending) => SEARCHES.map((search) => ({ ...ending, ...search }))))(
+        "Spec 033 AC-4: $ending ends the search by $by, and a late result changes nothing",
+        async ({ end, search }) => {
+          const worker = await sendWithoutAnswer({ isInSent: true });
+          const before = await openSendOf(worker);
+          let signal: AbortSignal | undefined;
+          let endSearch = () => undefined as void;
+          worker.sentFolder.duringSearch = (current) => {
+            signal = current;
+            return new Promise<void>((resolve) => {
+              endSearch = resolve;
+            });
+          };
+          const searching = search(worker).catch(() => undefined);
+          await vi.waitFor(() => expect(worker.sentFolder.searches).toHaveLength(1), { timeout: 8000, interval: 50 });
+          await end(worker);
+          const wasStopped = signal?.aborted;
+          endSearch();
+          await searching;
+          await new Promise((resolve) => setTimeout(resolve, 200));
+
+          expect(await openSendOf(worker)).toEqual(before);
+          expect(await worker.storedRequest()).toBeUndefined();
+          expect(await recordedLetters(worker)).toEqual([]);
+          expect(worker.received).toHaveLength(1);
+          expect(wasStopped).toBe(true);
+        },
+        20_000,
+      );
+
+      it("Spec 033 AC-4: a slow mailbox holds up a reply check for a minute at most", async () => {
+        const worker = await sendWithoutAnswer({ brokerIds: ["spokeo", "whitepages"] });
+        worker.mail.answer = () => {
+          throw new SmtpTransportError("The connection was lost.", { mayHaveSent: true });
+        };
+        await worker.send((await worker.preview("whitepages")).previewId, "whitepages");
+        expect(await worker.withDb((db) => db.listUnrecordedEmailSends())).toHaveLength(2);
+
+        worker.sentFolder.duringSearch = (signal) =>
+          new Promise<void>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(signal.reason as Error), { once: true });
+          });
+        const limit = new AbortController();
+        const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(limit.signal);
+        try {
+          const check = worker.beforeMcpReplyCheck();
+          await vi.waitFor(() => expect(worker.sentFolder.searches).toHaveLength(1));
+          expect(timeout).toHaveBeenCalledWith(60_000);
+          limit.abort(new Error("The minute is over."));
+          await check;
+        } finally {
+          timeout.mockRestore();
+        }
+        expect(worker.sentFolder.searches).toHaveLength(1);
+        expect(await worker.withDb((db) => db.listUnrecordedEmailSends())).toHaveLength(2);
+      }, 10_000);
+
+      it("Spec 033 AC-4: a reply check for one broker or member looks only for their letters", async () => {
+        const worker = await sendWithoutAnswer();
+        await worker.beforeMcpReplyCheck({ brokerId: "whitepages" });
+        await worker.beforeMcpReplyCheck({ personId: OTHER_PERSON_ID });
+        expect(worker.sentFolder.searches).toEqual([]);
+        await worker.beforeMcpReplyCheck({ personId: PERSON_ID, brokerId: "spokeo" });
+        expect(worker.sentFolder.searches).toHaveLength(1);
       });
 
       it("Spec 033 AC-4: the scheduler still looks after the session was locked for being idle", async () => {

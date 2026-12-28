@@ -882,6 +882,62 @@ describe("Spec 032: the worker sends each letter once", () => {
       expect(worker.emailed).toEqual([]);
     });
 
+    it("Spec 033 AC-4: a job for one listing sends nothing for another once its own letter is found", async () => {
+      const worker = setupUnconfirmed(record);
+      worker.leaveUnconfirmed("by-the-user");
+      const listing = (candidateId: string) => ({
+        candidate: {
+          candidateId,
+          profileUrl: `https://www.examplebroker.test/${candidateId}`,
+          observedName: "Jordan Synthetic",
+        },
+        score: 0.9,
+        matchedFields: ["name" as const],
+        signals: [],
+      });
+      worker.db.recordSearchListings(worker.person.id, BROKER, [listing("listing-1"), listing("listing-2")], {
+        observedAt: SENT_AT,
+      });
+      const id = worker.queue("email_opt_out", { candidateId: "listing-1" });
+      await worker.run();
+
+      expect(worker.emailed).toEqual([]);
+      expect(worker.job(id)).toMatchObject({ status: "failed", lastErrorCode: "NO_CONFIRMED_LISTING" });
+      const active = worker.db.listObservedListings(worker.person.id, BROKER, { status: "active" });
+      expect(active.map((entry) => entry.candidateId)).toEqual(["listing-2"]);
+    });
+
+    it("Spec 033 AC-4: a job that gave up ends once its letter is found, and its check is planned", async () => {
+      const worker = setupUnconfirmed(() => false);
+      const id = worker.queue("email_opt_out");
+      worker.leaveUnconfirmed(id);
+      await worker.run();
+      while (worker.job(id)?.status === "queued") await worker.run(new Date(worker.job(id)!.runAfter));
+      expect(worker.job(id)).toMatchObject({ status: "failed", lastErrorCode: "SEND_UNCONFIRMED" });
+
+      // A later reply check finds the letter.
+      expect(record(worker.db, worker.openSend()!)).toBe(true);
+      await worker.run(after(1));
+      expect(worker.job(id)).toMatchObject({ status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
+      expect(worker.db.listJobs({ personId: worker.person.id, status: "queued" }).map((job) => job.jobType)).toEqual([
+        "verify_removal",
+      ]);
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-4: a job that the user cancelled stays cancelled when its letter is found", async () => {
+      const worker = setupUnconfirmed(() => false);
+      const id = worker.queue("email_opt_out");
+      worker.leaveUnconfirmed(id);
+      await worker.run();
+      expect(worker.db.cancelJob(id, SENT_AT)).toBe(true);
+
+      expect(record(worker.db, worker.openSend()!)).toBe(true);
+      await worker.run(after(1));
+      expect(worker.job(id)?.status).toBe("cancelled");
+      expect(worker.emailed).toEqual([]);
+    });
+
     it("Spec 033 AC-4: looks again later for its own letter, and ends once that is in Sent", async () => {
       let isInSent = false;
       const worker = setupUnconfirmed((db, send) => isInSent && record(db, send));

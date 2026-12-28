@@ -112,8 +112,11 @@ export interface AbrogareMcpDeps {
   getAdapter?: (brokerId: string) => BrokerAdapter | undefined;
   /** Optional Playwright page provider override for deterministic tests. */
   withBrowserPage?: <T>(fn: (page: Page) => Promise<T>) => Promise<T>;
-  /** Runs before each reply check, for example to record letters that got no clear answer. */
-  beforeReplyCheck?: () => Promise<void>;
+  /**
+   * Runs before each reply check, for example to record letters that got no clear answer.
+   * `target` limits it to the member and broker that the check is about.
+   */
+  beforeReplyCheck?: (target: { personId?: string; brokerId?: string }) => Promise<void>;
   /** Optional IMAP fetcher override for deterministic tests. */
   fetchImapRepliesFn?: (
     config: ImapTransportConfig,
@@ -927,7 +930,13 @@ export function createAbrogareMcpServer(deps: AbrogareMcpDeps): McpServer {
         return errorResult("vault_locked", "Household vault is locked; unlock Abrogare first.");
       }
 
-      await deps.beforeReplyCheck?.();
+      const personId = personKey
+        ? [...buildOpaquePersonMap(await ctx.store.load())].find(([, opaque]) => opaque.personKey === personKey)?.[0]
+        : undefined;
+      // An unknown member has no letters to look for.
+      if (!personKey || personId) {
+        await deps.beforeReplyCheck?.({ ...(personId ? { personId } : {}), ...(brokerId ? { brokerId } : {}) });
+      }
       const household = await ctx.store.load();
       const mailRuntime = resolveEmailTransportRuntimeConfig(household.settings, env);
       if (!mailRuntime.imapConfigured) {

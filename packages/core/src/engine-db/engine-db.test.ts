@@ -651,9 +651,58 @@ describe("Spec 032 open email sends", () => {
     },
   );
 
-  it("Spec 033 AC-4: lists only the letters that got no clear answer", () => {
+  it("Spec 033 AC-4: a letter that was found can only be recorded, not replaced or dismissed", () => {
     const { first, second } = openTwoConnections();
-    const listedAt = (ms: number) => second.listUnconfirmedEmailSends(after(ms)).map((send) => send.id);
+    first.openEmailSend({ id: "send-1", ...target, now: START });
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
+    const openSend = () => first.getOpenEmailSend(target.personId, target.brokerId, START)!;
+    expect(first.confirmEmailSend(openSend(), START)).toBeUndefined();
+
+    first.markEmailSendUnconfirmed("send-1");
+    const send = openSend();
+    const message = { ...makeLetter().message, messageId: "<letter-2@example.com>" };
+    expect(first.confirmEmailSend({ ...send, letter: makeLetter({ message }) }, START)).toBeUndefined();
+    expect(first.confirmEmailSend({ ...send, id: "send-0" }, START)).toBeUndefined();
+    expect(openSend()).toEqual(send);
+
+    expect(first.confirmEmailSend(send, START)).toEqual({ ...send, status: "accepted" });
+    expect(second.openEmailSend({ id: "send-2", ...target, replacesId: "send-1", now: START })).toMatchObject({
+      outcome: "blocked",
+      send: { id: "send-1", status: "accepted" },
+    });
+    expect(second.dismissEmailSend(send, START)).toBe(false);
+    expect(first.finishEmailSend(send, { requestSaved: true, now: START })).toBe(true);
+    expect(second.listEmailMessages(PERSON_ID, "spokeo")).toMatchObject([{ id: "send-1" }]);
+  });
+
+  it("Spec 033 AC-4: finding the letter ends a resend that was abandoned", () => {
+    const { first, second } = openTwoConnections();
+    first.openEmailSend({ id: "send-1", ...target, now: START });
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
+    first.markEmailSendUnconfirmed("send-1");
+    first.openEmailSend({ id: "send-2", ...target, replacesId: "send-1", now: START });
+
+    const later = after(FIVE_MINUTES);
+    const send = second.getOpenEmailSend(target.personId, target.brokerId, later)!;
+    expect(second.confirmEmailSend(send, later)).toMatchObject({ id: "send-1", status: "accepted" });
+    expect(() => first.startEmailSend(claimOf("send-2"), makeLetter(), START)).toThrow(/no longer open/i);
+  });
+
+  it("Spec 033 AC-4: a late error does not restart a job that has ended since", () => {
+    const { first, second } = openTwoConnections();
+    const { id } = first.enqueueJob({ ...target, jobType: "email_opt_out", runAfter: START.toISOString() });
+    first.claimNextJob(START.toISOString());
+    second.recoverOrphanedJobs(START.toISOString());
+    expect(second.claimNextJob(START.toISOString())?.id).toBe(id);
+    second.completeJob(id, "EMAIL_ALREADY_SENT", START.toISOString());
+
+    expect(first.failJob(id, "SEND_UNCONFIRMED", { retryable: true, now: START }).status).toBe("completed");
+    expect(first.getJob(id)).toMatchObject({ status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
+  });
+
+  it("Spec 033 AC-4: lists only the letters that still have to be looked up or recorded", () => {
+    const { first, second } = openTwoConnections();
+    const listedAt = (ms: number) => second.listUnrecordedEmailSends(after(ms)).map((send) => send.id).sort();
     const start = (id: string, brokerId: string) => {
       first.openEmailSend({ id, personId: PERSON_ID, brokerId, now: START });
       first.startEmailSend({ ...claimOf(id), brokerId }, makeLetter(), START);
@@ -666,9 +715,13 @@ describe("Spec 032 open email sends", () => {
 
     first.markEmailSendUnconfirmed("no-answer");
     first.markEmailSendAccepted("accepted", makeLetter());
-    expect(listedAt(0)).toEqual(["no-answer"]);
-    expect(second.listUnconfirmedEmailSends(START)[0]).toMatchObject({ ...target, letter: makeLetter() });
-    expect(listedAt(FIVE_MINUTES).sort()).toEqual(["no-answer", "still-sending"]);
+    expect(listedAt(0)).toEqual(["accepted", "no-answer"]);
+    expect(second.listUnrecordedEmailSends(START).find((send) => send.id === "no-answer")).toMatchObject({
+      ...target,
+      status: "unconfirmed",
+      letter: makeLetter(),
+    });
+    expect(listedAt(FIVE_MINUTES)).toEqual(["accepted", "no-answer", "still-sending"]);
   });
 
   describe("the copy for the Sent folder", () => {

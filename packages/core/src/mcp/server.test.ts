@@ -446,10 +446,12 @@ describe("Abrogare Tier 1 PII-free MCP Server (Spec 004 AC-1..AC-4)", () => {
       const store = new LocalEncryptedFileStore(join(dir, "vault.enc"), "test-passphrase-123");
       await store.save(createSyntheticHousehold());
       const fetchImapRepliesFn = vi.fn().mockResolvedValue([]);
+      const targets: unknown[] = [];
       const { client, close } = await connectInMemory({
         getUnlockedContext: () => ({ store, logPath: join(dir, ".runs.jsonl") }),
         fetchImapRepliesFn,
-        beforeReplyCheck: async () => {
+        beforeReplyCheck: async (target) => {
+          targets.push(target);
           const household = await store.load();
           delete household.people[0]!.brokerRunHistory.spokeo!.emailRequest;
           await store.save(household);
@@ -461,6 +463,13 @@ describe("Abrogare Tier 1 PII-free MCP Server (Spec 004 AC-1..AC-4)", () => {
         const { checkedRequests } = JSON.parse((res.content as Array<{ text: string }>)[0].text);
         expect(checkedRequests).toBe(0);
         expect(fetchImapRepliesFn).not.toHaveBeenCalled();
+
+        const syncFor = (args: Record<string, string>) =>
+          client.callTool({ name: "abrogare_sync_email_replies", arguments: args });
+        await syncFor({ personKey: "person_1", brokerId: "spokeo" });
+        await syncFor({ personKey: "person_9999" });
+        const [firstId] = (await store.load()).people.map((person) => person.id).sort();
+        expect(targets).toEqual([{}, { personId: firstId, brokerId: "spokeo" }]);
       } finally {
         await close();
       }

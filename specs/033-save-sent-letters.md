@@ -71,9 +71,19 @@ pr: ""
 - **Retries:** 10 attempts over about 3 days, each looking in Sent first. After
   that the job shows as failed and can be retried by hand.
 - **Unclear send:** Sent is checked before a preview (10-second limit), before a
-  worker send, and at the start of each reply check. No lock is held meanwhile.
-  "Not found" and "lookup failed" are separate results, and neither closes the
-  send.
+  worker send, and at the start of each reply check (one minute for all letters
+  together). No lock is held meanwhile. "Not found" and "lookup failed" are
+  separate results, and neither closes the send.
+- **Same Message-ID:** servers also find headers that only contain the ID, so the
+  header of each result is read and compared exactly.
+- **Vault locked or server stopped during a lookup:** the lookup ends at once, and a
+  late result changes nothing.
+- **Found letter:** the send is marked as accepted before the letter is saved, so
+  nothing can replace or dismiss it meanwhile. If the save fails, a later check
+  saves it without another lookup.
+- **Job behind a found letter:** if it had given up, it runs once more to plan the
+  next check, and sends nothing. A job for one listing never sends a letter about
+  another one.
 - **Marked as sent by the user:** the copy of that letter is uploaded too.
 - **No IMAP:** letters are sent as before, without a copy or a lookup.
 - **Message-ID changed by the provider:** the letter is not found, so the user
@@ -107,6 +117,9 @@ None.
 | AC-2 | `packages/core/src/email/imap-transport.test.ts` | Copy already there, and an upload whose answer was lost |
 | AC-3 | `apps/web/src/pipeline-routes.test.ts` | Count of letters after failed uploads |
 | AC-4 | `apps/web/src/pipeline-routes.test.ts` | Dropped SMTP answer, with and without a copy in Sent |
+| AC-4 | `packages/core/src/email/imap-transport.test.ts` | Loopback server that also finds headers only containing the ID |
+| AC-4 | `packages/core/src/engine-db/engine-db.test.ts` | A second database connection that tries to replace a found letter |
+| AC-4 | `packages/core/src/engine-db/pipeline.test.ts` | Count of letters after a job's own letter is found |
 | AC-5 | `packages/core/src/email/imap-transport.test.ts` | Every command the loopback server received |
 
 Not checked against a real mail provider before merge. A live check with a made-up

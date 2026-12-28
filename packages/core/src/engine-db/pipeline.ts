@@ -667,7 +667,7 @@ export interface AutonomousJobDeps {
   /** Whether a mailbox is set up, so that an unconfirmed letter can be looked up again later. */
   hasMailbox?: (household: Household) => boolean;
   /** Records an unconfirmed letter as sent if it is in the Sent folder. Returns whether it did. */
-  recordIfInSentFolder?: (send: OpenEmailSend) => Promise<boolean>;
+  recordIfInSentFolder?: (send: OpenEmailSend, signal: AbortSignal) => Promise<boolean>;
   /**
    * Saves a sent letter in the Sent folder. `no_mailbox` means that no mailbox is set up any more.
    * It must stop when `signal` aborts, because the job then runs again after the next unlock.
@@ -772,6 +772,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
    */
   async function withClaimedEmail(
     job: EngineJobRecord,
+    signal: AbortSignal,
     steps: {
       send: (send: EmailSendClaim) => Promise<{ summaryCode: string }>;
       onAlreadySent?: (sentAt: string) => void;
@@ -785,7 +786,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
     } else if (opened.outcome === "blocked" && opened.send.status === "unconfirmed") {
       // Only a letter that was found lets the job go on. If the user cleared the warning during
       // the search, a new claim would work, and the job would send the same letter again.
-      if (await deps.recordIfInSentFolder?.(opened.send)) {
+      if (await deps.recordIfInSentFolder?.(opened.send, signal)) {
         opened = deps.db.openEmailSend({ ...send, now: now() });
       }
     }
@@ -1030,17 +1031,14 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
           payload: { source: "email_opt_out" },
         });
 
-      return withClaimedEmail(job, {
+      return withClaimedEmail(job, signal, {
         onAlreadySent: planVerification,
         send: async (send) => {
           const { household, person, adapter } = await loadEmailTarget(job);
-          const listing = pickTopActiveListing(
-            deps.db,
-            person.id,
-            adapter.brokerId,
-            typeof job.payload?.candidateId === "string" ? job.payload.candidateId : undefined,
-          );
-          if (!listing) {
+          const candidateId = typeof job.payload?.candidateId === "string" ? job.payload.candidateId : undefined;
+          const listing = pickTopActiveListing(deps.db, person.id, adapter.brokerId, candidateId);
+          // An earlier letter may have covered this listing. Nobody asked this job to write about another one.
+          if (!listing || (candidateId && listing.candidateId !== candidateId)) {
             throw makeNonRetryableError("NO_CONFIRMED_LISTING", "No active observed listing for email removal.");
           }
 
@@ -1070,7 +1068,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
     },
 
     async email_follow_up(job: EngineJobRecord, signal: AbortSignal) {
-      return withClaimedEmail(job, {
+      return withClaimedEmail(job, signal, {
         send: async (send) => {
           const { household, person, adapter } = await loadEmailTarget(job);
           const request = person.brokerRunHistory[adapter.brokerId]?.emailRequest;

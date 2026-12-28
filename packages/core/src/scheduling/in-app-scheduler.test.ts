@@ -210,6 +210,47 @@ describe("InAppScheduler (Spec 006 AC-4, AC-5)", () => {
     scheduler.stop();
   });
 
+  it("Spec 033 AC-4: stopping the scheduler also stops the search for unconfirmed letters", async () => {
+    const { store, seed } = makeStoreWithPerson(storePath);
+    await seed();
+    const adapter: BrokerAdapter = {
+      brokerId: "spokeo",
+      brokerName: "Spokeo",
+      complianceEmail: "privacy@spokeo.com",
+      method: "form",
+      requiredFields: ["firstName", "lastName"],
+      search: vi.fn().mockResolvedValue([]),
+      optOut: vi.fn(),
+    };
+    let signal: AbortSignal | undefined;
+    const scheduler = new InAppScheduler({
+      getContext: () => ({ store, logPath: `${storePath}.runs.jsonl` }),
+      isRunBusy: () => false,
+      resolveAdapters: () => [adapter],
+      withBrowserPage: async (fn) => fn({} as Page),
+      throttler: new BrokerThrottler({ minDelayMs: 0, jitterMs: 0 }),
+      fetchImapRepliesFn: vi.fn().mockResolvedValue([]),
+      beforeReplyCheck: (current) => {
+        signal = current;
+        return new Promise<void>(() => undefined);
+      },
+      now: () => new Date("2026-09-09T12:00:00.000Z"),
+    });
+    scheduler.configure({
+      enabled: true,
+      tickIntervalMinutes: 60,
+      recheckIntervalDays: 30,
+      includeBrokerIds: [],
+      syncImapReplies: true,
+    });
+    const tick = scheduler.triggerNow("manual").catch(() => undefined);
+    await vi.waitFor(() => expect(signal).toBeDefined(), { timeout: 5_000 });
+    expect(signal!.aborted).toBe(false);
+    scheduler.stop();
+    expect(signal!.aborted).toBe(true);
+    await tick;
+  }, 10_000);
+
   it("AC-5: returns skipped_locked with zero I/O when locked and aborts/scrubs state immediately on stop()", async () => {
     const { store, seed } = makeStoreWithPerson(storePath);
     await seed();

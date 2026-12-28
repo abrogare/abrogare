@@ -630,17 +630,31 @@ async function visitSentFolder<T>(
   }
 }
 
+/**
+ * Whether the open folder has the message with exactly this ID. The search also finds headers
+ * that only contain the ID, so each result is compared.
+ */
 async function hasMessage(session: ImapSession, messageId: string): Promise<boolean> {
-  const { raw } = await session.command(`SEARCH HEADER Message-ID ${escapeImapQuoted(messageId)}`, "SEARCH");
-  return parseSearchSequenceNumbers(raw).length > 0;
+  const search = await session.command(`SEARCH HEADER Message-ID ${escapeImapQuoted(messageId)}`, "SEARCH");
+  const found = parseSearchSequenceNumbers(search.raw);
+  if (found.length === 0) return false;
+  const { raw } = await session.command(
+    `FETCH ${found.join(",")} (BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])`,
+    "FETCH HEADER",
+  );
+  const headers = extractImapLiterals(raw);
+  if (headers.some((header) => parseHeaderBlock(header.toString("utf-8"))["message-id"] === messageId)) return true;
+  // The letter could be the message that the server left out.
+  if (headers.length < found.length) throw new ImapTransportError("The Sent folder could not be read completely.");
+  return false;
 }
 
 /**
  * Whether the Sent folder has this letter. Throws if it could not look, because only a
- * finished search may count as "not found".
+ * finished search may count as "not found". An aborted `signal` ends the search at once.
  */
-export function findSentCopy(config: ImapTransportConfig, messageId: string): Promise<boolean> {
-  return visitSentFolder(config, (session) => hasMessage(session, messageId));
+export function findSentCopy(config: ImapTransportConfig, messageId: string, signal?: AbortSignal): Promise<boolean> {
+  return visitSentFolder(config, (session) => hasMessage(session, messageId), signal);
 }
 
 /**

@@ -114,6 +114,12 @@ interface SentMailbox {
   ignores?: RegExp;
 }
 
+/** The Message-ID headers of a message, with any line breaks inside them. */
+const messageIdHeaders = (message: Buffer) =>
+  [...message.toString("utf-8").matchAll(/^Message-ID:[^\n]*(?:\n[ \t][^\n]*)*/gim)]
+    .map(([header]) => header.trimEnd())
+    .join("\r\n");
+
 /** A mail server with a Sent folder. It records every command and every uploaded byte. */
 async function startSentMailbox(mailbox: SentMailbox = {}) {
   const cert = generateLoopbackTestCert();
@@ -148,8 +154,17 @@ async function startSentMailbox(mailbox: SentMailbox = {}) {
         sock.write([...folders.map((folder) => `* LIST ${folder}`), `${tag} OK Done`, ""].join("\r\n"));
       } else if (command.startsWith("SEARCH HEADER Message-ID ")) {
         const id = /"(.*)"$/.exec(command)?.[1] ?? "";
-        const found = stored.flatMap((message, i) => (message.includes(`Message-ID: ${id}\r\n`) ? [i + 1] : []));
+        // Like a real server, this finds any header that contains the text, in upper or lower case.
+        const found = stored.flatMap((message, i) =>
+          messageIdHeaders(message).toLowerCase().includes(id.toLowerCase()) ? [i + 1] : [],
+        );
         sock.write(`* SEARCH ${found.join(" ")}\r\n${tag} OK Done\r\n`);
+      } else if (/^FETCH [\d,]+ \(BODY\.PEEK\[HEADER\.FIELDS \(MESSAGE-ID\)\]\)$/.test(command)) {
+        const answers = command.split(" ")[1]!.split(",").map((number) => {
+          const headers = `${messageIdHeaders(stored[Number(number) - 1]!)}\r\n\r\n`;
+          return `${asLiteral(`* ${number} FETCH (BODY[HEADER.FIELDS (MESSAGE-ID)]`, headers)})`;
+        });
+        sock.write([...answers, `${tag} OK Done`, ""].join("\r\n"));
       } else if (/^(LOGIN|EXAMINE|LOGOUT)\b/.test(command)) {
         sock.write(`${tag} OK Done\r\n`);
       } else {
@@ -316,7 +331,33 @@ describe("sent letters in the mailbox", () => {
     await expect(findSentCopy(config, "<req-a1b2c3d4.2@example.com>")).resolves.toBe(false);
   });
 
-  it.each([/^LOGIN/, /^LIST/, /^EXAMINE/, /^SEARCH/])(
+  it.each([
+    { name: "the ID in a comment", header: `Message-ID: <other@example.com> (was ${letter.messageId})` },
+    { name: "the ID in capital letters", header: `Message-ID: ${letter.messageId.toUpperCase()}` },
+    { name: "two IDs", header: `Message-ID: <other@example.com>\r\nMessage-ID: ${letter.messageId}` },
+  ])("Spec 033 AC-4: a message with $name is not the letter", async ({ header }) => {
+    const other = copy.replace(`Message-ID: ${letter.messageId}`, header);
+    const { config, stored } = await startSentMailbox({ stored: [other] });
+    await expect(findSentCopy(config, letter.messageId)).resolves.toBe(false);
+    await expect(saveSentCopy(config, letter)).resolves.toBe("saved");
+    expect(stored).toHaveLength(2);
+  });
+
+  it("Spec 033 AC-4: finds a letter whose Message-ID starts on a new line", async () => {
+    const { config } = await startSentMailbox({ stored: [copy.replace("Message-ID: ", "Message-ID:\r\n ")] });
+    await expect(findSentCopy(config, letter.messageId)).resolves.toBe(true);
+  });
+
+  it("Spec 033 AC-4: a lookup ends at once when it is stopped", async () => {
+    const { config, commands } = await startSentMailbox({ ignores: /^SEARCH/ });
+    const stop = new AbortController();
+    const looking = expect(findSentCopy(config, letter.messageId, stop.signal)).rejects.toThrow(/was stopped/);
+    await vi.waitFor(() => expect(commands).toContainEqual(expect.stringMatching(/^SEARCH/)), { timeout: 5_000 });
+    stop.abort();
+    await looking;
+  }, 10_000);
+
+  it.each([/^LOGIN/, /^LIST/, /^EXAMINE/, /^SEARCH/, /^FETCH/])(
     "Spec 033 AC-4: a lookup that fails at %s does not count as not found",
     async (rejects) => {
       const { config } = await startSentMailbox({ stored: [copy], rejects });
@@ -338,7 +379,7 @@ describe("sent letters in the mailbox", () => {
     await saveSentCopy(config, letter);
     await saveSentCopy(config, letter);
 
-    const changes = commands.filter((command) => !/^(LOGIN|LIST|EXAMINE|SEARCH|LOGOUT)\b/.test(command));
+    const changes = commands.filter((command) => !/^(LOGIN|LIST|EXAMINE|SEARCH|LOGOUT)\b|^FETCH [\d,]+ \(BODY\.PEEK\[/.test(command));
     expect(changes).toEqual([expect.stringMatching(/^APPEND "Sent" /)]);
   });
 

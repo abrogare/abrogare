@@ -103,8 +103,11 @@ export interface InAppSchedulerOptions {
   env?: NodeJS.ProcessEnv;
   /** Optional default idle timeout passed to resolveEffectiveSettings. */
   defaultIdleMinutes?: number;
-  /** Runs before each reply check, for example to record letters that got no clear answer. */
-  beforeReplyCheck?: () => Promise<void>;
+  /**
+   * Runs before each reply check, for example to record letters that got no clear answer.
+   * It must stop when `signal` aborts.
+   */
+  beforeReplyCheck?: (signal: AbortSignal) => Promise<void>;
   /** Injectable IMAPS fetch function for deterministic tests. */
   fetchImapRepliesFn?: (
     config: ImapTransportConfig,
@@ -423,7 +426,7 @@ export class InAppScheduler {
 
       // Step 2: Optional read-only IMAPS reply sync across active email requests.
       if (this.config.syncImapReplies && !isCancelled()) {
-        await raceWithAbort(this.options.beforeReplyCheck?.() ?? Promise.resolve(), controller.signal);
+        await raceWithAbort(this.options.beforeReplyCheck?.(controller.signal) ?? Promise.resolve(), controller.signal);
         const latestHousehold = await ctx.store.load();
         if (isCancelled()) {
           return this.makeSummary(reason, startedAt, nowFn().toISOString(), "aborted", {
