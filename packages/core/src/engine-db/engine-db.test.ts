@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { scoreCandidate, type SearchCandidate } from "../brokers/matching.js";
 import { personToPiiProfile } from "../people/person-commands.js";
 import type { Household, PersonRecord } from "../people/types.js";
@@ -650,6 +650,134 @@ describe("Spec 032 open email sends", () => {
       expect(first.getBrokerLifecycle(PERSON_ID, "spokeo")?.activeListingCount).toBe(1);
     },
   );
+
+  it("Spec 033 AC-4: a letter that was found can only be recorded, not replaced or dismissed", () => {
+    const { first, second } = openTwoConnections();
+    first.openEmailSend({ id: "send-1", ...target, now: START });
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
+    const openSend = () => first.getOpenEmailSend(target.personId, target.brokerId, START)!;
+    expect(first.confirmEmailSend(openSend(), START)).toBeUndefined();
+
+    first.markEmailSendUnconfirmed("send-1");
+    const send = openSend();
+    const message = { ...makeLetter().message, messageId: "<letter-2@example.com>" };
+    expect(first.confirmEmailSend({ ...send, letter: makeLetter({ message }) }, START)).toBeUndefined();
+    expect(first.confirmEmailSend({ ...send, id: "send-0" }, START)).toBeUndefined();
+    expect(openSend()).toEqual(send);
+
+    expect(first.confirmEmailSend(send, START)).toEqual({ ...send, status: "accepted" });
+    expect(second.openEmailSend({ id: "send-2", ...target, replacesId: "send-1", now: START })).toMatchObject({
+      outcome: "blocked",
+      send: { id: "send-1", status: "accepted" },
+    });
+    expect(second.dismissEmailSend(send, START)).toBe(false);
+    expect(first.finishEmailSend(send, { requestSaved: true, now: START })).toBe(true);
+    expect(second.listEmailMessages(PERSON_ID, "spokeo")).toMatchObject([{ id: "send-1" }]);
+  });
+
+  it("Spec 033 AC-4: finding the letter ends a resend that was abandoned", () => {
+    const { first, second } = openTwoConnections();
+    first.openEmailSend({ id: "send-1", ...target, now: START });
+    first.startEmailSend(claimOf("send-1"), makeLetter(), START);
+    first.markEmailSendUnconfirmed("send-1");
+    first.openEmailSend({ id: "send-2", ...target, replacesId: "send-1", now: START });
+
+    const later = after(FIVE_MINUTES);
+    const send = second.getOpenEmailSend(target.personId, target.brokerId, later)!;
+    expect(second.confirmEmailSend(send, later)).toMatchObject({ id: "send-1", status: "accepted" });
+    expect(() => first.startEmailSend(claimOf("send-2"), makeLetter(), START)).toThrow(/no longer open/i);
+  });
+
+  it("Spec 033 AC-4: a late error does not restart a job that has ended since", () => {
+    const { first, second } = openTwoConnections();
+    const { id } = first.enqueueJob({ ...target, jobType: "email_opt_out", runAfter: START.toISOString() });
+    first.claimNextJob(START.toISOString());
+    second.recoverOrphanedJobs(START.toISOString());
+    expect(second.claimNextJob(START.toISOString())?.id).toBe(id);
+    second.completeJob(id, "EMAIL_ALREADY_SENT", START.toISOString());
+
+    expect(first.failJob(id, "SEND_UNCONFIRMED", { retryable: true, now: START }).status).toBe("completed");
+    expect(first.getJob(id)).toMatchObject({ status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
+  });
+
+  it("Spec 033 AC-4: lists only the letters that still have to be looked up or recorded", () => {
+    const { first, second } = openTwoConnections();
+    const listedAt = (ms: number) => second.listUnrecordedEmailSends(after(ms)).map((send) => send.id).sort();
+    const start = (id: string, brokerId: string) => {
+      first.openEmailSend({ id, personId: PERSON_ID, brokerId, now: START });
+      first.startEmailSend({ ...claimOf(id), brokerId }, makeLetter(), START);
+    };
+    start("no-answer", "spokeo");
+    start("accepted", "whitepages");
+    start("still-sending", "beenverified");
+    first.openEmailSend({ id: "only-claimed", personId: PERSON_ID, brokerId: "intelius", now: START });
+    expect(listedAt(0)).toEqual([]);
+
+    first.markEmailSendUnconfirmed("no-answer");
+    first.markEmailSendAccepted("accepted", makeLetter());
+    expect(listedAt(0)).toEqual(["accepted", "no-answer"]);
+    expect(second.listUnrecordedEmailSends(START).find((send) => send.id === "no-answer")).toMatchObject({
+      ...target,
+      status: "unconfirmed",
+      letter: makeLetter(),
+    });
+    expect(listedAt(FIVE_MINUTES)).toEqual(["accepted", "no-answer", "still-sending"]);
+  });
+
+  describe("the copy for the Sent folder", () => {
+    const send = { id: "send-1", ...target };
+    const copyJobs = (db: EngineDatabase) =>
+      db.listJobs({ personId: PERSON_ID, limit: 100 }).filter((job) => job.jobType === "save_sent_copy");
+
+    function finishLetter(db: EngineDatabase, queueCopy?: boolean) {
+      db.openEmailSend({ ...send, now: START });
+      db.startEmailSend(claimOf(send.id), makeLetter(), START);
+      db.markEmailSendAccepted(send.id, makeLetter());
+      return db.finishEmailSend(send, { requestSaved: true, now: START, ...(queueCopy === undefined ? {} : { queueCopy }) });
+    }
+
+    it("Spec 033 AC-1: recording a letter queues one copy, which waits a minute", () => {
+      const { first, second } = openTwoConnections();
+      expect(finishLetter(first, true)).toBe(true);
+      expect(second.finishEmailSend(send, { requestSaved: true, queueCopy: true, now: START })).toBe(false);
+
+      expect(copyJobs(second)).toMatchObject([
+        { brokerId: "spokeo", status: "queued", maxAttempts: 10, runAfter: after(60_000).toISOString() },
+      ]);
+      expect(second.getJob(copyJobs(second)[0]!.id)?.payload).toEqual({ message: makeLetter().message });
+    });
+
+    it("Spec 033 AC-1: a letter is not recorded without its copy job", () => {
+      const { first } = openTwoConnections();
+      vi.spyOn(first, "enqueueJob").mockImplementation(() => {
+        throw new Error("disk is full");
+      });
+      expect(() => finishLetter(first, true)).toThrow("disk is full");
+      expect(first.listEmailMessages(PERSON_ID, "spokeo")).toEqual([]);
+      expect(first.getOpenEmailSend(target.personId, target.brokerId, START)?.status).toBe("accepted");
+    });
+
+    it.each([false, undefined])("queues no copy unless asked (%s)", (queueCopy) => {
+      const { first } = openTwoConnections();
+      expect(finishLetter(first, queueCopy)).toBe(true);
+      expect(copyJobs(first)).toEqual([]);
+    });
+
+    it("Spec 033 AC-1: the queued letter is deleted once its copy is saved, and kept while it is not", () => {
+      const { first } = openTwoConnections();
+      finishLetter(first, true);
+      const { id } = copyJobs(first)[0]!;
+      first.failJob(id, "SENT_COPY_FAILED", { now: START });
+      expect(first.getJob(id)?.payload).toEqual({ message: makeLetter().message });
+      first.completeJob(id, "SENT_COPY_SAVED");
+      expect(first.getJob(id)).toMatchObject({ status: "completed" });
+      expect(first.getJob(id)?.payload).toBeUndefined();
+
+      const other = first.enqueueJob({ ...target, jobType: "verify_removal", payload: { source: "email_opt_out" } });
+      first.completeJob(other.id, "OK");
+      expect(first.getJob(other.id)?.payload).toEqual({ source: "email_opt_out" });
+    });
+  });
 
   it("Spec 032 AC-2: an open send is unreadable in the database files", () => {
     const { first, dbPath } = openTwoConnections();

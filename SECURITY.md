@@ -106,7 +106,7 @@ Abrogare will not transfer any information to other networked systems unless spe
 
 Specifically, Abrogare has **zero telemetry**, **zero analytics**, **zero crash reporting**, and **zero central Abrogare servers**. Outbound network connections occur exclusively when explicitly configured or initiated by the user:
 - Broker search, verification, and opt-out requests to public data-broker websites or official state registries (user-triggered or via the user's opt-in local re-check schedule).
-- Deletion request emails and reply checks via the user's own configured TLS SMTP/IMAPS mail server.
+- Deletion request emails, reply checks, and copies of sent letters in the user's own Sent folder, via the user's own configured TLS SMTP/IMAPS mail server. The copies contain the personal details in the letter.
 - Optional end-to-end encrypted vault backups to the user's own configured WebDAV or S3-compatible storage.
 - Explicit user-initiated update checks against `github.com/abrogare/abrogare` and `api.github.com` when the user clicks **Check for Updates**.
 

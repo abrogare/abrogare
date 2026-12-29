@@ -5433,9 +5433,12 @@ async function runEmailTransportTest(target, btnEl) {
     });
     const detail = target === "smtp" ? res.smtp : res.imap;
     if (res.ok) {
+      const sentFolderNote = detail?.sentFolder
+        ? ` Sent letters will be saved in "${detail.sentFolder}".`
+        : " No clear Sent folder was found, so sent letters will not be saved in this mailbox.";
       setEmailTestFeedback(
         "ok",
-        `${target.toUpperCase()} verified (${detail?.host}:${detail?.port}${detail?.mailbox ? ` · ${detail.mailbox}` : ""}) — click Save Settings below to persist.`,
+        `${target.toUpperCase()} verified (${detail?.host}:${detail?.port}${detail?.mailbox ? ` · ${detail.mailbox}` : ""}) — click Save Settings below to persist.${target === "imap" ? sentFolderNote : ""}`,
       );
     } else {
       setEmailTestFeedback(

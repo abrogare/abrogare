@@ -4,6 +4,11 @@ All notable releases of **Abrogare** are documented in this ledger.
 
 ## [Unreleased]
 
+### Added
+- With IMAP set up, Abrogare saves a copy of each letter it sends in your Sent folder, unless your mail provider already did. This is the only change it makes to your mailbox. The copies contain the personal details in the letter.
+- If the mail server gives no clear answer, Abrogare looks for the letter in Sent and records it as sent if it is there.
+- **Test IMAP** shows which Sent folder will be used.
+
 ### Changed
 - **API:** `POST /api/people/:id/brokers/:brokerId/email-send` now requires the `previewId` returned by `email-draft`. Without a current one it answers `409` and sends nothing.
 

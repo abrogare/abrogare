@@ -4,7 +4,9 @@ import { scoreCandidate } from "../brokers/matching.js";
 import type { PiiField, PiiProfile } from "../pii.js";
 import type { Household, PersonRecord } from "../people/types.js";
 import { emailRequestVersion, personToPiiProfile } from "../people/person-commands.js";
+import { NoSentFolderError } from "../email/imap-transport.js";
 import { isEmailRequestDone } from "../email/reply-attribution.js";
+import type { SmtpMessage } from "../email/smtp-transport.js";
 import type { EngineDatabase } from "./database.js";
 import type { EngineJobHandlers } from "./job-runner.js";
 import type {
@@ -614,6 +616,14 @@ export interface ClaimedEmail {
   stageUpdate: (sent: { sentAt: string; slaDueAt: string }) => BrokerStageUpdate;
 }
 
+type SentLetterMessage = SmtpMessage & { messageId: string };
+
+const SENT_COPY_CODES = {
+  saved: "SENT_COPY_SAVED",
+  already_there: "SENT_COPY_ALREADY_THERE",
+  no_mailbox: "IMAP_NOT_CONFIGURED",
+} as const;
+
 export interface AutonomousJobDeps {
   db: EngineDatabase;
   getHousehold: () => Promise<Household>;
@@ -654,6 +664,15 @@ export interface AutonomousJobDeps {
   ) => Promise<{ sentAt: string }>;
   /** Records a letter that the mail server accepted but that was not recorded yet. Sends nothing. */
   settleEmailSend: (send: OpenEmailSend) => Promise<void>;
+  /** Whether a mailbox is set up, so that an unconfirmed letter can be looked up again later. */
+  hasMailbox?: (household: Household) => boolean;
+  /** Records an unconfirmed letter as sent if it is in the Sent folder. Returns whether it did. */
+  recordIfInSentFolder?: (send: OpenEmailSend, signal: AbortSignal) => Promise<boolean>;
+  /**
+   * Saves a sent letter in the Sent folder. `no_mailbox` means that no mailbox is set up any more.
+   * It must stop when `signal` aborts, because the job then runs again after the next unlock.
+   */
+  saveSentCopy?: (message: SentLetterMessage, signal: AbortSignal) => Promise<keyof typeof SENT_COPY_CODES>;
   /**
    * Checks each mailbox and yields every new reply right after it is saved. A saved reply
    * is not found again, so it must be handled before a later check can fail.
@@ -753,6 +772,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
    */
   async function withClaimedEmail(
     job: EngineJobRecord,
+    signal: AbortSignal,
     steps: {
       send: (send: EmailSendClaim) => Promise<{ summaryCode: string }>;
       onAlreadySent?: (sentAt: string) => void;
@@ -763,15 +783,28 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
     if (opened.outcome === "blocked" && opened.send.status === "accepted") {
       await deps.settleEmailSend(opened.send);
       opened = deps.db.openEmailSend({ ...send, now: now() });
+    } else if (opened.outcome === "blocked" && opened.send.status === "unconfirmed") {
+      // Only a letter that was found lets the job go on. If the user cleared the warning during
+      // the search, a new claim would work, and the job would send the same letter again.
+      if (await deps.recordIfInSentFolder?.(opened.send, signal)) {
+        opened = deps.db.openEmailSend({ ...send, now: now() });
+      }
     }
     if (opened.outcome === "already_sent") {
       steps.onAlreadySent?.(opened.sentAt);
       return { summaryCode: "EMAIL_ALREADY_SENT" };
     }
     if (opened.outcome === "blocked") {
-      throw opened.send.status === "unconfirmed"
-        ? makeNonRetryableError("SEND_UNCONFIRMED", "The last letter may have been sent. The user must decide.")
-        : makeRetryableError("SEND_IN_PROGRESS", "Another letter to this broker is being sent.");
+      if (opened.send.status !== "unconfirmed") {
+        throw makeRetryableError("SEND_IN_PROGRESS", "Another letter to this broker is being sent.");
+      }
+      // A job may only wait for its own letter: clearing the warning cancels that job, while a
+      // job that waits for another letter would then send without being asked.
+      const canLookAgain = opened.send.id === job.id && deps.hasMailbox?.(await deps.getHousehold());
+      throw (canLookAgain ? makeRetryableError : makeNonRetryableError)(
+        "SEND_UNCONFIRMED",
+        "The last letter may have been sent. The user must decide.",
+      );
     }
 
     const { claim } = opened;
@@ -998,17 +1031,14 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
           payload: { source: "email_opt_out" },
         });
 
-      return withClaimedEmail(job, {
+      return withClaimedEmail(job, signal, {
         onAlreadySent: planVerification,
         send: async (send) => {
           const { household, person, adapter } = await loadEmailTarget(job);
-          const listing = pickTopActiveListing(
-            deps.db,
-            person.id,
-            adapter.brokerId,
-            typeof job.payload?.candidateId === "string" ? job.payload.candidateId : undefined,
-          );
-          if (!listing) {
+          const candidateId = typeof job.payload?.candidateId === "string" ? job.payload.candidateId : undefined;
+          const listing = pickTopActiveListing(deps.db, person.id, adapter.brokerId, candidateId);
+          // An earlier letter may have covered this listing. Nobody asked this job to write about another one.
+          if (!listing || (candidateId && listing.candidateId !== candidateId)) {
             throw makeNonRetryableError("NO_CONFIRMED_LISTING", "No active observed listing for email removal.");
           }
 
@@ -1038,7 +1068,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
     },
 
     async email_follow_up(job: EngineJobRecord, signal: AbortSignal) {
-      return withClaimedEmail(job, {
+      return withClaimedEmail(job, signal, {
         send: async (send) => {
           const { household, person, adapter } = await loadEmailTarget(job);
           const request = person.brokerRunHistory[adapter.brokerId]?.emailRequest;
@@ -1284,6 +1314,21 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
       }
 
       return { summaryCode: isReappearance ? "LISTING_REAPPEARED" : "LISTING_STILL_ACTIVE" };
+    },
+
+    async save_sent_copy(job: EngineJobRecord, signal: AbortSignal) {
+      const message = job.payload?.message as SentLetterMessage | undefined;
+      if (!message?.messageId || !deps.saveSentCopy) {
+        throw makeNonRetryableError("SENT_COPY_UNAVAILABLE", "There is no letter to copy, or no way to copy it.");
+      }
+      try {
+        const result = await deps.saveSentCopy(message, signal);
+        return { summaryCode: SENT_COPY_CODES[result] };
+      } catch (err) {
+        throw err instanceof NoSentFolderError
+          ? makeNonRetryableError("NO_SENT_FOLDER", err.message)
+          : makeRetryableError("SENT_COPY_FAILED", "The letter could not be saved in the Sent folder.");
+      }
     },
 
     async health_probe(job: EngineJobRecord, signal: AbortSignal) {

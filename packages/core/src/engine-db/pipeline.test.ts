@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BrokerAdapter } from "../brokers/types.js";
 import type { SearchCandidate } from "../brokers/matching.js";
+import { ImapTransportError, NoSentFolderError } from "../email/imap-transport.js";
 import type { BrokerEmailRequest, Household, PersonRecord } from "../people/types.js";
 import { emailRequestVersion, personToPiiProfile } from "../people/person-commands.js";
 import { ensureHouseholdEngineDbKey } from "./crypto.js";
@@ -837,6 +838,215 @@ describe("Spec 032: the worker sends each letter once", () => {
     expect(worker.db.listJobs({ personId: worker.person.id, status: "queued" }).map((job) => job.jobType)).toEqual([
       "verify_removal",
     ]);
+  });
+
+  describe("a job that finds an unconfirmed letter", () => {
+    /** `search` stands for the search in the Sent folder. */
+    function setupUnconfirmed(search: (db: EngineDatabase, send: OpenEmailSend) => boolean) {
+      const searched: string[] = [];
+      const worker = setup({
+        hasMailbox: () => true,
+        recordIfInSentFolder: async (send) => {
+          searched.push(send.id);
+          return search(worker.db, send);
+        },
+      });
+      const leaveUnconfirmed = (id: string) => {
+        worker.db.openEmailSend({ id, ...worker.target, now: NOW });
+        worker.db.startEmailSend(claimedNow({ id, ...worker.target }), letter(), NOW);
+        worker.db.markEmailSendUnconfirmed(id);
+      };
+      return { ...worker, searched, leaveUnconfirmed };
+    }
+    const record = (db: EngineDatabase, send: OpenEmailSend) =>
+      db.finishEmailSend(send, { requestSaved: true, now: NOW });
+
+    it("Spec 033 AC-4: does not repeat its own letter if that is in Sent", async () => {
+      const worker = setupUnconfirmed(record);
+      const id = worker.queue("email_opt_out");
+      worker.leaveUnconfirmed(id);
+      await worker.run();
+      expect(worker.searched).toEqual([id]);
+      expect(worker.job(id)).toMatchObject({ status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-4: sends nothing if the letter is not found", async () => {
+      const worker = setupUnconfirmed(() => false);
+      const id = worker.queue("email_opt_out");
+      worker.leaveUnconfirmed("by-the-user");
+      await worker.run();
+      expect(worker.searched).toEqual(["by-the-user"]);
+      expect(worker.job(id)).toMatchObject({ status: "failed", lastErrorCode: "SEND_UNCONFIRMED" });
+      expect(worker.openSend()).toMatchObject({ id: "by-the-user", status: "unconfirmed" });
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-4: a job for one listing sends nothing for another once its own letter is found", async () => {
+      const worker = setupUnconfirmed(record);
+      worker.leaveUnconfirmed("by-the-user");
+      const listing = (candidateId: string) => ({
+        candidate: {
+          candidateId,
+          profileUrl: `https://www.examplebroker.test/${candidateId}`,
+          observedName: "Jordan Synthetic",
+        },
+        score: 0.9,
+        matchedFields: ["name" as const],
+        signals: [],
+      });
+      worker.db.recordSearchListings(worker.person.id, BROKER, [listing("listing-1"), listing("listing-2")], {
+        observedAt: SENT_AT,
+      });
+      const id = worker.queue("email_opt_out", { candidateId: "listing-1" });
+      await worker.run();
+
+      expect(worker.emailed).toEqual([]);
+      expect(worker.job(id)).toMatchObject({ status: "failed", lastErrorCode: "NO_CONFIRMED_LISTING" });
+      const active = worker.db.listObservedListings(worker.person.id, BROKER, { status: "active" });
+      expect(active.map((entry) => entry.candidateId)).toEqual(["listing-2"]);
+    });
+
+    it("Spec 033 AC-4: a job that gave up ends once its letter is found, and its check is planned", async () => {
+      const worker = setupUnconfirmed(() => false);
+      const id = worker.queue("email_opt_out");
+      worker.leaveUnconfirmed(id);
+      await worker.run();
+      while (worker.job(id)?.status === "queued") await worker.run(new Date(worker.job(id)!.runAfter));
+      expect(worker.job(id)).toMatchObject({ status: "failed", lastErrorCode: "SEND_UNCONFIRMED" });
+
+      // A later reply check finds the letter.
+      expect(record(worker.db, worker.openSend()!)).toBe(true);
+      await worker.run(after(1));
+      expect(worker.job(id)).toMatchObject({ status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
+      expect(worker.db.listJobs({ personId: worker.person.id, status: "queued" }).map((job) => job.jobType)).toEqual([
+        "verify_removal",
+      ]);
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-4: a job that the user cancelled stays cancelled when its letter is found", async () => {
+      const worker = setupUnconfirmed(() => false);
+      const id = worker.queue("email_opt_out");
+      worker.leaveUnconfirmed(id);
+      await worker.run();
+      expect(worker.db.cancelJob(id, SENT_AT)).toBe(true);
+
+      expect(record(worker.db, worker.openSend()!)).toBe(true);
+      await worker.run(after(1));
+      expect(worker.job(id)?.status).toBe("cancelled");
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-4: looks again later for its own letter, and ends once that is in Sent", async () => {
+      let isInSent = false;
+      const worker = setupUnconfirmed((db, send) => isInSent && record(db, send));
+      const id = worker.queue("email_opt_out");
+      worker.leaveUnconfirmed(id);
+      await worker.run();
+      expect(worker.job(id)).toMatchObject({ status: "queued", lastErrorCode: "SEND_UNCONFIRMED" });
+
+      isInSent = true;
+      await worker.run(new Date(worker.job(id)!.runAfter));
+      expect(worker.searched).toEqual([id, id]);
+      expect(worker.job(id)).toMatchObject({ status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-4: sends nothing if the user clears the warning before the next look", async () => {
+      const worker = setupUnconfirmed(() => false);
+      const id = worker.queue("email_opt_out");
+      worker.leaveUnconfirmed(id);
+      await worker.run();
+      const nextLook = new Date(worker.job(id)!.runAfter);
+      expect(worker.job(id)?.status).toBe("queued");
+
+      expect(worker.db.dismissEmailSend(worker.openSend()!, NOW)).toBe(true);
+      await worker.run(nextLook);
+      expect(worker.job(id)?.status).toBe("cancelled");
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-4: sends nothing if the user clears the warning during the search", async () => {
+      const worker = setupUnconfirmed((db, send) => {
+        expect(db.dismissEmailSend(send, NOW)).toBe(true);
+        return false;
+      });
+      const id = worker.queue("email_opt_out");
+      worker.leaveUnconfirmed(id);
+      await worker.run();
+      expect(worker.emailed).toEqual([]);
+      expect(worker.job(id)).toMatchObject({ status: "cancelled" });
+    });
+  });
+
+  describe("the copy for the Sent folder", () => {
+    const { message } = letter();
+
+    function setupCopy(saveSentCopy?: AutonomousJobDeps["saveSentCopy"]) {
+      const worker = setup(saveSentCopy ? { saveSentCopy } : {});
+      const { id } = worker.db.enqueueJob({
+        ...worker.target,
+        jobType: "save_sent_copy",
+        maxAttempts: 10,
+        runAfter: SENT_AT,
+        payload: { message },
+      });
+      return { ...worker, id };
+    }
+
+    it.each([
+      { result: "saved", code: "SENT_COPY_SAVED" },
+      { result: "already_there", code: "SENT_COPY_ALREADY_THERE" },
+      { result: "no_mailbox", code: "IMAP_NOT_CONFIGURED" },
+    ] as const)("Spec 033 AC-1: a copy job hands over the stored letter and ends as $code", async ({ result, code }) => {
+      const copied: unknown[] = [];
+      const worker = setupCopy(async (copy) => {
+        copied.push(copy);
+        return result;
+      });
+      await worker.run();
+      expect(copied).toEqual([message]);
+      expect(worker.job(worker.id)).toMatchObject({ status: "completed", resultSummaryCode: code });
+      expect(worker.db.getJob(worker.id)?.payload).toBeUndefined();
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-3: a failed copy is tried 10 times over about 3 days, and again by hand", async () => {
+      let attempts = 0;
+      let isMailboxFull = true;
+      const worker = setupCopy(async () => {
+        attempts += 1;
+        if (isMailboxFull) throw new ImapTransportError("IMAP APPEND failed on imap.example.com.");
+        return "saved";
+      });
+      await worker.run();
+      expect(worker.job(worker.id)).toMatchObject({ status: "queued", lastErrorCode: "SENT_COPY_FAILED" });
+
+      let at = NOW;
+      while (worker.job(worker.id)?.status === "queued") {
+        at = new Date(worker.job(worker.id)!.runAfter);
+        await worker.run(at);
+      }
+      expect(attempts).toBe(10);
+      expect((at.getTime() - NOW.getTime()) / 86_400_000).toBeCloseTo(3, 0);
+      expect(worker.job(worker.id)).toMatchObject({ status: "failed", lastErrorCode: "SENT_COPY_FAILED" });
+
+      isMailboxFull = false;
+      expect(worker.db.retryJob(worker.id, at.toISOString())).toBe(true);
+      await worker.run(at);
+      expect(worker.job(worker.id)).toMatchObject({ status: "completed", resultSummaryCode: "SENT_COPY_SAVED" });
+      expect(worker.emailed).toEqual([]);
+    });
+
+    it("Spec 033 AC-5: a copy job stops at once if the Sent folder is unclear", async () => {
+      const worker = setupCopy(async () => {
+        throw new NoSentFolderError();
+      });
+      await worker.run();
+      expect(worker.job(worker.id)).toMatchObject({ status: "failed", lastErrorCode: "NO_SENT_FOLDER" });
+      expect(worker.db.getJob(worker.id)?.payload).toEqual({ message });
+    });
   });
 
   it.each([

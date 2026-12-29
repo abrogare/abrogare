@@ -1,6 +1,6 @@
 # Automated Email Transport Setup (Human & MCP Guide)
 
-Abrogare can send statutory data-broker deletion emails over TLS-enforced **SMTP** and poll broker replies read-only over **IMAPS** (with per-broker reply aliases, daily send caps, reply classification, and vault-only masked credentials).
+Abrogare can send statutory data-broker deletion emails over TLS-enforced **SMTP** and, over **IMAPS**, check for broker replies and save a copy of each sent letter in your Sent folder (with per-broker reply aliases, daily send caps, reply classification, and vault-only masked credentials).
 
 > **Completely optional:** You can always use Abrogare's zero-credential **Copy / `mailto:`** mode without configuring SMTP or IMAP.
 
@@ -55,10 +55,19 @@ Open **Settings → Automated Email Transport (SMTP / IMAP)**:
    - **Domain prefix (`prefix-broker@domain`):** Only for catch-all custom domains with a wildcard routing rule. Reveals the **Alias Prefix** field.
    - **None:** Reuses your Base From Address for every broker. Replies are then matched by reference, email thread, or the broker's domain only.
 5. Leave **Auto-Confirm Domain-Verified Links** **OFF** while testing. When off, confirmation links from broker replies appear inside Abrogare for one-click manual review. Only enable auto-confirm once you trust your reply flow (it still restricts visits strictly to the broker's verified domain and blocks untrusted redirects).
-6. Click **Test SMTP** and **Test IMAP**. Both render inline green/red verification banners directly beneath the buttons.
+6. Click **Test SMTP** and **Test IMAP**. Both render inline green/red verification banners directly beneath the buttons. **Test IMAP** also shows which Sent folder will be used.
 7. Click **Save Settings** to encrypt and persist the configuration in your household vault (the test buttons only validate your draft).
 
 When a broker's reply could be about more than one request, Abrogare changes nothing and asks **Which request is this reply about?** under **Needs You** on the Dashboard. Read the email in your mail app, then choose the request or **None of these**.
+
+### Copies in your Sent folder
+
+With IMAP set up, Abrogare saves a copy of each letter it sends in your Sent folder, about a minute after sending. If your provider has already saved one, Abrogare adds nothing.
+
+- **Personal details:** these copies contain what the letter contains, such as your name, city, and state. They stay in your mailbox until you delete them.
+- **The only change to your mailbox:** Abrogare never deletes, moves, or marks any mail, and it reads replies without marking them as read.
+- **Which folder:** the one your provider marks for sent mail, or else one named `Sent`. If there is none, or more than one, no copy is saved.
+- **Unclear sends:** if the mail server gives no clear answer, Abrogare looks for the letter in Sent. If it is there, the letter is recorded as sent. If not, Abrogare sends nothing and asks you.
 
 ---
 

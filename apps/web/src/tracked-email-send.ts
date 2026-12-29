@@ -10,12 +10,17 @@ import {
   type SendRemovalEmailOutput,
 } from "@abrogare/core";
 
-/** There was no clear answer, so only the user may decide to send the letter again. */
+/**
+ * There was no clear answer, so only the user may decide to send the letter again.
+ * A job may still try again if there is a mailbox: it then looks for the letter in Sent.
+ */
 export class EmailUnconfirmedError extends Error {
   readonly errorCode = "SEND_UNCONFIRMED";
-  readonly retryable = false;
 
-  constructor(cause?: unknown) {
+  constructor(
+    cause: unknown,
+    readonly retryable: boolean,
+  ) {
     super("The mail server gave no clear answer, so the letter may have been sent.", { cause });
     this.name = "EmailUnconfirmedError";
   }
@@ -95,7 +100,7 @@ export async function sendTrackedEmail(input: TrackedEmail): Promise<TrackedEmai
     const wasRefused = err instanceof SmtpTransportError && !err.mayHaveSent;
     if (handedOver && !wasRefused) {
       ignoreFailure(() => db.markEmailSendUnconfirmed(send.id));
-      throw new EmailUnconfirmedError(err);
+      throw new EmailUnconfirmedError(err, email.transport.imapConfigured);
     }
     // A refusal only counts for a letter that this send handed over itself.
     ignoreFailure(() => db.cancelEmailSend(send, { wasRefused: handedOver !== undefined }));
@@ -110,8 +115,17 @@ export async function sendTrackedEmail(input: TrackedEmail): Promise<TrackedEmai
   } catch (err) {
     throw new SentEmailNotSavedError(err);
   }
-  ignoreFailure(() => db.finishEmailSend(send, { requestSaved, now: now() }));
+  ignoreFailure(() =>
+    db.finishEmailSend(send, { requestSaved, queueCopy: email.transport.imapConfigured, now: now() }),
+  );
   return { sent, letter, requestSaved };
+}
+
+export interface RecordSendOptions {
+  saveLetter: SaveLetter;
+  /** Whether to queue a copy for the Sent folder. True if a mailbox is set up. */
+  queueCopy: boolean;
+  now?: Date;
 }
 
 /**
@@ -121,22 +135,26 @@ export async function sendTrackedEmail(input: TrackedEmail): Promise<TrackedEmai
 export async function settleOpenSend(
   db: EngineDatabase,
   send: OpenEmailSend,
-  saveLetter: SaveLetter,
+  opts: RecordSendOptions,
 ): Promise<boolean> {
   if (send.status !== "accepted") return false;
-  return recordOpenSend(db, send, saveLetter);
+  return recordOpenSend(db, send, opts);
 }
 
-/** Records the letter of an open send as sent. Use it only if the letter is known to have gone out. */
+/**
+ * Records the letter of an open send as sent. Use it only if the letter is known to have gone out.
+ * Returns false, and records nothing, if the send changed in the meantime.
+ */
 export async function recordOpenSend(
   db: EngineDatabase,
   send: OpenEmailSend,
-  saveLetter: SaveLetter,
+  { saveLetter, queueCopy, now }: RecordSendOptions,
 ): Promise<boolean> {
-  if (!send.letter) return false;
-  const requestSaved = await saveLetter(send.letter);
-  db.finishEmailSend(send, { requestSaved });
-  return true;
+  // An accepted send cannot be replaced or dismissed over another connection during the save.
+  const accepted = send.status === "accepted" ? send : db.confirmEmailSend(send, now);
+  if (!accepted?.letter) return false;
+  const requestSaved = await saveLetter(accepted.letter);
+  return db.finishEmailSend(accepted, { requestSaved, queueCopy, ...(now ? { now } : {}) });
 }
 
 /**

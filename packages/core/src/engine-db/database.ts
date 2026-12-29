@@ -111,6 +111,9 @@ function computeSlaDaysRemaining(slaDueAt: string | undefined, nowDate: Date): n
   return Math.ceil((dueMs - nowDate.getTime()) / DAY_MS);
 }
 
+/** Some mail providers save sent letters themselves. This gives them time to do it first. */
+const SENT_COPY_DELAY_MS = 60_000;
+
 const DEFAULT_BACKOFF_SCHEDULE_MS = [
   5 * 60_000, // 5 min
   30 * 60_000, // 30 min
@@ -1548,6 +1551,18 @@ export class EngineDatabase {
     );
   }
 
+  /** All letters that went out, or may have, but are not recorded yet, for every member and broker. */
+  listUnrecordedEmailSends(now: Date = new Date()): OpenEmailSend[] {
+    this.assertOpen();
+    const rows = this.db.prepare("SELECT person_id, broker_id FROM open_email_sends").all() as Array<
+      Pick<EmailSendRow, "person_id" | "broker_id">
+    >;
+    return rows.flatMap((row) => {
+      const send = this.getOpenEmailSend(row.person_id, row.broker_id, now);
+      return send?.status === "unconfirmed" || send?.status === "accepted" ? [send] : [];
+    });
+  }
+
   /**
    * Stores the letter just before it is handed to the mail server. Throws if the claim was
    * lost or ran out, because others may have sent a letter or changed the request since.
@@ -1580,6 +1595,23 @@ export class EngineDatabase {
 
   markEmailSendUnconfirmed(id: string): boolean {
     return this.updateEmailSend(id, "sending", "unconfirmed");
+  }
+
+  /**
+   * Marks an unconfirmed send as accepted, because its letter was found. From then on, it can only
+   * be recorded, not dismissed or replaced. Returns nothing if the send changed during the search.
+   */
+  confirmEmailSend(send: OpenEmailSend, now: Date = new Date()): OpenEmailSend | undefined {
+    return this.runInTransaction(() => {
+      const { personId, brokerId } = send;
+      const open = this.getOpenEmailSend(personId, brokerId, now);
+      if (open?.id !== send.id || open.status !== "unconfirmed" || !open.letter) return undefined;
+      if (open.letter.message.messageId !== send.letter?.message.messageId) return undefined;
+      const accepted: OpenEmailSend = { ...open, status: "accepted" };
+      this.deleteEmailSend(personId, brokerId);
+      this.insertEmailSend(accepted, { letter: open.letter });
+      return accepted;
+    });
   }
 
   /**
@@ -1639,12 +1671,15 @@ export class EngineDatabase {
    * send, so its job can never send it again. The listings that a first letter covers
    * are closed, so no waiting job sends another one for them. If the vault kept a newer
    * status (`requestSaved` is false), the stage stays as it is.
+   * `queueCopy` also queues a copy of the letter for the Sent folder.
+   * A job that gave up on this letter runs once more. It sends nothing, but plans the next check.
    * Returns false if the send was already finished.
    */
-  finishEmailSend(send: EmailSendRef, opts: { requestSaved: boolean; now?: Date }): boolean {
+  finishEmailSend(send: EmailSendRef, opts: { requestSaved: boolean; queueCopy?: boolean; now?: Date }): boolean {
+    const now = opts.now ?? new Date();
     return this.runInTransaction(() => {
       const { personId, brokerId } = send;
-      const open = this.getOpenEmailSend(personId, brokerId, opts.now);
+      const open = this.getOpenEmailSend(personId, brokerId, now);
       if (open?.id !== send.id || !open.letter) return false;
 
       const { kind, message, request, stageUpdate, coveredListingIds } = open.letter;
@@ -1664,7 +1699,24 @@ export class EngineDatabase {
       });
       if (kind === "initial") this.markBrokerListingsSubmitted(personId, brokerId, coveredListingIds);
       if (opts.requestSaved) this.transitionBrokerStage(personId, brokerId, stageUpdate);
+      if (opts.queueCopy) {
+        this.enqueueJob({
+          personId,
+          brokerId,
+          jobType: "save_sent_copy",
+          maxAttempts: 10,
+          runAfter: new Date(now.getTime() + SENT_COPY_DELAY_MS).toISOString(),
+          payload: { message },
+        });
+      }
       this.deleteEmailSend(personId, brokerId);
+      this.db
+        .prepare(
+          `UPDATE jobs
+              SET status = 'queued', attempts = 0, run_after = ?, last_error_code = NULL, finished_at = NULL, updated_at = ?
+            WHERE id = ? AND status = 'failed'`,
+        )
+        .run(now.toISOString(), now.toISOString(), open.id);
       return true;
     });
   }
@@ -1839,12 +1891,14 @@ export class EngineDatabase {
     });
   }
 
+  /** Also deletes the letter of a finished `save_sent_copy` job, because it is no longer needed. */
   completeJob(jobId: string, resultSummaryCode?: string, nowIso: string = new Date().toISOString()): void {
     this.assertOpen();
     this.db
       .prepare(
         `UPDATE jobs
             SET status = 'completed',
+                encrypted_payload = CASE job_type WHEN 'save_sent_copy' THEN NULL ELSE encrypted_payload END,
                 result_summary_code = ?,
                 finished_at = ?,
                 updated_at = ?
@@ -1874,8 +1928,8 @@ export class EngineDatabase {
       if (!row) {
         return { status: "failed" as const };
       }
-      // A job that was cancelled while it ran must not start again because of a late error.
-      if (row.status === "cancelled") return { status: row.status };
+      // A job that has ended since must not start again because of a late error.
+      if (row.status === "cancelled" || row.status === "completed") return { status: row.status };
 
       if (opts.retryable && row.attempts < row.max_attempts) {
         const delayMs = schedule[Math.min(Math.max(0, row.attempts - 1), schedule.length - 1)] ?? 60_000;

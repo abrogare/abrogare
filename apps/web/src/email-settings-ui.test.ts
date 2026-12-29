@@ -220,6 +220,22 @@ describe("Spec 020: Web UI Email Setup UX (AC-5, AC-6)", () => {
       expect(imapText).toContain("IMAP test failed");
       expect(imapText).toContain("Authentication failed");
 
+      // Spec 033: a mailbox without a clear Sent folder still works for replies, and the test says so.
+      const inbox = { ok: true as const, host: "imap.purelymail.com", port: 993, mailbox: "INBOX" };
+      for (const [result, note] of [
+        [{ ...inbox, sentFolder: "Sent" }, 'Sent letters will be saved in "Sent".'],
+        [inbox, "No clear Sent folder was found, so sent letters will not be saved in this mailbox."],
+      ] as const) {
+        testImapFn.mockResolvedValue(result);
+        await page.click("#test-imap-button");
+        await page.waitForFunction(
+          (text) => document.getElementById("email-test-feedback")?.textContent?.includes(text),
+          note,
+          { timeout: 10_000 },
+        );
+        expect(await page.getAttribute("#email-test-feedback", "class")).toContain("callout-emerald");
+      }
+
       expect(pageErrors).toEqual([]);
     } finally {
       await browser.close();

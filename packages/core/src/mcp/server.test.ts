@@ -440,6 +440,78 @@ describe("Abrogare Tier 1 PII-free MCP Server (Spec 004 AC-1..AC-4)", () => {
     }
   }, 15_000);
 
+  it("checks nobody else if the requested member is removed during the search", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "abrogare-mcp-removed-"));
+    try {
+      const store = new LocalEncryptedFileStore(join(dir, "vault.enc"), "test-passphrase-123");
+      const household = createSyntheticHousehold();
+      const [first] = household.people;
+      household.people.push({ ...first!, id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" });
+      await store.save(household);
+      const fetchImapRepliesFn = vi.fn().mockResolvedValue([]);
+      const { client, close } = await connectInMemory({
+        getUnlockedContext: () => ({ store, logPath: join(dir, ".runs.jsonl") }),
+        fetchImapRepliesFn,
+        beforeReplyCheck: async () => {
+          const current = await store.load();
+          await store.save({ ...current, people: current.people.filter(({ id }) => id !== first!.id) });
+        },
+      });
+      try {
+        const res = await client.callTool({
+          name: "abrogare_sync_email_replies",
+          arguments: { personKey: "person_1" },
+        });
+        expect(res.isError).not.toBe(true);
+        const { checkedRequests } = JSON.parse((res.content as Array<{ text: string }>)[0].text);
+        expect(checkedRequests).toBe(0);
+        expect(fetchImapRepliesFn).not.toHaveBeenCalled();
+      } finally {
+        await close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Spec 033 AC-4: looks for unconfirmed letters first, and then reads the vault again", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "abrogare-mcp-sent-"));
+    try {
+      const store = new LocalEncryptedFileStore(join(dir, "vault.enc"), "test-passphrase-123");
+      await store.save(createSyntheticHousehold());
+      const fetchImapRepliesFn = vi.fn().mockResolvedValue([]);
+      const targets: unknown[] = [];
+      const { client, close } = await connectInMemory({
+        getUnlockedContext: () => ({ store, logPath: join(dir, ".runs.jsonl") }),
+        fetchImapRepliesFn,
+        beforeReplyCheck: async (target) => {
+          targets.push(target);
+          const household = await store.load();
+          delete household.people[0]!.brokerRunHistory.spokeo!.emailRequest;
+          await store.save(household);
+        },
+      });
+      try {
+        const res = await client.callTool({ name: "abrogare_sync_email_replies", arguments: {} });
+        expect(res.isError).not.toBe(true);
+        const { checkedRequests } = JSON.parse((res.content as Array<{ text: string }>)[0].text);
+        expect(checkedRequests).toBe(0);
+        expect(fetchImapRepliesFn).not.toHaveBeenCalled();
+
+        const syncFor = (args: Record<string, string>) =>
+          client.callTool({ name: "abrogare_sync_email_replies", arguments: args });
+        await syncFor({ personKey: "person_1", brokerId: "spokeo" });
+        await syncFor({ personKey: "person_9999" });
+        const [firstId] = (await store.load()).people.map((person) => person.id).sort();
+        expect(targets).toEqual([{}, { personId: firstId, brokerId: "spokeo" }]);
+      } finally {
+        await close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("Spec 008 AC-5, Spec 009 AC-5: never leaks formerNames through Tier 1 MCP tools or pii-boundary", async () => {
     const dir = await mkdtemp(join(tmpdir(), "abrogare-mcp-former-"));
     try {

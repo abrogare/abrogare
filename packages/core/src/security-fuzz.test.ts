@@ -7,6 +7,7 @@ import {
   toBrokerReplyContact,
 } from "./brokers/anti-enrichment.js";
 import { classifyInfoTracerPage } from "./brokers/infotracer.js";
+import { chooseSentFolder } from "./email/imap-transport.js";
 import { validateLocalSolverUrl } from "./people/settings.js";
 import { serializeVerifiedEncryptedSyncEnvelope } from "./sync/sync-transports.js";
 import type { SyncEnvelopeV1 } from "./sync/e2ee-envelope.js";
@@ -20,12 +21,12 @@ import { verifyConfirmationLinkSafety } from "./verification/confirmation-link.j
  * (`dynamic_analysis`) and OpenSSF Scorecard (`Fuzzing`) requirements.
  */
 describe("property-based security fuzzing (fast-check)", () => {
-  it("verifyConfirmationLinkSafety never accepts non-HTTPS, credentialed, IP-literal, or foreign-domain URLs", () => {
+  it("verifyConfirmationLinkSafety never accepts non-HTTPS, credentialed, IP-literal, or foreign-domain URLs", async () => {
     const policy = {
       allowedUrls: ["https://www.spokeo.com/optout"],
     };
 
-    fc.assert(
+    await fc.assert(
       fc.property(fc.string({ maxLength: 256 }), (raw: string) => {
         const res = verifyConfirmationLinkSafety(raw, policy);
         if (res.safeToVisit) {
@@ -44,7 +45,7 @@ describe("property-based security fuzzing (fast-check)", () => {
     );
 
     // Explicitly fuzz adversarial scheme, userinfo, and host confusion payloads
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.constantFrom(
           "http://",
@@ -64,8 +65,8 @@ describe("property-based security fuzzing (fast-check)", () => {
     );
   });
 
-  it("validateLocalSolverUrl fails closed on non-HTTP(S) schemes, credentials, and public external hosts", () => {
-    fc.assert(
+  it("validateLocalSolverUrl fails closed on non-HTTP(S) schemes, credentials, and public external hosts", async () => {
+    await fc.assert(
       fc.property(fc.string({ maxLength: 200 }), (raw: string) => {
         const res = validateLocalSolverUrl(raw);
         if (res.ok) {
@@ -78,7 +79,7 @@ describe("property-based security fuzzing (fast-check)", () => {
       { numRuns: 300 },
     );
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.constantFrom(
           "https://evil.example.com:8191",
@@ -97,8 +98,8 @@ describe("property-based security fuzzing (fast-check)", () => {
     );
   });
 
-  it("buildObservedRemovalTarget and buildObservedFormProfile never fabricate fields absent from SearchCandidate", () => {
-    fc.assert(
+  it("buildObservedRemovalTarget and buildObservedFormProfile never fabricate fields absent from SearchCandidate", async () => {
+    await fc.assert(
       fc.property(
         fc.string({ minLength: 1, maxLength: 40 }),
         fc.option(fc.string({ minLength: 1, maxLength: 60 }), { nil: undefined }),
@@ -147,8 +148,8 @@ describe("property-based security fuzzing (fast-check)", () => {
     );
   });
 
-  it("serializeVerifiedEncryptedSyncEnvelope rejects malformed, non-base64, or plaintext envelopes fail-closed", () => {
-    fc.assert(
+  it("serializeVerifiedEncryptedSyncEnvelope rejects malformed, non-base64, or plaintext envelopes fail-closed", async () => {
+    await fc.assert(
       fc.property(
         fc.record({
           format: fc.string({ maxLength: 40 }),
@@ -168,8 +169,67 @@ describe("property-based security fuzzing (fast-check)", () => {
     );
   });
 
-  it("broker HTML parsers (Cheerio / css-what v8 and InfoTracer classifier) never throw on arbitrary fuzzed HTML", () => {
-    fc.assert(
+  describe("Spec 033 AC-5: the folder for sent letters", () => {
+    const encodings = {
+      quoted: (name: string) => `"${name.replace(/[\\"]/g, "\\$&")}"`,
+      literal: (name: string) => [`{${Buffer.byteLength(name)}}`, name].join("\r\n"),
+    };
+    const folder = fc.record({
+      // Names that look like other parts of an answer, and any other printable text.
+      name: fc.oneof(
+        fc.constantFrom("Sent", "INBOX/Sent", "Отправленные", 'a "b" \\ {4}', '* LIST (\\Sent) "/" "x"', "{4}"),
+        fc.string({ minLength: 1, maxLength: 30 }),
+      ),
+      isMarked: fc.boolean(),
+      encoding: fc.constantFrom("quoted" as const, "literal" as const),
+    });
+    const answer = (lines: string[]) => Buffer.from([...lines, "A0003 OK Done", ""].join("\r\n"), "utf-8");
+    const listLine = ({ name, isMarked, encoding }: { name: string; isMarked: boolean; encoding: "quoted" | "literal" }) =>
+      `* LIST (${isMarked ? "\\Sent" : "\\HasNoChildren"}) "/" ${encodings[encoding](name)}`;
+
+    it("is chosen only if it is the only match, however the server encodes the names", async () => {
+      await fc.assert(
+        fc.property(fc.array(folder, { maxLength: 6 }), (folders) => {
+          const marked = folders.filter(({ isMarked }) => isMarked);
+          const named = folders.filter(({ name }) => /^(inbox\/)?sent$/i.test(name));
+          const matches = marked.length > 0 ? marked : named;
+          expect(chooseSentFolder(answer(folders.map(listLine)))).toBe(
+            matches.length === 1 ? matches[0]!.name : undefined,
+          );
+        }),
+        { numRuns: 500 },
+      );
+    });
+
+    it("is never chosen from a list with a line that cannot be read", async () => {
+      await fc.assert(
+        fc.property(fc.array(folder, { maxLength: 4 }), fc.nat(4), (folders, position) => {
+          const lines = folders.map(listLine);
+          lines.splice(position, 0, '* LIST (\\Sent) "/" Sent Items');
+          expect(chooseSentFolder(answer(lines))).toBeUndefined();
+        }),
+        { numRuns: 200 },
+      );
+    });
+
+    it("never has a name that could add a command, whatever the server sends", async () => {
+      const part = fc.oneof(
+        fc.constantFrom('* LIST (\\Sent) "/" ', '"Sent"', "{6}", "{99}", "\r\n", "\n", "\r", "\0", '"', "\\"),
+        fc.string({ maxLength: 8 }),
+      );
+      await fc.assert(
+        fc.property(fc.array(part, { maxLength: 12 }), (parts) => {
+          const chosen = chooseSentFolder(Buffer.from(parts.join(""), "utf-8"));
+          // eslint-disable-next-line no-control-regex
+          expect(chosen ?? "").not.toMatch(/[\0-\x1f\x7f]/);
+        }),
+        { numRuns: 1_000 },
+      );
+    });
+  });
+
+  it("broker HTML parsers (Cheerio / css-what v8 and InfoTracer classifier) never throw on arbitrary fuzzed HTML", async () => {
+    await fc.assert(
       fc.property(
         fc.string({ maxLength: 500 }),
         fc.constantFrom(200, 403, 429, 500, 503),

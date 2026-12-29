@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  buildRfc5322Message,
   EmailRateLimitError,
   EngineDatabase,
   ensureHouseholdEngineDbKey,
@@ -129,6 +130,21 @@ const savedRequest = (): BrokerEmailRequest | undefined =>
   household.people[0]?.brokerRunHistory.spokeo?.emailRequest;
 
 describe("Spec 032 sendTrackedEmail", () => {
+  it("Spec 033 AC-1: the stored letter builds the same message that was sent", async () => {
+    let sentMessage = "";
+    let stored: SmtpMessage | undefined;
+    await sendTrackedEmail(
+      trackedEmail(async (message) => {
+        sentMessage = buildRfc5322Message(message).plainMessage;
+        stored = openSend()?.letter?.message;
+        return accept(message);
+      }),
+    );
+
+    expect(stored?.date).toBe(NOW.toISOString());
+    expect(buildRfc5322Message(stored!).plainMessage).toBe(sentMessage);
+  });
+
   it("Spec 032 AC-1: stores the exact letter before it is handed over, then records it once", async () => {
     let handedOver: SmtpMessage | undefined;
     const sendFn = vi.fn(async (message: SmtpMessage) => {
@@ -263,7 +279,7 @@ describe("Spec 032 sendTrackedEmail", () => {
     expect(savedRequest()).toBeUndefined();
 
     const { saveLetter } = trackedEmail(sendFn);
-    expect(await settleOpenSend(db, openSend()!, saveLetter)).toBe(true);
+    expect(await settleOpenSend(db, openSend()!, { saveLetter, queueCopy: false })).toBe(true);
     expect(save).toHaveBeenCalledTimes(2);
     expect(sendFn).toHaveBeenCalledTimes(1);
     expect(savedRequest()).toMatchObject({ ref: draft.referenceId, sentAt: ACCEPTED_AT });
@@ -279,7 +295,7 @@ describe("Spec 032 sendTrackedEmail", () => {
     const saved = savedRequest();
     expect(openSend()?.status).toBe("accepted");
 
-    expect(await settleOpenSend(db, openSend()!, trackedEmail(accept).saveLetter)).toBe(true);
+    expect(await settleOpenSend(db, openSend()!, { saveLetter: trackedEmail(accept).saveLetter, queueCopy: false })).toBe(true);
     expect(savedRequest()).toEqual(saved);
     expect(openSend()).toBeUndefined();
     expect(db.getBrokerLifecycle(PERSON_ID, "spokeo")?.stage).toBe("awaiting_broker_response");
@@ -287,14 +303,14 @@ describe("Spec 032 sendTrackedEmail", () => {
 
   it("Spec 032 AC-7: settling never records a send that is running or unconfirmed", async () => {
     const saveLetter = vi.fn(async () => true);
-    expect(await settleOpenSend(db, openSend()!, saveLetter)).toBe(false);
+    expect(await settleOpenSend(db, openSend()!, { saveLetter, queueCopy: false })).toBe(false);
     await sendTrackedEmail(
       trackedEmail(async (message) => {
-        expect(await settleOpenSend(db, openSend()!, saveLetter)).toBe(false);
+        expect(await settleOpenSend(db, openSend()!, { saveLetter, queueCopy: false })).toBe(false);
         throw new Error(message.subject);
       }),
     ).catch(() => undefined);
-    expect(await settleOpenSend(db, openSend()!, saveLetter)).toBe(false);
+    expect(await settleOpenSend(db, openSend()!, { saveLetter, queueCopy: false })).toBe(false);
     expect(saveLetter).not.toHaveBeenCalled();
     expect(openSend()?.status).toBe("unconfirmed");
   });

@@ -1,6 +1,7 @@
 import { copyFileSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Page } from "playwright";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DurableJobRunner,
@@ -10,7 +11,10 @@ import {
   JsonlRunLogger,
   LocalEncryptedFileStore,
   SmtpTransportError,
+  BrokerThrottler,
+  getBrokerAdapter,
   getJurisdiction,
+  type AbrogareMcpDeps,
   type BrokerEmailRequest,
   type PersonRecord,
   type SmtpMessage,
@@ -742,7 +746,14 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
 
     /** A server with a fake mail server that answers only when the test lets it. */
     async function setup(
-      opts: { request?: BrokerEmailRequest; brokerIds?: string[]; otherPersonId?: string; maxEmailsPerDay?: number } = {},
+      opts: {
+        request?: BrokerEmailRequest;
+        brokerIds?: string[];
+        otherPersonId?: string;
+        hasMailbox?: boolean;
+        hasScheduler?: boolean;
+        maxEmailsPerDay?: number;
+      } = {},
     ) {
       const store = new LocalEncryptedFileStore(storePath, PASSPHRASE);
       const seeded = await store.load();
@@ -762,6 +773,8 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       );
       seeded.settings = {
         builtinSolverEnabled: false,
+        // Another broker, so a scheduled search never changes the one that these tests use.
+        scheduler: { enabled: opts.hasScheduler ?? false, includeBrokerIds: ["truepeoplesearch"] },
         emailTransport: {
           smtpHost: "smtp.example.com",
           smtpPort: 465,
@@ -771,6 +784,7 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
           password: "test-pw",
           aliasStrategy: "symbolic_subaddress",
           maxEmailsPerDay: opts.maxEmailsPerDay ?? 15,
+          ...(opts.hasMailbox ? { imapHost: "imap.example.com", imapPort: 993 } : {}),
         },
       };
       if (opts.otherPersonId) {
@@ -781,10 +795,53 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       const received: SmtpMessage[] = [];
       const waiting: Array<() => void> = [];
       const mail = { isHeld: false, answer: undefined as undefined | (() => void) };
+      const clock = { aheadMs: 0, runScheduler: undefined as undefined | (() => void) };
+      const sentFolder = {
+        letters: [] as SmtpMessage[],
+        isFull: false,
+        searches: [] as Array<{ messageId: string; maxDurationMs?: number }>,
+        /** Runs during each search, for example to fail or to wait. */
+        duringSearch: undefined as undefined | ((signal?: AbortSignal) => void | Promise<void>),
+        /** Runs before each upload. */
+        beforeSave: undefined as undefined | (() => Promise<void>),
+      };
+      let resolveMcpDeps: () => AbrogareMcpDeps = () => {
+        throw new Error("The server has not started.");
+      };
       const start = () =>
         buildServer({
           enableBackgroundWorker: true,
           backgroundWorkerPollIntervalMs: 250,
+          now: () => Date.now() + clock.aheadMs,
+          sessionIdleTimeoutMs: 15 * 60_000,
+          // The scheduler searches brokers before it checks replies. No test may open a real site.
+          withBrowserPage: async (fn) => fn({} as Page),
+          getAdapter: (id) => {
+            const adapter = getBrokerAdapter(id);
+            return adapter && Object.assign(adapter, { search: async () => [] });
+          },
+          throttler: new BrokerThrottler({ minDelayMs: 0, jitterMs: 0 }),
+          schedulerSetTimer: (fn) => {
+            clock.runScheduler = fn;
+            return 1;
+          },
+          schedulerClearTimer: () => undefined,
+          fetchImapRepliesFn: async () => [],
+          onRegisterMcpResolver: ({ resolveDeps }) => {
+            resolveMcpDeps = resolveDeps;
+          },
+          findSentCopyFn: async ({ maxDurationMs }, messageId, signal) => {
+            sentFolder.searches.push({ messageId, maxDurationMs });
+            await sentFolder.duringSearch?.(signal);
+            return sentFolder.letters.some((letter) => letter.messageId === messageId);
+          },
+          saveSentCopyFn: async (_cfg, message, signal) => {
+            if (sentFolder.isFull) throw new Error("Mailbox is full");
+            await sentFolder.beforeSave?.();
+            signal?.throwIfAborted();
+            sentFolder.letters.push(message);
+            return "saved";
+          },
           sendSmtpEmailFn: async (_cfg, message) => {
             received.push(message);
             if (mail.isHeld) await new Promise<void>((resolve) => waiting.push(resolve));
@@ -798,6 +855,7 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
           onRegisterCleanup: (fn) => cleanups.push(fn),
         });
       const app = start();
+      const stop = cleanups.at(-1)!;
       const cookie = await unlockSession(app);
       const post = (path: string, body: object) =>
         app.request(path, {
@@ -812,6 +870,13 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       return {
         received,
         mail,
+        clock,
+        sentFolder,
+        stop,
+        beforeMcpReplyCheck: async (target: { personId?: string; brokerId?: string } = {}) =>
+          resolveMcpDeps().beforeReplyCheck?.(target),
+        checkReplies: () => broker("spokeo", "email-sync", {}),
+        post,
         release: () => {
           mail.isHeld = false;
           while (waiting.length > 0) waiting.pop()!();
@@ -1222,6 +1287,423 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       expect(worker.received).toEqual([]);
       expect((await worker.storedRequest())?.state).toBe("done_claimed");
     }, 20_000);
+
+    describe("Spec 033: the copy in the Sent folder", () => {
+      const copyJobs = (worker: Setup) =>
+        worker.withDb((db) =>
+          db.listJobs({ personId: PERSON_ID, limit: 100 }).filter((job) => job.jobType === "save_sent_copy"),
+        );
+      const waitForCopyJob = (worker: Setup) =>
+        vi.waitFor(
+          async () => {
+            const jobs = await copyJobs(worker);
+            expect(jobs).toHaveLength(1);
+            return jobs[0]!;
+          },
+          { timeout: 8000, interval: 100 },
+        );
+      const skipWait = (worker: Setup, id: string) => worker.withDb((db) => db.cancelJob(id) && db.retryJob(id));
+
+      it.each(["the user", "a job"])("Spec 033 AC-1: a letter from %s is saved once, even after a restart", async (sender) => {
+        const worker = await setup({ hasMailbox: true });
+        if (sender === "a job") await worker.queue("email_opt_out");
+        else expect((await worker.send((await worker.preview()).previewId)).status).toBe(200);
+        const { id, runAfter } = await waitForCopyJob(worker);
+        // The provider may save its own copy first.
+        expect(Date.parse(runAfter) - Date.now()).toBeGreaterThan(30_000);
+        expect(worker.sentFolder.letters).toEqual([]);
+
+        expect((await worker.lock()).status).toBe(200);
+        await worker.restart();
+        await skipWait(worker, id);
+        await waitForJob(worker, id, { status: "completed", resultSummaryCode: "SENT_COPY_SAVED" });
+        expect(worker.sentFolder.letters).toEqual(worker.received);
+        expect(worker.received).toHaveLength(1);
+        expect(await copyJobs(worker)).toHaveLength(1);
+      }, 20_000);
+
+      it("Spec 033 AC-2: locking the vault stops an upload, so only the next one saves the letter", async () => {
+        const worker = await setup({ hasMailbox: true });
+        await worker.queue("email_opt_out");
+        const { id } = await waitForCopyJob(worker);
+        let continueUpload: (() => void) | undefined;
+        worker.sentFolder.beforeSave = () =>
+          new Promise<void>((resolve) => {
+            continueUpload = resolve;
+          });
+        await skipWait(worker, id);
+        await vi.waitFor(() => expect(continueUpload).toBeDefined(), { timeout: 8000, interval: 50 });
+
+        expect((await worker.lock()).status).toBe(200);
+        worker.sentFolder.beforeSave = undefined;
+        await worker.restart();
+        await waitForJob(worker, id, { status: "completed", resultSummaryCode: "SENT_COPY_SAVED" });
+        continueUpload!();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(worker.sentFolder.letters).toEqual(worker.received);
+      }, 20_000);
+
+      it("Spec 033 AC-3: a failed upload changes nothing about the letter and is tried again", async () => {
+        const worker = await setup({ hasMailbox: true });
+        worker.sentFolder.isFull = true;
+        await worker.queue("email_opt_out");
+        const { id } = await waitForCopyJob(worker);
+        const request = await worker.storedRequest();
+        await skipWait(worker, id);
+        await waitForJob(worker, id, { status: "queued", lastErrorCode: "SENT_COPY_FAILED" });
+        expect(await worker.storedRequest()).toEqual(request);
+        expect(request).toMatchObject({ state: "sent", messageId: worker.received[0]!.messageId });
+        expect(await worker.withDb((db) => db.getOpenEmailSend(PERSON_ID, "spokeo"))).toBeUndefined();
+
+        worker.sentFolder.isFull = false;
+        await skipWait(worker, id);
+        await waitForJob(worker, id, { status: "completed", resultSummaryCode: "SENT_COPY_SAVED" });
+        expect(worker.received).toHaveLength(1);
+      }, 20_000);
+
+      it("Spec 033 AC-1: a letter that the user marks as sent is saved too", async () => {
+        const worker = await setup({ hasMailbox: true });
+        worker.mail.answer = () => {
+          throw new SmtpTransportError("The connection was lost.", { mayHaveSent: true });
+        };
+        await worker.send((await worker.preview()).previewId);
+        expect(await copyJobs(worker)).toEqual([]);
+        const open = await worker.withDb((db) => db.getOpenEmailSend(PERSON_ID, "spokeo"));
+        expect(open?.status).toBe("unconfirmed");
+
+        const referenceId = open!.letter!.request.ref;
+        expect((await worker.setStatus({ action: "mark_sent", referenceId })).status).toBe(200);
+        const { id } = await waitForCopyJob(worker);
+        await skipWait(worker, id);
+        await waitForJob(worker, id, { status: "completed" });
+        expect(worker.sentFolder.letters).toEqual(worker.received);
+      }, 20_000);
+
+      it("Spec 033 AC-1: nothing is queued if no mailbox is set up", async () => {
+        const worker = await setup();
+        expect((await worker.send((await worker.preview()).previewId)).status).toBe(200);
+        expect(await copyJobs(worker)).toEqual([]);
+      });
+
+      it("Spec 033 AC-5: the job API cannot upload a message", async () => {
+        const worker = await setup({ hasMailbox: true });
+        const res = await worker.post("/api/engine/jobs", {
+          personId: PERSON_ID,
+          brokerId: "spokeo",
+          jobType: "save_sent_copy",
+          approvalPolicy: "auto",
+          payload: { message: { to: "a@example.com", from: "b@example.com", subject: "x", text: "x", messageId: "<x@example.com>" } },
+        });
+        expect(res.status).toBe(400);
+        expect(await copyJobs(worker)).toEqual([]);
+      });
+    });
+
+    describe("Spec 033: looking for an unconfirmed letter in the Sent folder", () => {
+      const openSendOf = (worker: Setup) => worker.withDb((db) => db.getOpenEmailSend(PERSON_ID, "spokeo"));
+      const recordedLetters = (worker: Setup) => worker.withDb((db) => db.listEmailMessages(PERSON_ID, "spokeo"));
+
+      /** Sends a letter that the mail server never confirms. */
+      async function sendWithoutAnswer(
+        opts: { isInSent?: boolean; hasMailbox?: boolean; hasScheduler?: boolean; brokerIds?: string[] } = {},
+      ) {
+        const worker = await setup({
+          hasMailbox: opts.hasMailbox ?? true,
+          hasScheduler: opts.hasScheduler,
+          brokerIds: opts.brokerIds,
+        });
+        const { previewId } = await worker.preview();
+        worker.mail.answer = () => {
+          throw new SmtpTransportError("The connection was lost.", { mayHaveSent: true });
+        };
+        expect((await worker.send(previewId)).ok).toBe(false);
+        worker.mail.answer = undefined;
+        if (opts.isInSent) worker.sentFolder.letters.push(worker.received[0]!);
+        expect(await openSendOf(worker)).toMatchObject({ status: "unconfirmed" });
+        expect(worker.sentFolder.searches).toEqual([]);
+        return worker;
+      }
+
+      const LOOKS: Array<{ by: string; look: (worker: Setup) => Promise<unknown> }> = [
+        { by: "a preview", look: (worker) => worker.preview() },
+        {
+          by: "a job",
+          look: async (worker) => {
+            const id = await worker.queue("email_opt_out");
+            await vi.waitFor(
+              async () => expect((await jobOf(worker, id))?.status).toMatch(/^(completed|failed)$/),
+              { timeout: 8000, interval: 100 },
+            );
+          },
+        },
+        {
+          by: "a reply check by the worker",
+          look: async (worker) => waitForJob(worker, await worker.queue("imap_sync"), { status: "completed" }),
+        },
+        { by: "a reply check by the user", look: (worker) => worker.checkReplies() },
+        { by: "a reply check over MCP", look: async (worker) => worker.beforeMcpReplyCheck() },
+        {
+          by: "a reply check by the scheduler",
+          look: async (worker) => {
+            const res = await worker.post("/api/scheduler/run-now", {});
+            expect(res.ok).toBe(true);
+            await vi.waitFor(() => expect(worker.sentFolder.searches).toHaveLength(1), { timeout: 8000, interval: 50 });
+          },
+        },
+      ];
+
+      it.each(LOOKS)("Spec 033 AC-4: $by records an unconfirmed letter that is in Sent", async ({ look }) => {
+        const worker = await sendWithoutAnswer({ isInSent: true });
+        await look(worker);
+
+        const [letter] = worker.received;
+        await vi.waitFor(async () => expect(await openSendOf(worker)).toBeUndefined(), { timeout: 8000 });
+        expect(await worker.storedRequest()).toMatchObject({ state: "sent", messageId: letter!.messageId });
+        expect(await recordedLetters(worker)).toHaveLength(1);
+        expect(worker.sentFolder.searches.map((search) => search.messageId)).toEqual([letter!.messageId]);
+        expect(worker.received).toHaveLength(1);
+        // It is in Sent already, so no copy is needed.
+        const jobs = await worker.withDb((db) => db.listJobs({ personId: PERSON_ID, limit: 100 }));
+        expect(jobs.filter((job) => job.jobType === "save_sent_copy")).toEqual([]);
+      }, 20_000);
+
+      it.each(
+        LOOKS.flatMap((entry) => [
+          { ...entry, result: "is not in Sent", fail: undefined },
+          {
+            ...entry,
+            result: "cannot be looked up",
+            fail: () => {
+              throw new Error("The mailbox does not answer.");
+            },
+          },
+        ]),
+      )("Spec 033 AC-4: $by sends and changes nothing if the letter $result", async ({ look, fail }) => {
+        const worker = await sendWithoutAnswer();
+        const before = await openSendOf(worker);
+        worker.sentFolder.duringSearch = fail;
+        await look(worker);
+
+        expect(worker.sentFolder.searches).toHaveLength(1);
+        expect(await openSendOf(worker)).toEqual(before);
+        expect(await worker.storedRequest()).toBeUndefined();
+        expect(await recordedLetters(worker)).toEqual([]);
+        expect(worker.received).toHaveLength(1);
+        expect((await worker.preview()).sendWarning).toContain("may have been sent");
+      }, 20_000);
+
+      it("Spec 033 AC-4: a preview says that the letter was sent, and waits at most 10 seconds", async () => {
+        const worker = await sendWithoutAnswer({ isInSent: true });
+        expect((await worker.preview()).sendWarning).toContain("Your last letter to this broker was sent on");
+        expect(worker.sentFolder.searches).toMatchObject([{ maxDurationMs: 10_000 }]);
+      });
+
+      it("Spec 033 AC-4: the user can settle the letter during a slow search, and it is recorded once", async () => {
+        const worker = await sendWithoutAnswer({ isInSent: true });
+        const referenceId = (await openSendOf(worker))!.letter!.request.ref;
+        let endSearch = () => undefined as void;
+        worker.sentFolder.duringSearch = () =>
+          new Promise<void>((resolve) => {
+            endSearch = resolve;
+          });
+        const preview = worker.preview();
+        await vi.waitFor(() => expect(worker.sentFolder.searches).toHaveLength(1));
+
+        // This needs the vault lock, so it would hang if the search held it.
+        expect((await worker.setStatus({ action: "mark_sent", referenceId })).status).toBe(200);
+        const saved = await worker.storedRequest();
+        endSearch();
+        await preview;
+        expect(await worker.storedRequest()).toEqual(saved);
+        expect(await recordedLetters(worker)).toHaveLength(1);
+        expect(worker.received).toHaveLength(1);
+      }, 20_000);
+
+      it("Spec 033 AC-4: a letter sent during a slow search for the last one stays unconfirmed", async () => {
+        const worker = await sendWithoutAnswer();
+        let endSearch = () => undefined as void;
+        worker.sentFolder.duringSearch = () =>
+          new Promise<void>((resolve) => {
+            endSearch = resolve;
+          });
+        const check = worker.beforeMcpReplyCheck();
+        await vi.waitFor(() => expect(worker.sentFolder.searches).toHaveLength(1));
+        worker.sentFolder.duringSearch = undefined;
+
+        const { previewId } = await worker.preview();
+        worker.mail.answer = () => {
+          throw new SmtpTransportError("The connection was lost.", { mayHaveSent: true });
+        };
+        expect((await worker.send(previewId)).ok).toBe(false);
+        expect(worker.received).toHaveLength(2);
+        const second = await openSendOf(worker);
+        expect(second?.letter?.message.messageId).toBe(worker.received[1]!.messageId);
+
+        worker.sentFolder.letters.push(worker.received[0]!);
+        endSearch();
+        await check;
+        expect(await openSendOf(worker)).toEqual(second);
+        expect(await worker.storedRequest()).toBeUndefined();
+        expect(await recordedLetters(worker)).toEqual([]);
+      }, 20_000);
+
+      it("Spec 033 AC-4: a found letter that cannot be saved is saved later, without another search", async () => {
+        const worker = await sendWithoutAnswer({ isInSent: true });
+        const save = vi.spyOn(LocalEncryptedFileStore.prototype, "save").mockRejectedValue(new Error("disk full"));
+        try {
+          await worker.beforeMcpReplyCheck();
+        } finally {
+          save.mockRestore();
+        }
+        expect(await openSendOf(worker)).toMatchObject({ status: "accepted" });
+        expect(await worker.storedRequest()).toBeUndefined();
+
+        await worker.beforeMcpReplyCheck();
+        expect(await openSendOf(worker)).toBeUndefined();
+        expect((await worker.storedRequest())?.state).toBe("sent");
+        expect(await recordedLetters(worker)).toHaveLength(1);
+        expect(worker.sentFolder.searches).toHaveLength(1);
+      });
+
+      it("Spec 033 AC-4: a found letter cannot be replaced while it is being saved", async () => {
+        const worker = await sendWithoutAnswer({ isInSent: true });
+        const { id } = (await openSendOf(worker))!;
+        const originalSave = LocalEncryptedFileStore.prototype.save;
+        const outcomes: string[] = [];
+        const save = vi.spyOn(LocalEncryptedFileStore.prototype, "save").mockImplementation(async function (
+          this: LocalEncryptedFileStore,
+          ...args: Parameters<typeof originalSave>
+        ) {
+          const other = { id: "other-send", personId: PERSON_ID, brokerId: "spokeo", replacesId: id };
+          outcomes.push(await worker.withDb((db) => db.openEmailSend(other).outcome));
+          return originalSave.apply(this, args);
+        });
+        try {
+          await worker.beforeMcpReplyCheck();
+        } finally {
+          save.mockRestore();
+        }
+        expect(outcomes).toEqual(["blocked"]);
+        expect(await openSendOf(worker)).toBeUndefined();
+        expect(await recordedLetters(worker)).toHaveLength(1);
+      });
+
+      const ENDINGS: Array<{ ending: string; end: (worker: Setup) => unknown }> = [
+        { ending: "locking the vault", end: (worker) => worker.lock() },
+        { ending: "stopping the server", end: (worker) => worker.stop() },
+      ];
+      const SEARCHES: Array<{ by: string; search: (worker: Setup) => Promise<unknown> }> = [
+        { by: "a preview", search: (worker) => worker.preview() },
+        { by: "a reply check over MCP", search: (worker) => worker.beforeMcpReplyCheck() },
+        { by: "a job", search: (worker) => worker.queue("email_opt_out") },
+        { by: "a reply check by the worker", search: (worker) => worker.queue("imap_sync") },
+      ];
+      it.each(ENDINGS.flatMap((ending) => SEARCHES.map((search) => ({ ...ending, ...search }))))(
+        "Spec 033 AC-4: $ending ends the search by $by, and a late result changes nothing",
+        async ({ end, search }) => {
+          const worker = await sendWithoutAnswer({ isInSent: true });
+          const before = await openSendOf(worker);
+          let signal: AbortSignal | undefined;
+          let endSearch = () => undefined as void;
+          worker.sentFolder.duringSearch = (current) => {
+            signal = current;
+            return new Promise<void>((resolve) => {
+              endSearch = resolve;
+            });
+          };
+          const searching = search(worker).catch(() => undefined);
+          await vi.waitFor(() => expect(worker.sentFolder.searches).toHaveLength(1), { timeout: 8000, interval: 50 });
+          await end(worker);
+          const wasStopped = signal?.aborted;
+          endSearch();
+          await searching;
+          await new Promise((resolve) => setTimeout(resolve, 200));
+
+          expect(await openSendOf(worker)).toEqual(before);
+          expect(await worker.storedRequest()).toBeUndefined();
+          expect(await recordedLetters(worker)).toEqual([]);
+          expect(worker.received).toHaveLength(1);
+          expect(wasStopped).toBe(true);
+        },
+        20_000,
+      );
+
+      it("Spec 033 AC-4: a slow mailbox holds up a reply check for a minute at most", async () => {
+        const worker = await sendWithoutAnswer({ brokerIds: ["spokeo", "whitepages"] });
+        worker.mail.answer = () => {
+          throw new SmtpTransportError("The connection was lost.", { mayHaveSent: true });
+        };
+        await worker.send((await worker.preview("whitepages")).previewId, "whitepages");
+        expect(await worker.withDb((db) => db.listUnrecordedEmailSends())).toHaveLength(2);
+
+        worker.sentFolder.duringSearch = (signal) =>
+          new Promise<void>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(signal.reason as Error), { once: true });
+          });
+        const limit = new AbortController();
+        const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(limit.signal);
+        try {
+          const check = worker.beforeMcpReplyCheck();
+          await vi.waitFor(() => expect(worker.sentFolder.searches).toHaveLength(1));
+          expect(timeout).toHaveBeenCalledWith(60_000);
+          limit.abort(new Error("The minute is over."));
+          await check;
+        } finally {
+          timeout.mockRestore();
+        }
+        expect(worker.sentFolder.searches).toHaveLength(1);
+        expect(await worker.withDb((db) => db.listUnrecordedEmailSends())).toHaveLength(2);
+      }, 10_000);
+
+      it("Spec 033 AC-4: a reply check for one broker or member looks only for their letters", async () => {
+        const worker = await sendWithoutAnswer();
+        await worker.beforeMcpReplyCheck({ brokerId: "whitepages" });
+        await worker.beforeMcpReplyCheck({ personId: OTHER_PERSON_ID });
+        expect(worker.sentFolder.searches).toEqual([]);
+        await worker.beforeMcpReplyCheck({ personId: PERSON_ID, brokerId: "spokeo" });
+        expect(worker.sentFolder.searches).toHaveLength(1);
+      });
+
+      it("Spec 033 AC-4: the scheduler still looks after the session was locked for being idle", async () => {
+        const worker = await sendWithoutAnswer({ isInSent: true, hasScheduler: true });
+        worker.clock.aheadMs = 20 * 60_000;
+        expect((await worker.post("/api/scheduler/run-now", {})).status).toBe(423);
+
+        worker.clock.runScheduler!();
+        await vi.waitFor(async () => expect(await openSendOf(worker)).toBeUndefined(), { timeout: 8000 });
+        expect((await worker.storedRequest())?.state).toBe("sent");
+        expect(await recordedLetters(worker)).toHaveLength(1);
+        expect(worker.received).toHaveLength(1);
+      }, 20_000);
+
+      it("Spec 033 AC-4: a job whose own letter got no answer ends once that letter is in Sent", async () => {
+        const worker = await setup({ hasMailbox: true });
+        worker.mail.answer = () => {
+          throw new SmtpTransportError("The connection was lost.", { mayHaveSent: true });
+        };
+        const id = await worker.queue("email_opt_out");
+        await waitForJob(worker, id, { status: "queued", lastErrorCode: "SEND_UNCONFIRMED" });
+        worker.mail.answer = undefined;
+        worker.sentFolder.letters.push(worker.received[0]!);
+
+        // Skips the wait for the next try.
+        await worker.withDb((db) => db.cancelJob(id) && db.retryJob(id));
+        await waitForJob(worker, id, { status: "completed", resultSummaryCode: "EMAIL_ALREADY_SENT" });
+        expect(await worker.storedRequest()).toMatchObject({
+          state: "sent",
+          messageId: worker.received[0]!.messageId,
+        });
+        expect(await recordedLetters(worker)).toHaveLength(1);
+        expect(worker.received).toHaveLength(1);
+      }, 20_000);
+
+      it("Spec 033 AC-4: nothing is looked up without a mailbox", async () => {
+        const worker = await sendWithoutAnswer({ hasMailbox: false });
+        expect((await worker.preview()).sendWarning).toContain("may have been sent");
+        await worker.beforeMcpReplyCheck();
+        expect(worker.sentFolder.searches).toEqual([]);
+      });
+    });
 
     it("Spec 032 AC-6: a status change while a follow-up is being sent is kept", async () => {
       const worker = await setup({ request: openRequest });
