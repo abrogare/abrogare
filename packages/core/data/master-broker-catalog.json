@@ -40,7 +40,7 @@
       "status": "upcoming_2027"
     }
   ],
-  "lastModified": "2026-12-17",
+  "lastModified": "2026-12-29",
   "recordCount": 749,
   "entries": [
     {
@@ -5374,7 +5374,12 @@
         "renewalDate": "2026-12-31"
       },
       "tierAAdapterIds": [
-        "beenverified"
+        "bumper",
+        "neighborwho",
+        "numberguru",
+        "ownerly",
+        "peoplelooker",
+        "peoplesmart"
       ],
       "priorityTier": "critical",
       "parentFamilyId": "beenverified",
@@ -5386,7 +5391,7 @@
         "cascade_hub"
       ],
       "skipRecommendation": "tier_a_covered",
-      "skipReason": "Covered by live-search Tier A adapter(s): beenverified. Prefer the match-gated Tier A workflow."
+      "skipReason": "Covered by live-search Tier A adapter(s): bumper, neighborwho, numberguru, ownerly, peoplelooker, peoplesmart. Prefer the match-gated Tier A workflow."
     },
     {
       "id": "cppa-1298",
@@ -9502,7 +9507,7 @@
       "skipRecommendation": "none"
     },
     {
-      "id": "or-data-00022",
+      "id": "or-data-00021",
       "registries": [
         "or"
       ],
@@ -13528,18 +13533,20 @@
         "meanDays": 3,
         "medianDays": 3
       },
-      "tierAAdapterIds": [],
-      "priorityTier": "standard",
-      "tags": [
-        "geolocation",
-        "biometrics",
-        "id_verification_risk"
+      "tierAAdapterIds": [
+        "spyfly"
       ],
-      "skipRecommendation": "asks_too_much",
-      "skipReason": "Discloses collecting biometrics; verification may demand sensitive documents."
+      "priorityTier": "critical",
+      "tags": [
+        "people_search",
+        "geolocation",
+        "biometrics"
+      ],
+      "skipRecommendation": "tier_a_covered",
+      "skipReason": "Covered by live-search Tier A adapter(s): spyfly. Prefer the match-gated Tier A workflow."
     },
     {
-      "id": "tx-20250100",
+      "id": "tx-20240044",
       "registries": [
         "tx"
       ],
@@ -16950,12 +16957,16 @@
         "startDate": "2025-02-26",
         "renewalDate": "2026-12-31"
       },
-      "tierAAdapterIds": [],
-      "priorityTier": "standard",
-      "tags": [
-        "multi_state"
+      "tierAAdapterIds": [
+        "familytreenow"
       ],
-      "skipRecommendation": "none"
+      "priorityTier": "critical",
+      "tags": [
+        "multi_state",
+        "people_search"
+      ],
+      "skipRecommendation": "tier_a_covered",
+      "skipReason": "Covered by live-search Tier A adapter(s): familytreenow. Prefer the match-gated Tier A workflow."
     },
     {
       "id": "cppa-1312",
@@ -18501,12 +18512,16 @@
         "startDate": "2025-02-26",
         "renewalDate": "2026-12-31"
       },
-      "tierAAdapterIds": [],
-      "priorityTier": "standard",
-      "tags": [
-        "multi_state"
+      "tierAAdapterIds": [
+        "truepeoplesearch"
       ],
-      "skipRecommendation": "none"
+      "priorityTier": "critical",
+      "tags": [
+        "multi_state",
+        "people_search"
+      ],
+      "skipRecommendation": "tier_a_covered",
+      "skipReason": "Covered by live-search Tier A adapter(s): truepeoplesearch. Prefer the match-gated Tier A workflow."
     },
     {
       "id": "cppa-1535",
@@ -22174,10 +22189,15 @@
         "meanDays": 3,
         "medianDays": 2
       },
-      "tierAAdapterIds": [],
-      "priorityTier": "standard",
-      "tags": [],
-      "skipRecommendation": "none"
+      "tierAAdapterIds": [
+        "mylife"
+      ],
+      "priorityTier": "critical",
+      "tags": [
+        "people_search"
+      ],
+      "skipRecommendation": "tier_a_covered",
+      "skipReason": "Covered by live-search Tier A adapter(s): mylife. Prefer the match-gated Tier A workflow."
     },
     {
       "id": "cppa-1243",
@@ -22567,7 +22587,13 @@
         "renewalDate": "2026-12-31"
       },
       "tierAAdapterIds": [
-        "intelius"
+        "addresses",
+        "intelius",
+        "peoplefinder",
+        "peoplelookup",
+        "publicrecords",
+        "ussearch",
+        "zabasearch"
       ],
       "priorityTier": "critical",
       "parentFamilyId": "peopleconnect",
@@ -22579,7 +22605,7 @@
         "cascade_hub"
       ],
       "skipRecommendation": "tier_a_covered",
-      "skipReason": "Covered by live-search Tier A adapter(s): intelius. Prefer the match-gated Tier A workflow."
+      "skipReason": "Covered by live-search Tier A adapter(s): addresses, intelius, peoplefinder, peoplelookup, publicrecords, ussearch, zabasearch. Prefer the match-gated Tier A workflow."
     },
     {
       "id": "cppa-1147",
@@ -28719,7 +28745,13 @@
       },
       "tierAAdapterIds": [
         "advancedbackgroundchecks",
+        "cyberbackgroundchecks",
+        "fastbackgroundcheck",
+        "fastpeoplesearch",
+        "peoplesearchnow",
         "searchpeoplefree",
+        "smartbackgroundchecks",
+        "usapeoplesearch",
         "usphonebook"
       ],
       "priorityTier": "critical",
@@ -28732,7 +28764,7 @@
         "cascade_hub"
       ],
       "skipRecommendation": "tier_a_covered",
-      "skipReason": "Covered by live-search Tier A adapter(s): advancedbackgroundchecks, searchpeoplefree, usphonebook. Prefer the match-gated Tier A workflow."
+      "skipReason": "Covered by live-search Tier A adapter(s): advancedbackgroundchecks, cyberbackgroundchecks, fastbackgroundcheck, fastpeoplesearch, peoplesearchnow, searchpeoplefree, smartbackgroundchecks, usapeoplesearch, usphonebook. Prefer the match-gated Tier A workflow."
     },
     {
       "id": "cppa-1872",
@@ -30952,12 +30984,16 @@
         "startDate": "2024-10-07",
         "renewalDate": "2026-12-31"
       },
-      "tierAAdapterIds": [],
-      "priorityTier": "high",
-      "tags": [
-        "multi_state"
+      "tierAAdapterIds": [
+        "nuwber"
       ],
-      "skipRecommendation": "none"
+      "priorityTier": "critical",
+      "tags": [
+        "multi_state",
+        "people_search"
+      ],
+      "skipRecommendation": "tier_a_covered",
+      "skipReason": "Covered by live-search Tier A adapter(s): nuwber. Prefer the match-gated Tier A workflow."
     },
     {
       "id": "tx-20260104",
@@ -32870,15 +32906,19 @@
         "meanDays": 0,
         "medianDays": 0
       },
-      "tierAAdapterIds": [],
+      "tierAAdapterIds": [
+        "peoplewhiz"
+      ],
       "priorityTier": "critical",
       "parentFamilyId": "beenverified",
       "parentFamilyName": "BeenVerified / The Control Group",
       "cascadeSubsidiaryCount": 2,
       "tags": [
+        "people_search",
         "cascade_hub"
       ],
-      "skipRecommendation": "none"
+      "skipRecommendation": "tier_a_covered",
+      "skipReason": "Covered by live-search Tier A adapter(s): peoplewhiz. Prefer the match-gated Tier A workflow."
     },
     {
       "id": "tx-20260190",
@@ -39590,6 +39630,8 @@
         "renewalDate": "2026-12-31"
       },
       "tierAAdapterIds": [
+        "anywho",
+        "freepeopledirectory",
         "spokeo",
         "thatsthem"
       ],
@@ -39605,7 +39647,7 @@
         "gov_ids"
       ],
       "skipRecommendation": "tier_a_covered",
-      "skipReason": "Covered by live-search Tier A adapter(s): spokeo, thatsthem. Prefer the match-gated Tier A workflow."
+      "skipReason": "Covered by live-search Tier A adapter(s): anywho, freepeopledirectory, spokeo, thatsthem. Prefer the match-gated Tier A workflow."
     },
     {
       "id": "cppa-1263",
