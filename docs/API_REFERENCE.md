@@ -106,7 +106,7 @@ Abrogare exposes a zero-PII MCP server over Streamable HTTP (`/mcp`, Bearer toke
 - `abrogare_get_progress_digest` — strictly zero-PII household removal progress metrics
 - `abrogare_get_audit_log` — opaque-person `.runs.jsonl` audit log entries
 - `abrogare_run_due_checks` — search-only (`dryRun: true`) due checks returning counts and score bands only
-- `abrogare_sync_email_replies` — read-only IMAPS reply sync returning non-PII state transitions
+- `abrogare_sync_email_replies` — read-only IMAPS reply sync returning non-PII state transitions. Over HTTP, it first looks in the Sent folder for letters without a clear answer and records the ones it finds as sent
 - `abrogare_configure_email_transport` *(opt-in only via `ABROGARE_MCP_ALLOW_SETUP=1`)* — writes validated SMTP/IMAP settings with strictly reference-only password binding (`env` or `bws` UUID)
 
 See [`docs/MCP.md`](./MCP.md) and [`docs/EMAIL_SETUP.md`](./EMAIL_SETUP.md) for setup and client configuration examples.

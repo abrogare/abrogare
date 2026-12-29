@@ -1,7 +1,7 @@
 ---
 id: "033"
 title: "Save sent letters in the mailbox"
-status: approved # draft | approved | implemented | superseded
+status: implemented # draft | approved | implemented | superseded
 lane: full
 created: "2026-12-28"
 updated: "2026-12-28"
@@ -33,11 +33,11 @@ pr: ""
 
 ## Invariants Checked
 
-- [ ] Privacy-minimization gate and fail-closed defaults preserved. The mailbox
+- [x] Privacy-minimization gate and fail-closed defaults preserved. The mailbox
       can prove that a letter was sent, never that it was not.
-- [ ] Zero real PII or secrets in repo, logs, error URLs, or CLI argv. The queued
+- [x] Zero real PII or secrets in repo, logs, error URLs, or CLI argv. The queued
       copy is encrypted, and is deleted once it is in Sent.
-- [ ] Layering and auth/TLS/Origin boundaries preserved
+- [x] Layering and auth/TLS/Origin boundaries preserved
 
 ## Acceptance Criteria
 
@@ -77,13 +77,18 @@ pr: ""
 - **Same Message-ID:** servers also find headers that only contain the ID, so the
   header of each result is read and compared exactly.
 - **Vault locked or server stopped during a lookup:** the lookup ends at once, and a
-  late result changes nothing.
+  late result changes nothing. If the letter was already found and is being saved, that
+  save may still finish. Scheduled checks that the user lets run after an idle lock
+  keep looking.
 - **Found letter:** the send is marked as accepted before the letter is saved, so
   nothing can replace or dismiss it meanwhile. If the save fails, a later check
   saves it without another lookup.
 - **Job behind a found letter:** if it had given up, it runs once more to plan the
   next check, and sends nothing. A job for one listing never sends a letter about
   another one.
+- **MCP over stdio:** its reply check does not look in Sent. The web server does that.
+- **Mailbox changed before the copy is saved:** the copy goes to the mailbox that is set
+  up by then, which is accepted.
 - **Marked as sent by the user:** the copy of that letter is uploaded too.
 - **No IMAP:** letters are sent as before, without a copy or a lookup.
 - **Message-ID changed by the provider:** the letter is not found, so the user
