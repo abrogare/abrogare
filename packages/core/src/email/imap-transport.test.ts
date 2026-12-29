@@ -106,6 +106,8 @@ function startMockImapsServer(
 interface SentMailbox {
   /** LIST answers without the `* LIST ` in front. */
   folders?: string[];
+  /** Like `folders`, for a server that marks the Sent folder only if it is asked to. */
+  foldersOnRequest?: string[];
   /** Messages that are already in the Sent folder. */
   stored?: string[];
   append?: "refused" | "refused after upload" | "accepted without upload" | "lost before saving" | "lost after saving";
@@ -149,8 +151,12 @@ async function startSentMailbox(mailbox: SentMailbox = {}) {
         }
         upload = { tag, size: Number(size) };
         sock.write("+ Ready for the message\r\n");
-      } else if (command.startsWith("LIST ")) {
-        const folders = mailbox.folders ?? [String.raw`(\HasNoChildren \Sent) "/" "Sent"`];
+      } else if (command === "CAPABILITY") {
+        const canMark = mailbox.foldersOnRequest ? " SPECIAL-USE" : "";
+        sock.write([`* CAPABILITY IMAP4rev1 CREATE-SPECIAL-USE${canMark}`, `${tag} OK Done`, ""].join("\r\n"));
+      } else if (command === 'LIST "" "*"' || (mailbox.foldersOnRequest && command === 'LIST "" "*" RETURN (SPECIAL-USE)')) {
+        const folders = (command.endsWith(")") ? mailbox.foldersOnRequest : mailbox.folders) ??
+          [String.raw`(\HasNoChildren \Sent) "/" "Sent"`];
         sock.write([...folders.map((folder) => `* LIST ${folder}`), `${tag} OK Done`, ""].join("\r\n"));
       } else if (command.startsWith("SEARCH HEADER Message-ID ")) {
         const id = /"(.*)"$/.exec(command)?.[1] ?? "";
@@ -251,6 +257,16 @@ describe("sent letters in the mailbox", () => {
     expect(stored).toHaveLength(1);
     expect(appends(commands)[0]).toContain(`APPEND "${expected.replaceAll('"', String.raw`\"`)}" `);
     await expect(testImapConnection(config)).resolves.toMatchObject({ ok: true, sentFolder: expected });
+  });
+
+  it("Spec 033 AC-1: asks for the mark if the server gives it only on request", async () => {
+    const { config, commands } = await startSentMailbox({
+      folders: [`() "/" "Gesendet"`, `() "/" "Sent"`],
+      foldersOnRequest: [String.raw`(\Sent) "/" "Gesendet"`, `() "/" "Sent"`],
+    });
+    await saveSentCopy(config, letter);
+    expect(appends(commands)).toEqual([expect.stringMatching(/^APPEND "Gesendet" /)]);
+    await expect(testImapConnection(config)).resolves.toMatchObject({ ok: true, sentFolder: "Gesendet" });
   });
 
   it.each([
@@ -379,7 +395,7 @@ describe("sent letters in the mailbox", () => {
     await saveSentCopy(config, letter);
     await saveSentCopy(config, letter);
 
-    const changes = commands.filter((command) => !/^(LOGIN|LIST|EXAMINE|SEARCH|LOGOUT)\b|^FETCH [\d,]+ \(BODY\.PEEK\[/.test(command));
+    const changes = commands.filter((command) => !/^(LOGIN|CAPABILITY|LIST|EXAMINE|SEARCH|LOGOUT)\b|^FETCH [\d,]+ \(BODY\.PEEK\[/.test(command));
     expect(changes).toEqual([expect.stringMatching(/^APPEND "Sent" /)]);
   });
 

@@ -593,7 +593,10 @@ export function chooseSentFolder(raw: Buffer): string | undefined {
 }
 
 async function findSentFolder(session: ImapSession): Promise<string | undefined> {
-  return chooseSentFolder((await session.command('LIST "" "*"', "LIST")).raw);
+  const capabilities = (await session.command("CAPABILITY", "CAPABILITY")).raw.toString("latin1");
+  // Some servers mark the Sent folder only if they are asked to (RFC 6154).
+  const options = /^\* CAPABILITY\b.* SPECIAL-USE(?: |$)/im.test(capabilities) ? " RETURN (SPECIAL-USE)" : "";
+  return chooseSentFolder((await session.command(`LIST "" "*"${options}`, "LIST")).raw);
 }
 
 /** Opens the Sent folder read-only and runs `visit`. Ends the connection at once if `signal` aborts. */

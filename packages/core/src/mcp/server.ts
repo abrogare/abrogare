@@ -973,7 +973,8 @@ export function createAbrogareMcpServer(deps: AbrogareMcpDeps): McpServer {
       for (const person of household.people) {
         const opaque = personMap.get(person.id);
         if (!opaque) continue;
-        if (personKey && opaque.personKey !== personKey) continue;
+        // The keys are numbered again if a member was removed during the search above.
+        if (personKey && person.id !== personId) continue;
 
         for (const [entryBrokerId, history] of Object.entries(person.brokerRunHistory)) {
           if (brokerId && entryBrokerId !== brokerId) continue;

@@ -383,7 +383,8 @@ headers, and CIS/DISA STIG container hardening.
   and is deleted once the copy is saved. The Sent folder is also searched for a letter
   that got no clear answer: before a preview, before a job sends, and before each reply
   check. A found letter becomes `accepted` before it is saved, so nothing can replace it
-  meanwhile. Locking the vault ends a search. A letter that is not found proves nothing,
+  meanwhile. Locking the vault ends a search, except in scheduled checks that the user
+  lets run after an idle lock. A letter that is not found proves nothing,
   because not every provider saves one, so nothing is sent and the user decides. The job
   behind such a letter is tried again only to repeat the search, and once more after the
   letter is found, to plan the next check.

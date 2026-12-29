@@ -62,7 +62,8 @@ pr: ""
 - **Timing:** the job waits 1 minute, so that a provider that saves its own copy
   can do so first. A later provider copy gives two copies, which is accepted.
 - **Sent folder:** the one that the server marks as `\Sent`, otherwise one named
-  `Sent`. If none or several match, or the server's folder list has a line that
+  `Sent`. A server that can mark folders on request is asked to. If none or several
+  match, or the server's folder list has a line that
   cannot be read, nothing is uploaded and the job fails as `NO_SENT_FOLDER`. The
   connection test shows the folder without writing to it.
 - **Vault locked during an upload:** the connection is closed at once, and the job
