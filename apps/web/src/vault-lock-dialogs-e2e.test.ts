@@ -1266,6 +1266,8 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
       }
     });
     await page.waitForSelector('#settings-form[data-loaded="true"]', { state: "attached" });
+    // A queue answer that arrives later would replace the canary.
+    await page.waitForSelector("#engine-queue-list > *", { state: "attached" });
     await page.waitForLoadState("networkidle");
     return page.evaluate((canary) => {
       const dialogs = [...document.querySelectorAll<HTMLElement>(".modal-backdrop")];
