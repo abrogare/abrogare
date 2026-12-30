@@ -26,6 +26,6 @@
     "playwright": "1.66.1"
   },
   "devDependencies": {
-    "@modelcontextprotocol/client": "^2.5.0"
+    "@modelcontextprotocol/client": "^2.6.0"
   }
 }
