@@ -22,7 +22,7 @@
   "dependencies": {
     "@hono/node-server": "^2.1.13",
     "@abrogare/core": "*",
-    "hono": "^5.0.3",
+    "hono": "^5.0.5",
     "playwright": "1.66.1"
   },
   "devDependencies": {
