@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { chromium, type Browser, type BrowserContext, type Page, type Route } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { LocalEncryptedFileStore, findPlaywrightChromiumExecutable, type PeopleStore } from "@abrogare/core";
+import { MemoryPeopleStore } from "@abrogare/core/dist/people/testing.js";
 import { start } from "./server.js";
 import { generateSelfSignedCertificate } from "./tls.js";
 
@@ -349,12 +350,8 @@ describe("Spec 031: PII dialogs close and clear when the vault locks", () => {
   it("Spec 031 AC-2, AC-3, AC-6: a Bitwarden vault unlocks, clears itself when idle, and unlocks again", async () => {
     process.env.BWS_ACCESS_TOKEN = "token-value";
     process.env.ABROGARE_BWS_SECRET_ID = "synthetic-secret-id";
-    const household = await new LocalEncryptedFileStore(join(tempDir, "household.enc.json"), PASS).load();
-    const baseUrl = await serve(4_000, () => ({
-      name: "synthetic-bws",
-      load: async () => structuredClone(household),
-      save: async () => {},
-    }));
+    const store = new MemoryPeopleStore(await new LocalEncryptedFileStore(join(tempDir, "household.enc.json"), PASS).load());
+    const baseUrl = await serve(4_000, () => store);
     const page = await (await newContext()).newPage();
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));

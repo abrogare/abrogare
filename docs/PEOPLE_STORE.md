@@ -37,8 +37,10 @@ could leak one household's PII into another's — isolation is structural.
   existing `BitwardenSecretsPiiSource`. Bitwarden handles encryption at rest
   and backup; household JSON never touches this machine's disk.
 
-Both implement the same `PeopleStore` interface (`load()`/`save()`), so
-callers (CLI, future UI) are backend-agnostic.
+Both implement the same `PeopleStore` interface (`load()`/`update()`), so
+callers (CLI, web app, MCP) are backend-agnostic. `update()` reads, changes, and
+saves in one step. Do slow work such as a search or a sync before it, and put only
+the change inside, so it is made to the newest version of the household.
 
 ## Schema
 

@@ -90,6 +90,17 @@ export class LocalEncryptedFileStore implements PeopleStore {
     return HouseholdSchema.parse(decrypted);
   }
 
+  async update(
+    change: (household: Household) => Household | undefined,
+    options?: { signal?: AbortSignal },
+  ): Promise<Household> {
+    const household = await this.load();
+    const next = change(household);
+    if (!next) return household;
+    await this.save(next, options);
+    return next;
+  }
+
   async save(household: Household, options?: { signal?: AbortSignal }): Promise<void> {
     const assertNotAborted = () => {
       if (options?.signal?.aborted) {

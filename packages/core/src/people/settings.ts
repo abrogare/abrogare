@@ -468,8 +468,19 @@ export async function updateHouseholdSettings(
   store: PeopleStore,
   patch: HouseholdSettingsPatch,
 ): Promise<HouseholdSettings> {
-  const household = await store.load();
-  const next: HouseholdSettings = { ...(household.settings ?? {}) };
+  let settings!: HouseholdSettings;
+  await store.update((household) => {
+    settings = withSettingsPatch(household.settings, patch);
+    return { ...household, settings };
+  });
+  return settings;
+}
+
+function withSettingsPatch(
+  saved: HouseholdSettings | undefined,
+  patch: HouseholdSettingsPatch,
+): HouseholdSettings {
+  const next: HouseholdSettings = { ...(saved ?? {}) };
 
   if ("builtinSolverEnabled" in patch) {
     const val = patch.builtinSolverEnabled;
@@ -666,12 +677,7 @@ export async function updateHouseholdSettings(
     }
   }
 
-  const validated = HouseholdSettingsSchema.parse(next);
-  await store.save({
-    ...household,
-    settings: validated,
-  });
-  return validated;
+  return HouseholdSettingsSchema.parse(next);
 }
 
 function parsePositiveInt(raw: string | undefined, min: number, max: number): number | undefined {

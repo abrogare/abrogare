@@ -23,7 +23,7 @@ import { InstantCheckmateAdapter } from "./instantcheckmate.js";
 import { runRemoval } from "./engine.js";
 import { runScheduledChecks } from "../scheduling/run-scheduled.js";
 import type { PersonRecord } from "../people/types.js";
-import type { PeopleStore } from "../people/store.js";
+import { MemoryPeopleStore } from "../people/testing.js";
 import type { Page } from "playwright";
 
 function makeStubAdapter(brokerId: string, overrides: Partial<BrokerAdapter> = {}): BrokerAdapter {
@@ -351,14 +351,7 @@ describe("Engine & scheduler integration with BrokerThrottler", () => {
         },
       },
     };
-    const household = { people: [personA, personB], relationships: [] };
-    const store: PeopleStore = {
-      name: "fake",
-      load: vi.fn(async () => household),
-      save: vi.fn(async (h) => {
-        household.people = h.people;
-      }),
-    };
+    const store = new MemoryPeopleStore({ people: [personA, personB], relationships: [] });
 
     const rateLimitedAdapter = makeStubAdapter("infotracer", {
       search: vi.fn(async () => {
@@ -380,6 +373,6 @@ describe("Engine & scheduler integration with BrokerThrottler", () => {
     expect(rateLimitedAdapter.search).toHaveBeenCalledTimes(1);
     expect(summary.ranCount).toBe(2);
     // Person B's existing emailRequest metadata was preserved across the cooldown record
-    expect(household.people[1]!.brokerRunHistory.infotracer?.emailRequest).toEqual(emailRequest);
+    expect(store.household.people[1]!.brokerRunHistory.infotracer?.emailRequest).toEqual(emailRequest);
   });
 });

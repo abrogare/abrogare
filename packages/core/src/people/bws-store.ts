@@ -83,6 +83,18 @@ export class BitwardenSecretsPeopleStore implements PeopleStore {
     }
   }
 
+  async update(
+    change: (household: Household) => Household | undefined,
+    options?: { signal?: AbortSignal },
+  ): Promise<Household> {
+    const household = await this.load();
+    const next = change(household);
+    if (!next) return household;
+    if (options?.signal?.aborted) throw new Error("Vault save aborted before commit.");
+    await this.save(next);
+    return next;
+  }
+
   async save(household: Household): Promise<void> {
     this.requireToken();
     const validated = HouseholdSchema.parse(household);

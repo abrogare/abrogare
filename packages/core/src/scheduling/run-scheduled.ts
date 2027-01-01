@@ -42,7 +42,7 @@ export interface RunScheduledChecksOptions {
   now?: Date;
   /**
    * Optional run-log sink. When omitted, results are still applied to
-   * PersonRecord.brokerRunHistory and persisted via store.save(), but no
+   * PersonRecord.brokerRunHistory and persisted via store.update(), but no
    * JSONL audit entry is written — callers that want the debug/audit trail
    * (see logging/run-logger.ts) should pass one pointed at a per-household
    * log file.
@@ -196,30 +196,31 @@ export async function runScheduledChecks(
     if (signal?.aborted) return;
     const write = async () => {
       if (signal?.aborted) return;
-      const fresh = await store.load();
-      if (signal?.aborted) return;
-      if (!fresh.proofKey && proofKey) {
-        fresh.proofKey = proofKey;
-      }
-      const freshPerson = fresh.people.find((p) => p.id === personId);
-      if (!freshPerson) return;
-      const prevEntry = freshPerson.brokerRunHistory[brokerId];
-      const nextEntry = {
-        ...prevEntry,
-        lastRunAt,
-        lastStatus: fullResult ? resolveNextRunStatus(prevEntry?.lastStatus, fullResult) : lastStatus,
-        ...(verification ? { verification } : {}),
-      };
-      if (fullResult) {
-        const nextPendingMatches = resolveNextPendingMatches(prevEntry?.pendingMatches, fullResult);
-        if (nextPendingMatches) {
-          nextEntry.pendingMatches = nextPendingMatches;
-        } else {
-          delete nextEntry.pendingMatches;
+      await store.update((fresh) => {
+        if (signal?.aborted) return undefined;
+        if (!fresh.proofKey && proofKey) {
+          fresh.proofKey = proofKey;
         }
-      }
-      freshPerson.brokerRunHistory[brokerId] = nextEntry;
-      await store.save(fresh);
+        const freshPerson = fresh.people.find((p) => p.id === personId);
+        if (!freshPerson) return undefined;
+        const prevEntry = freshPerson.brokerRunHistory[brokerId];
+        const nextEntry = {
+          ...prevEntry,
+          lastRunAt,
+          lastStatus: fullResult ? resolveNextRunStatus(prevEntry?.lastStatus, fullResult) : lastStatus,
+          ...(verification ? { verification } : {}),
+        };
+        if (fullResult) {
+          const nextPendingMatches = resolveNextPendingMatches(prevEntry?.pendingMatches, fullResult);
+          if (nextPendingMatches) {
+            nextEntry.pendingMatches = nextPendingMatches;
+          } else {
+            delete nextEntry.pendingMatches;
+          }
+        }
+        freshPerson.brokerRunHistory[brokerId] = nextEntry;
+        return fresh;
+      });
     };
     if (serializeSave) {
       await serializeSave(write);

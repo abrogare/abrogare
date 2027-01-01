@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Page } from "playwright";
 import { BrokerThrottler, type BrokerAdapter } from "@abrogare/core";
+import { MemoryPeopleStore } from "@abrogare/core/dist/people/testing.js";
 import { buildServer } from "./server.js";
 
 const SYNTHETIC_PASS = ["web", "dash", "passphrase", "009"].join("-");
@@ -318,12 +319,7 @@ describe("Web Privacy Command Dashboard & Unattended Scheduler (Spec 009 AC-3, A
       hitRead = resolve;
     });
     let pauseNextLoad = false;
-    let committedSaves = 0;
-    let inMemoryHousehold: {
-      people: Array<Record<string, unknown>>;
-      relationships: Array<Record<string, unknown>>;
-      settings?: Record<string, unknown>;
-    } = {
+    const store = new MemoryPeopleStore({
       people: [
         {
           id: "44444444-4444-4444-8444-444444444444",
@@ -348,6 +344,15 @@ describe("Web Privacy Command Dashboard & Unattended Scheduler (Spec 009 AC-3, A
           includeBrokerIds: ["spokeo"],
         },
       },
+    });
+    const load = store.load.bind(store);
+    store.load = async () => {
+      if (pauseNextLoad) {
+        pauseNextLoad = false;
+        hitRead();
+        await readPaused;
+      }
+      return load();
     };
 
     const bwsTokenEnvKey = ["BWS", "ACCESS", "TOKEN"].join("_");
@@ -364,35 +369,22 @@ describe("Web Privacy Command Dashboard & Unattended Scheduler (Spec 009 AC-3, A
       hitBgSave = resolve;
     });
     let pauseNextBgSave = false;
+    const commit = store.commit.bind(store);
+    store.commit = async (next, options) => {
+      if (pauseNextBgSave) {
+        pauseNextBgSave = false;
+        hitBgSave();
+        await bgSavePaused;
+      }
+      await commit(next, options);
+    };
 
     const app = buildServer({
       now: () => fakeNowMs,
       sessionIdleTimeoutMs: 15 * 60_000,
       withBrowserPage: async (fn) => fn({} as Page),
       throttler: new BrokerThrottler({ minDelayMs: 0, jitterMs: 0 }),
-      createBwsStore: () => ({
-        name: "mock-bws",
-        async load() {
-          if (pauseNextLoad) {
-            pauseNextLoad = false;
-            hitRead();
-            await readPaused;
-          }
-          return structuredClone(inMemoryHousehold) as never;
-        },
-        async save(next: unknown, opts?: { signal?: AbortSignal }) {
-          if (pauseNextBgSave) {
-            pauseNextBgSave = false;
-            hitBgSave();
-            await bgSavePaused;
-          }
-          if (opts?.signal?.aborted) {
-            throw new Error("Vault save aborted before commit.");
-          }
-          committedSaves += 1;
-          inMemoryHousehold = structuredClone(next) as never;
-        },
-      }),
+      createBwsStore: () => store,
       getAdapter: (id) =>
         id === "spokeo"
           ? ({
@@ -441,7 +433,7 @@ describe("Web Privacy Command Dashboard & Unattended Scheduler (Spec 009 AC-3, A
       const statusAfterIdle = await (await app.request("/api/unlock/status")).json();
       expect(statusAfterIdle.locked).toBe(true);
 
-      const savesBefore = committedSaves;
+      const savesBefore = store.saved.length;
       pauseNextBgSave = true;
       const latestTimer = scheduledCallbacks[scheduledCallbacks.length - 1]!;
       latestTimer();
@@ -455,7 +447,7 @@ describe("Web Privacy Command Dashboard & Unattended Scheduler (Spec 009 AC-3, A
       expect(manualLock.status).toBe(200);
       releaseBgSave();
       await new Promise((r) => setTimeout(r, 50));
-      expect(committedSaves).toBe(savesBefore);
+      expect(store.saved).toHaveLength(savesBefore);
     } finally {
       cleanup?.();
       if (origBwsToken === undefined) delete process.env[bwsTokenEnvKey];

@@ -124,26 +124,24 @@ export async function addCustomBroker(
     throw new Error("Provide at least one contact method: website, privacy URL, or compliance email.");
   }
 
-  const household = await store.load();
-  const existing = household.customBrokers ?? [];
-  const existingIds = new Set(existing.map((b) => b.id));
-  const now = new Date().toISOString();
+  let record!: CustomBroker;
+  await store.update((household) => {
+    const existing = household.customBrokers ?? [];
+    const existingIds = new Set(existing.map((b) => b.id));
+    const now = new Date().toISOString();
 
-  const record: CustomBroker = {
-    id: buildCustomBrokerId(name, existingIds),
-    name,
-    ...(legalEntityName ? { legalEntityName } : {}),
-    ...(website ? { website } : {}),
-    ...(privacyUrl ? { privacyUrl } : {}),
-    ...(complianceEmail ? { complianceEmail } : {}),
-    ...(notes ? { notes } : {}),
-    createdAt: now,
-    updatedAt: now,
-  };
-
-  await store.save({
-    ...household,
-    customBrokers: [...existing, record],
+    record = {
+      id: buildCustomBrokerId(name, existingIds),
+      name,
+      ...(legalEntityName ? { legalEntityName } : {}),
+      ...(website ? { website } : {}),
+      ...(privacyUrl ? { privacyUrl } : {}),
+      ...(complianceEmail ? { complianceEmail } : {}),
+      ...(notes ? { notes } : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
+    return { ...household, customBrokers: [...existing, record] };
   });
   return record;
 }
@@ -153,13 +151,20 @@ export async function editCustomBroker(
   brokerId: string,
   patch: CustomBrokerPatch,
 ): Promise<CustomBroker> {
-  const household = await store.load();
-  const existing = household.customBrokers ?? [];
-  const current = existing.find((b) => b.id === brokerId);
-  if (!current) {
-    throw new Error(`Custom broker not found: ${brokerId}`);
-  }
+  let updated!: CustomBroker;
+  await store.update((household) => {
+    const existing = household.customBrokers ?? [];
+    const current = existing.find((b) => b.id === brokerId);
+    if (!current) {
+      throw new Error(`Custom broker not found: ${brokerId}`);
+    }
+    updated = withCustomBrokerPatch(current, patch);
+    return { ...household, customBrokers: existing.map((b) => (b.id === brokerId ? updated : b)) };
+  });
+  return updated;
+}
 
+function withCustomBrokerPatch(current: CustomBroker, patch: CustomBrokerPatch): CustomBroker {
   const nextName =
     patch.name !== undefined
       ? normalizeOptionalText(patch.name, 160, "Broker name")
@@ -193,7 +198,7 @@ export async function editCustomBroker(
     throw new Error("Provide at least one contact method: website, privacy URL, or compliance email.");
   }
 
-  const updated: CustomBroker = {
+  return {
     id: current.id,
     name: nextName,
     ...(nextLegalEntityName ? { legalEntityName: nextLegalEntityName } : {}),
@@ -204,27 +209,20 @@ export async function editCustomBroker(
     createdAt: current.createdAt,
     updatedAt: new Date().toISOString(),
   };
-
-  await store.save({
-    ...household,
-    customBrokers: existing.map((b) => (b.id === brokerId ? updated : b)),
-  });
-  return updated;
 }
 
 export async function deleteCustomBroker(store: PeopleStore, brokerId: string): Promise<boolean> {
-  const household = await store.load();
-  const existing = household.customBrokers ?? [];
-  const nextCustom = existing.filter((b) => b.id !== brokerId);
-  if (nextCustom.length === existing.length) return false;
+  let isDeleted = false;
+  await store.update((household) => {
+    const existing = household.customBrokers ?? [];
+    const nextCustom = existing.filter((b) => b.id !== brokerId);
+    if (nextCustom.length === existing.length) return undefined;
 
-  const nextExclusions = (household.excludedBrokers ?? []).filter((e) => e.brokerId !== brokerId);
-  await store.save({
-    ...household,
-    customBrokers: nextCustom,
-    excludedBrokers: nextExclusions,
+    isDeleted = true;
+    const nextExclusions = (household.excludedBrokers ?? []).filter((e) => e.brokerId !== brokerId);
+    return { ...household, customBrokers: nextCustom, excludedBrokers: nextExclusions };
   });
-  return true;
+  return isDeleted;
 }
 
 export async function listExcludedBrokers(store: PeopleStore): Promise<BrokerExclusion[]> {
@@ -243,22 +241,20 @@ export async function excludeBroker(
   }
   const normalizedReason = normalizeOptionalText(reason, 240, "Exclusion reason");
 
-  const household = await store.load();
-  if (!resolveBrokerTarget(trimmedId, household)) {
-    throw new Error(`Broker not found: ${trimmedId}`);
-  }
-
-  const existing = household.excludedBrokers ?? [];
   const record: BrokerExclusion = {
     brokerId: trimmedId,
     ...(normalizedReason ? { reason: normalizedReason } : {}),
     excludedAt: new Date().toISOString(),
   };
-  const nextExclusions = [...existing.filter((e) => e.brokerId !== trimmedId), record];
-
-  await store.save({
-    ...household,
-    excludedBrokers: nextExclusions,
+  await store.update((household) => {
+    if (!resolveBrokerTarget(trimmedId, household)) {
+      throw new Error(`Broker not found: ${trimmedId}`);
+    }
+    const existing = household.excludedBrokers ?? [];
+    return {
+      ...household,
+      excludedBrokers: [...existing.filter((e) => e.brokerId !== trimmedId), record],
+    };
   });
   return record;
 }
@@ -267,16 +263,16 @@ export async function restoreExcludedBroker(
   store: PeopleStore,
   brokerId: string,
 ): Promise<boolean> {
-  const household = await store.load();
-  const existing = household.excludedBrokers ?? [];
-  const nextExclusions = existing.filter((e) => e.brokerId !== brokerId);
-  if (nextExclusions.length === existing.length) return false;
+  let isRestored = false;
+  await store.update((household) => {
+    const existing = household.excludedBrokers ?? [];
+    const nextExclusions = existing.filter((e) => e.brokerId !== brokerId);
+    if (nextExclusions.length === existing.length) return undefined;
 
-  await store.save({
-    ...household,
-    excludedBrokers: nextExclusions,
+    isRestored = true;
+    return { ...household, excludedBrokers: nextExclusions };
   });
-  return true;
+  return isRestored;
 }
 
 export function isBrokerExcluded(
@@ -311,19 +307,18 @@ export async function importTierBCatalogFromCsv(
   options: ParseCppaRegistryCsvOptions = {},
 ): Promise<TierBCatalogSnapshot> {
   const snapshot = parseCppaRegistryCsv(csvText, options);
-  const household = await store.load();
-  await store.save({
-    ...household,
-    tierBCatalogOverride: snapshot,
-  });
+  await store.update((household) => ({ ...household, tierBCatalogOverride: snapshot }));
   return snapshot;
 }
 
 export async function resetTierBCatalogOverride(store: PeopleStore): Promise<boolean> {
-  const household = await store.load();
-  if (!household.tierBCatalogOverride) return false;
-  const updated: Household = { ...household };
-  delete updated.tierBCatalogOverride;
-  await store.save(updated);
-  return true;
+  let isReset = false;
+  await store.update((household) => {
+    if (!household.tierBCatalogOverride) return undefined;
+    isReset = true;
+    const updated: Household = { ...household };
+    delete updated.tierBCatalogOverride;
+    return updated;
+  });
+  return isReset;
 }

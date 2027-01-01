@@ -262,35 +262,36 @@ export async function runBrokersForPerson(
   if (ranCount > 0 && !signal?.aborted) {
     const persist = async () => {
       if (signal?.aborted) return;
-      // Reload the latest household right before saving and merge ONLY this run's
+      // Read the latest household right before saving and merge ONLY this run's
       // brokerRunHistory timestamps/statuses/pendingMatches so concurrent edits
       // made during a long browser run are never clobbered.
-      const fresh = await store.load();
-      if (!fresh.proofKey && household.proofKey) {
-        fresh.proofKey = household.proofKey;
-      }
-      const freshPerson = fresh.people.find((p) => p.id === personId);
-      if (!freshPerson) return;
-      for (const [brokerId, update] of historyUpdates.entries()) {
-        const prevEntry = freshPerson.brokerRunHistory[brokerId];
-        const nextPendingMatches = resolveNextPendingMatches(
-          prevEntry?.pendingMatches,
-          update.result,
-        );
-        const nextEntry = {
-          ...prevEntry,
-          lastRunAt: update.lastRunAt,
-          lastStatus: resolveNextRunStatus(prevEntry?.lastStatus, update.result),
-          ...(update.verification ? { verification: update.verification } : {}),
-        };
-        if (nextPendingMatches) {
-          nextEntry.pendingMatches = nextPendingMatches;
-        } else {
-          delete nextEntry.pendingMatches;
+      await store.update((fresh) => {
+        if (!fresh.proofKey && household.proofKey) {
+          fresh.proofKey = household.proofKey;
         }
-        freshPerson.brokerRunHistory[brokerId] = nextEntry;
-      }
-      await store.save(fresh);
+        const freshPerson = fresh.people.find((p) => p.id === personId);
+        if (!freshPerson) return undefined;
+        for (const [brokerId, update] of historyUpdates.entries()) {
+          const prevEntry = freshPerson.brokerRunHistory[brokerId];
+          const nextPendingMatches = resolveNextPendingMatches(
+            prevEntry?.pendingMatches,
+            update.result,
+          );
+          const nextEntry = {
+            ...prevEntry,
+            lastRunAt: update.lastRunAt,
+            lastStatus: resolveNextRunStatus(prevEntry?.lastStatus, update.result),
+            ...(update.verification ? { verification: update.verification } : {}),
+          };
+          if (nextPendingMatches) {
+            nextEntry.pendingMatches = nextPendingMatches;
+          } else {
+            delete nextEntry.pendingMatches;
+          }
+          freshPerson.brokerRunHistory[brokerId] = nextEntry;
+        }
+        return fresh;
+      });
     };
     if (serializeSave) {
       await serializeSave(persist);

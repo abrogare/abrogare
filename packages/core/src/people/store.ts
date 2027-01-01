@@ -12,5 +12,14 @@ import type { Household } from "./types.js";
 export interface PeopleStore {
   readonly name: string;
   load(): Promise<Household>;
-  save(household: Household, options?: { signal?: AbortSignal }): Promise<void>;
+  /**
+   * Reads, changes, and saves in one step. Returns the household as it is now.
+   *
+   * `change` is a plain function: it must not search, send, or write files. It
+   * returns the household to save, or undefined to save nothing.
+   */
+  update(
+    change: (household: Household) => Household | undefined,
+    options?: { signal?: AbortSignal },
+  ): Promise<Household>;
 }

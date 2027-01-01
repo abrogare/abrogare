@@ -119,4 +119,35 @@ describe("BitwardenSecretsPeopleStore", () => {
     ).rejects.toThrow();
     expect(mockExecFile).not.toHaveBeenCalled();
   });
+
+  it("update() edits the secret once, and never when nothing changes, the change throws, or the signal is aborted", async () => {
+    process.env.BWS_ACCESS_TOKEN = "test-token";
+    const household = { people: [personA], relationships: [] };
+    mockExecFile.mockImplementation((_cmd, _args, cb) => {
+      cb(null, { stdout: JSON.stringify({ value: JSON.stringify(household) }), stderr: "" });
+    });
+    const edits = () => mockExecFile.mock.calls.filter(([, args]) => args[1] === "edit");
+    const store = new BitwardenSecretsPeopleStore(secretId);
+
+    expect((await store.update(() => undefined)).people).toEqual([personA]);
+    const failing = store.update(() => {
+      throw new Error("synthetic failure");
+    });
+    await expect(failing).rejects.toThrow("synthetic failure");
+    const controller = new AbortController();
+    const aborted = store.update(
+      (current) => {
+        controller.abort();
+        return current;
+      },
+      { signal: controller.signal },
+    );
+    await expect(aborted).rejects.toThrow(/aborted/);
+    expect(edits()).toEqual([]);
+
+    const renamed = { ...personA, firstName: "Zaphod" };
+    expect((await store.update((current) => ({ ...current, people: [renamed] }))).people).toEqual([renamed]);
+    expect(edits()).toHaveLength(1);
+    expect(JSON.parse(edits()[0]![1][4]).people).toEqual([renamed]);
+  });
 });

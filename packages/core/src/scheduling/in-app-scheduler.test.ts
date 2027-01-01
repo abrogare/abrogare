@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Page } from "playwright";
 import { LocalEncryptedFileStore } from "../people/local-file-store.js";
+import { MemoryPeopleStore } from "../people/testing.js";
 import type { BrokerAdapter } from "../brokers/types.js";
 import { BrokerThrottler } from "../brokers/throttler.js";
 import { InAppScheduler } from "./in-app-scheduler.js";
@@ -349,13 +350,10 @@ describe("InAppScheduler (Spec 006 AC-4, AC-5)", () => {
     await seed();
 
     // 1. Raw exception containing synthetic PII/secret NEVER leaks into SchedulerTickSummary.error
-    const failingStore = {
-      name: "failing-bws-sim",
-      load: vi.fn().mockRejectedValue(
-        new Error('Command failed: bws secret edit --value {"firstName":"Aurelia","password":"super-secret-mail-pw"}'),
-      ),
-      save: vi.fn(),
-    };
+    const failingStore = new MemoryPeopleStore();
+    vi.spyOn(failingStore, "load").mockRejectedValue(
+      new Error('Command failed: bws secret edit --value {"firstName":"Aurelia","password":"super-secret-mail-pw"}'),
+    );
     const errScheduler = new InAppScheduler({
       getContext: () => ({ store: failingStore, logPath: `${storePath}.runs.jsonl` }),
       isRunBusy: () => false,

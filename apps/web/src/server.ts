@@ -149,6 +149,7 @@ import {
   MAX_PROOF_ARTIFACT_BYTES,
   type ProofArtifactMime,
   listBrokerAdapters,
+  mergeHouseholds,
   buildOnboardingPlan,
   exportEncryptedVaultBackup,
   importEncryptedVaultBackup,
@@ -810,17 +811,17 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       if (!hadKey) {
         const saveKey = async () => {
           if (serverDisposed || gen !== unlockGeneration) return;
-          const fresh = await ctx.store.load();
-          if (serverDisposed || gen !== unlockGeneration) return;
-          if (!fresh.engineDbKey) {
-            fresh.engineDbKey = loaded.engineDbKey;
-            await ctx.store.save(fresh);
-          } else {
+          await ctx.store.update((fresh) => {
+            if (serverDisposed || gen !== unlockGeneration) return undefined;
+            if (!fresh.engineDbKey) {
+              return { ...fresh, engineDbKey: loaded.engineDbKey };
+            }
             // Another process persisted an engineDbKey first — adopt it instead of using our local random key!
             loaded.engineDbKey = fresh.engineDbKey;
             key.fill(0);
             key = ensureHouseholdEngineDbKey(loaded);
-          }
+            return undefined;
+          });
         };
         if (insideStoreWriteLock) {
           await saveKey();
@@ -1541,10 +1542,17 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           assertActive();
           return household;
         },
-        async save(household) {
+        async update(change, options) {
           assertActive();
-          await inner.save(household, bgSignal ? { signal: bgSignal } : undefined);
+          const household = await inner.update(
+            (current) => {
+              assertActive();
+              return change(current);
+            },
+            bgSignal ? { ...options, signal: bgSignal } : options,
+          );
           assertActive();
+          return household;
         },
       };
     };
@@ -1708,9 +1716,13 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         assertActive();
         return household;
       },
-      async save(household) {
+      async update(change, options) {
         assertActive();
-        await inner.save(household);
+        return inner.update((household) => {
+          // The vault may have been locked while it was being read.
+          assertActive();
+          return change(household);
+        }, options);
       },
     };
   }
@@ -2070,13 +2082,15 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       if (gen !== unlockGeneration || !isSessionUnlocked()) {
         return c.json({ error: "Household store is locked or not configured." }, 423);
       }
-      const household = await ctx.store.load();
-      const entry = setPrivacyShieldModuleStatus(household, moduleId, {
-        completed: body.completed === true,
-        notes: typeof body.notes === "string" ? body.notes : undefined,
-        now: new Date(now()),
+      let entry!: ReturnType<typeof setPrivacyShieldModuleStatus>;
+      const household = await ctx.store.update((current) => {
+        entry = setPrivacyShieldModuleStatus(current, moduleId, {
+          completed: body.completed === true,
+          notes: typeof body.notes === "string" ? body.notes : undefined,
+          now: new Date(now()),
+        });
+        return current;
       });
-      await ctx.store.save(household);
       return c.json({
         moduleId,
         completed: body.completed === true,
@@ -2144,8 +2158,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       const backup = await exportEncryptedVaultBackup(household, body.passphrase!, {
         now: exportedAtDate,
       });
-      household.lastBackupAt = backup.exportedAt;
-      await ctx.store.save(household);
+      await ctx.store.update((current) => ({ ...current, lastBackupAt: backup.exportedAt }));
 
       const dateSlug = backup.exportedAt.slice(0, 10);
       c.header("Content-Type", "application/json; charset=utf-8");
@@ -2206,7 +2219,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       if (gen !== unlockGeneration || !isSessionUnlocked()) {
         return c.json({ error: "Household store is locked or not configured." }, 423);
       }
-      await ctx.store.save(restored.household);
+      await ctx.store.update(() => restored.household);
       return c.json({
         dryRun: false,
         restored: true,
@@ -2747,18 +2760,21 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           );
         }
 
-        const nextHousehold = result.mergedHousehold ?? household;
-        await ctx.store.save({
-          ...nextHousehold,
-          settings: {
-            ...(nextHousehold.settings ?? {}),
-            sync: {
-              ...(nextHousehold.settings?.sync ?? {}),
-              deviceId,
-              lastSyncedRevision: result.revision,
-              lastSyncedAt: result.updatedAt,
+        const { mergedHousehold } = result;
+        await ctx.store.update((current) => {
+          const next = mergedHousehold ? mergeHouseholds(current, mergedHousehold) : current;
+          return {
+            ...next,
+            settings: {
+              ...(next.settings ?? {}),
+              sync: {
+                ...(next.settings?.sync ?? {}),
+                deviceId,
+                lastSyncedRevision: result.revision,
+                lastSyncedAt: result.updatedAt,
+              },
             },
-          },
+          };
         });
 
         return c.json({
@@ -2766,7 +2782,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           revision: result.revision,
           remoteRevision: result.remoteRevision,
           updatedAt: result.updatedAt,
-          peopleCount: nextHousehold.people.length,
+          peopleCount: (mergedHousehold ?? household).people.length,
         });
       } catch (err) {
         return c.json({ error: sanitizeErrorText(err instanceof Error ? err.message : String(err)) }, 400);
@@ -2800,10 +2816,8 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         const deviceId = syncCfg?.deviceId?.trim() || randomUUID();
         const engine = new SyncEngine(transport, { deviceId });
 
-        const result = await engine.pull({
-          passphrase,
-          localHousehold,
-        });
+        // Fetches only the remote copy. It is merged below, into the vault as it is by then.
+        const result = await engine.pull({ passphrase });
 
         if (result.status === "empty" || !result.household) {
           return c.json({
@@ -2814,24 +2828,28 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           });
         }
 
-        await ctx.store.save({
-          ...result.household,
-          settings: {
-            ...(result.household.settings ?? {}),
-            sync: {
-              ...(localHousehold.settings?.sync ?? result.household.settings?.sync ?? {}),
-              deviceId,
-              lastSyncedRevision: result.remoteRevision,
-              lastSyncedAt: result.updatedAt ?? new Date(now()).toISOString(),
+        const remoteHousehold = result.household;
+        const saved = await ctx.store.update((current) => {
+          const merged = mergeHouseholds(current, remoteHousehold);
+          return {
+            ...merged,
+            settings: {
+              ...(merged.settings ?? {}),
+              sync: {
+                ...(current.settings?.sync ?? remoteHousehold.settings?.sync ?? {}),
+                deviceId,
+                lastSyncedRevision: result.remoteRevision,
+                lastSyncedAt: result.updatedAt ?? new Date(now()).toISOString(),
+              },
             },
-          },
+          };
         });
 
         return c.json({
-          status: result.status,
+          status: "merged",
           remoteRevision: result.remoteRevision,
           updatedAt: result.updatedAt,
-          peopleCount: result.peopleCount,
+          peopleCount: saved.people.length,
         });
       } catch (err) {
         return c.json({ error: sanitizeErrorText(err instanceof Error ? err.message : String(err)) }, 400);
@@ -3818,18 +3836,20 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       if (gen !== unlockGeneration || !isSessionUnlocked()) {
         return c.json({ error: "Household store is locked or not configured." }, 423);
       }
-      const household = await ctx.store.load();
-      const person = household.people.find((entry) => entry.id === personId);
-      if (!person) return c.json({ error: "Person not found" }, 404);
+      let result!: ReturnType<typeof applyCascadeSuppression>;
+      const household = await ctx.store.update((current) => {
+        const person = current.people.find((entry) => entry.id === personId);
+        if (!person) return undefined;
 
-      const result = applyCascadeSuppression(household, person, brokerId, {
-        adapters: listBrokerAdapters(),
-        now: new Date(now()),
-        dryRun,
+        result = applyCascadeSuppression(current, person, brokerId, {
+          adapters: listBrokerAdapters(),
+          now: new Date(now()),
+          dryRun,
+        });
+        return !dryRun && result.updatedBrokerIds.length > 0 ? current : undefined;
       });
-
-      if (!dryRun && result.updatedBrokerIds.length > 0) {
-        await ctx.store.save(household);
+      if (!household.people.some((entry) => entry.id === personId)) {
+        return c.json({ error: "Person not found" }, 404);
       }
 
       return c.json({
@@ -4072,16 +4092,21 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     }
 
     return withStoreWriteLock(async () => {
-      const household = await ctx.store.load();
       if (gen !== unlockGeneration || !isSessionUnlocked()) {
         return c.json({ error: "Household store is locked or not configured." }, 423);
       }
-      const person = household.people.find((entry) => entry.id === personId);
-      if (!person) return c.json({ error: "Person not found." }, 404);
-
-      const hadKey = Boolean(household.proofKey);
+      // The key is saved before the file it encrypts, so the file can always be opened.
+      const household = await ctx.store.update((current) => {
+        if (!current.people.some((entry) => entry.id === personId)) return undefined;
+        const savedKey = current.proofKey;
+        ensureHouseholdProofKey(current);
+        return current.proofKey === savedKey ? undefined : current;
+      });
+      if (!household.people.some((entry) => entry.id === personId)) {
+        return c.json({ error: "Person not found." }, 404);
+      }
       const key = ensureHouseholdProofKey(household);
-      let metadata;
+      let metadata: Awaited<ReturnType<typeof ctx.proofStore.saveProof>>;
       try {
         metadata = await ctx.proofStore.saveProof({
           personId,
@@ -4096,16 +4121,12 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         return c.json({ error: err instanceof Error ? err.message : "Failed to save proof." }, 400);
       }
 
-      const historyEntry = person.brokerRunHistory[brokerId];
-      if (!hadKey || historyEntry?.verification) {
-        if (historyEntry?.verification) {
-          historyEntry.verification = {
-            ...historyEntry.verification,
-            proofSha256: metadata.sha256,
-          };
-        }
-        await ctx.store.save(household);
-      }
+      await ctx.store.update((current) => {
+        const historyEntry = current.people.find((entry) => entry.id === personId)?.brokerRunHistory[brokerId];
+        if (!historyEntry?.verification) return undefined;
+        historyEntry.verification = { ...historyEntry.verification, proofSha256: metadata.sha256 };
+        return current;
+      });
       return c.json({ metadata }, 201);
     });
   });
