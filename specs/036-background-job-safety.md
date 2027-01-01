@@ -1,0 +1,61 @@
+---
+id: "036"
+title: "Background jobs follow the same rules as manual runs"
+status: approved
+lane: full
+created: "2026-12-30"
+updated: "2026-12-30"
+pr: ""
+---
+
+# Spec 036: Background jobs follow the same rules as manual runs
+
+## Problem & Outcome
+
+- **Problem:** Background jobs treat a failed search as proof of removal, ignore the name-only setting, and contact excluded brokers.
+- **Outcome:** Background jobs follow the same rules as manual and scheduled runs.
+
+## Non-Goals
+
+- Changing how searches are scored, or how letters are approved.
+
+## Invariants Checked
+
+- [x] Privacy-minimization gate
+- [x] Zero real PII or secrets in repo, logs, error URLs, or CLI argv
+- [x] Layering preserved (`apps/*` depend only on `packages/core`)
+- [x] Anti-bot vs. paywall-bypass policy preserved
+- [x] Auth, TLS, Origin, CSP, and vault-only secret boundaries preserved
+
+## Acceptance Criteria
+
+- **AC-1:** IF a search finds no match and was blocked, failed, or only partly finished, THEN THE SYSTEM SHALL NOT treat the listing as gone.
+- **AC-2:** WHEN a background search is inconclusive, THE SYSTEM SHALL fail the job with `SEARCH_INCONCLUSIVE`, allow a retry, and keep the broker's stage.
+- **AC-3:** Background searches and web opt-outs SHALL follow the name-only and paywall settings. WHILE name-only search is on, they SHALL NOT use the person's address.
+- **AC-4:** IF a broker is excluded when its job runs, THEN THE SYSTEM SHALL fail the job with `BROKER_EXCLUDED` and SHALL NOT contact the broker.
+- **AC-5:** WHEN the follow-up sweep runs, THE SYSTEM SHALL skip excluded brokers.
+
+## Boundaries & Failure Modes
+
+- **Pre-conditions:** The vault is unlocked.
+- **Post-conditions:** A job that fails for these reasons changes no listing or stage.
+- **Failure / undefined cases:** A broker that is excluded after its letter was handed to the mail server cannot be stopped.
+
+## Open Questions
+
+None.
+
+## Plan (Bounded Blast Radius)
+
+- **Files to touch:** `brokers/search-outcome.ts`, `brokers/engine.ts`, `verification/removal-verifier.ts`, `engine-db/worker-browser.ts`, `engine-db/pipeline.ts`, and `apps/web/src/server.ts`.
+- **Ordered TDD slices:** AC-1, then AC-2 and AC-3, then AC-4 and AC-5.
+
+## Verification
+
+| Criterion | Test File | Independent / Live Oracle |
+| --- | --- | --- |
+| AC-1 | `packages/core/src/brokers/search-outcome.test.ts` | Blocked, failed, and partial results |
+| AC-2 | `packages/core/src/engine-db/worker-browser.test.ts` | Encrypted temp store and a failing broker |
+| AC-3 | `packages/core/src/engine-db/worker-browser.test.ts` | The exact profile the broker receives |
+| AC-4 | `packages/core/src/engine-db/pipeline.test.ts` | Real SQLite queue |
+| AC-5 | `packages/core/src/engine-db/pipeline.test.ts` | Real SQLite queue |
