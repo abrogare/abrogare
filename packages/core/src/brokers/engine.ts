@@ -410,9 +410,7 @@ export async function runRemoval(
         if (throttler && willMakeNetworkCall) {
           throttler.recordOutcome(adapter, err);
         }
-        if (err instanceof SearchBlockedError) {
-          secondarySearchBlockedCode = err.code;
-        }
+        secondarySearchBlockedCode = err instanceof SearchBlockedError ? err.code : "SEARCH_FAILED";
         // Fail-stop remaining secondary queries; preserve already-collected primary matches.
         break;
       }

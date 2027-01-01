@@ -3,6 +3,7 @@ import type {
   BrokerVerificationRecord,
   BrokerVerificationState,
 } from "../people/types.js";
+import { isInconclusiveSearch } from "../brokers/search-outcome.js";
 import type { RemovalResult } from "../brokers/types.js";
 
 export interface BrokerRunHistorySnapshot {
@@ -88,8 +89,8 @@ export function evaluateRemovalVerification(
   const previousState = prevVerification?.state ?? null;
   const nowIso = result.timestamp;
 
-  // Fail closed: failed searches NEVER prove removal or reappearance.
-  if (result.status === "failed") {
+  // Fail closed: failed or partly blocked searches NEVER prove removal or reappearance.
+  if (result.status === "failed" || (result.status === "no_match_found" && isInconclusiveSearch(result))) {
     return {
       changed: false,
       previousState,
