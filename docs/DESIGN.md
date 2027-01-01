@@ -614,3 +614,9 @@ When a real architectural decision is made (not just a bug fix), add it to
 is narrow/one-off rather than structural, a lighter-weight ADR entry (see
 `docs/adr/`, to be created if this pattern proves useful) may fit better than
 expanding this file indefinitely.
+
+## Rules for every search
+
+- A blocked, failed, or partly blocked search never proves that a listing is gone (`isInconclusiveSearch()`).
+- Background jobs follow the same name-only setting as manual runs (`createWorkerBrowserActions()`).
+- Every job that contacts a broker checks the exclusion list when it runs, not only when it is queued.

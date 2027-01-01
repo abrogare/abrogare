@@ -1,7 +1,7 @@
 ---
 id: "036"
 title: "Background jobs follow the same rules as manual runs"
-status: approved
+status: implemented
 lane: full
 created: "2026-12-30"
 updated: "2026-12-30"
