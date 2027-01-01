@@ -162,10 +162,10 @@ import {
   getBrokerAdapter,
   buildPipelinePlanForPerson,
   createAutonomousJobHandlers,
+  createWorkerBrowserActions,
   evaluateSlaAndVerificationJobs,
   selectRemovalChannel,
   validateBrokerConfirmationUrl,
-  runRemoval,
   runBrokersForPerson,
   JsonlRunLogger,
   runLogPathFor,
@@ -1121,44 +1121,14 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             emailAvailable: mailRuntime.smtpConfigured,
           };
         },
-        executeSearch: async (person, _household, adapter, signal) => {
-          const logger = new JsonlRunLogger(ctx.logPath);
-          let harvested: NonNullable<BrokerRunResult["scoredCandidates"]> = [];
-          await withBrowserPage(async (page) => {
-            await runBrokersForPerson({
-              store: ctx.store,
-              personId: person.id,
-              adapters: [adapter],
-              page,
-              dryRun: true,
-              dueOnly: false,
-              logger,
-              signal,
-              serializeSave: withStoreWriteLock,
-              throttler: brokerThrottler,
-              proofStore: ctx.proofStore,
-              captureProofScreenshots: true,
-              onProgress: (ev) => {
-                if (ev.phase === "completed" && ev.result) {
-                  harvested = ev.result.scoredCandidates ?? [];
-                }
-              },
-            });
-          });
-          return harvested.map((entry) => entry.candidate);
-        },
-        executeWebOptOut: async (person, household, adapter, _minimalProfile, candidate, signal) => {
-          const fullProfile = personToPiiProfile(person, household);
-          return await withBrowserPage((page) =>
-            runRemoval(adapter, page, fullProfile, {
-              dryRun: false,
-              candidateId: candidate.candidateId,
-              dismissedCandidates: person.dismissedCandidates,
-              throttler: brokerThrottler,
-              signal,
-            }),
-          );
-        },
+        ...createWorkerBrowserActions({
+          store: ctx.store,
+          logPath: ctx.logPath,
+          withBrowserPage,
+          proofStore: ctx.proofStore,
+          serializeSave: withStoreWriteLock,
+          throttler: brokerThrottler,
+        }),
         executeEmailOptOut: async (person, household, adapter, candidate, claimed, signal) => {
           const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
           if (!runtimeMail.smtpConfigured || !runtimeMail.fromAddress) {
