@@ -19,6 +19,7 @@ import {
   type MatchScoreResult,
 } from "./matching.js";
 import type { BrokerThrottler } from "./throttler.js";
+import { toUsStateCode } from "./us-states.js";
 import {
   buildMinimizedSearchProfile,
   buildObservedFormProfile,
@@ -366,7 +367,7 @@ export async function runRemoval(
         .slice(0, MAX_FORMER_NAME_SEARCHES)
     : [];
 
-  if (secondaryVariants.length > 0 && !signal?.aborted) {
+  if (secondaryVariants.length > 0) {
     const seenIds = new Set<string>(candidates.map((c) => c.candidateId));
     const seenUrls = new Set<string>(
       candidates
@@ -376,7 +377,10 @@ export async function runRemoval(
     const queriedFormerNames: string[] = [];
 
     for (const variant of secondaryVariants) {
-      if (signal?.aborted) break;
+      if (signal?.aborted) {
+        secondarySearchBlockedCode = "SEARCH_CANCELLED";
+        break;
+      }
       // Anti-enrichment (Spec 011 AC-5): secondary former/maiden-name queries
       // are strictly name-only — never pair a maiden name with current city/state.
       const variantMinimal: Partial<PiiProfile> = {
@@ -431,6 +435,18 @@ export async function runRemoval(
     }
   }
 
+  // Former names are always searched without an address. The evidence goes into the log, so it
+  // does not say which state was missed.
+  const coveredStates = adapter.statesSearchedWithoutAddress;
+  const searchedWithoutAddress = !searchFields.includes("addresses") || secondaryVariants.length > 0;
+  const homeState = toUsStateCode(fullProfile.addresses[0]?.state);
+  const missedSearches = {
+    ...(secondarySearchBlockedCode ? { secondarySearchBlocked: secondarySearchBlockedCode } : {}),
+    ...(coveredStates && searchedWithoutAddress && !(homeState && coveredStates.has(homeState))
+      ? { incompleteCoverage: true }
+      : {}),
+  };
+
   // Fall back to a paywall-bypass search ONLY if the caller has explicitly
   // opted in AND the free search found nothing AND the adapter actually
   // implements one. This never runs on the happy path — see
@@ -457,7 +473,7 @@ export async function runRemoval(
       timestamp,
       evidence: {
         candidatesReturned: 0,
-        ...(secondarySearchBlockedCode ? { secondarySearchBlocked: secondarySearchBlockedCode } : {}),
+        ...missedSearches,
       },
       scoredCandidates: [],
       requestDisclosure: activeRequestDisclosure,
@@ -494,7 +510,7 @@ export async function runRemoval(
       evidence: {
         candidatesReturned: candidates.length,
         ...(dismissedCount > 0 ? { dismissedCount } : {}),
-        ...(secondarySearchBlockedCode ? { secondarySearchBlocked: secondarySearchBlockedCode } : {}),
+        ...missedSearches,
         bestScore: Math.round((activeScored[0]?.score ?? 0) * 100) / 100,
         threshold: MATCH_CONFIDENCE_THRESHOLD,
         ...(candidateId && !selected
@@ -520,7 +536,7 @@ export async function runRemoval(
       evidence: {
         candidatesReturned: candidates.length,
         ...(dismissedCount > 0 ? { dismissedCount } : {}),
-        ...(secondarySearchBlockedCode ? { secondarySearchBlocked: secondarySearchBlockedCode } : {}),
+        ...missedSearches,
         bestScore: Math.round(selected.score * 100) / 100,
         threshold: MATCH_CONFIDENCE_THRESHOLD,
       },

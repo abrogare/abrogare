@@ -7,6 +7,7 @@ import type { BrokerAdapter } from "../brokers/types.js";
 import { runRemoval } from "../brokers/engine.js";
 import { BrokerThrottler, orderAdaptersForSpacing } from "../brokers/throttler.js";
 import { resolveNextPendingMatches } from "../brokers/pending-matches.js";
+import { resolveNextRunStatus } from "../brokers/search-outcome.js";
 import type { BrokerRunResult } from "../brokers/run-for-person.js";
 import { isDue } from "./scheduler.js";
 import { JsonlRunLogger } from "../logging/run-logger.js";
@@ -206,7 +207,7 @@ export async function runScheduledChecks(
       const nextEntry = {
         ...prevEntry,
         lastRunAt,
-        lastStatus,
+        lastStatus: fullResult ? resolveNextRunStatus(prevEntry?.lastStatus, fullResult) : lastStatus,
         ...(verification ? { verification } : {}),
       };
       if (fullResult) {

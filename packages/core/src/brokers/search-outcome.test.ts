@@ -1,9 +1,13 @@
 import type { Page } from "playwright";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setBuiltinSolverExecutorForTesting } from "../builtin-solver.js";
 import { evaluateRemovalVerification } from "../verification/removal-verifier.js";
+import { BeenVerifiedAdapter } from "./beenverified.js";
 import { runRemoval } from "./engine.js";
 import type { MatchScoreResult } from "./matching.js";
-import { isInconclusiveSearch } from "./search-outcome.js";
+import { resolveNextPendingMatches } from "./pending-matches.js";
+import { listBrokerAdapters } from "./registry.js";
+import { isInconclusiveSearch, resolveNextRunStatus } from "./search-outcome.js";
 import { SearchBlockedError, type BrokerAdapter, type RemovalResult } from "./types.js";
 
 const match = (score: number): MatchScoreResult => ({
@@ -22,6 +26,39 @@ const result = (overrides: Partial<RemovalResult>): RemovalResult => ({
 });
 
 const partial = { evidence: { secondarySearchBlocked: "CAPTCHA" } };
+
+const profile = {
+  firstName: "Jordan",
+  lastName: "Synthetic",
+  formerNames: ["Jordan Maiden"],
+  emails: [],
+  phones: [],
+  addresses: [],
+};
+
+const adapterWith = (search: NonNullable<BrokerAdapter["search"]>): BrokerAdapter => ({
+  brokerId: "examplebroker",
+  brokerName: "ExampleBroker",
+  method: "form",
+  searchUrl: "https://www.examplebroker.test/search",
+  optOutUrl: "https://www.examplebroker.test/optout",
+  requiredFields: ["firstName", "lastName"],
+  searchFields: ["firstName", "lastName"],
+  search,
+  optOut: vi.fn(),
+});
+
+const FAILED_PAGE = "<html><body>Something went wrong.</body></html>";
+
+/** A browser page that answers every address with the same status. */
+const pageWith = (status: number) =>
+  ({
+    goto: async () => ({ status: () => status }),
+    waitForTimeout: async () => undefined,
+    content: async () => FAILED_PAGE,
+    locator: () => ({ count: async () => 0 }),
+    url: () => "",
+  }) as unknown as Page;
 
 describe("Spec 036: when a search proves nothing", () => {
   it.each([
@@ -48,30 +85,90 @@ describe("Spec 036: when a search proves nothing", () => {
     ["is blocked", new SearchBlockedError("CAPTCHA", "The site asked for a CAPTCHA."), "CAPTCHA"],
     ["crashes", new Error("The page did not load."), "SEARCH_FAILED"],
   ])("Spec 036 AC-1: a former-name search that %s leaves the result open", async (_name, error, code) => {
-    const adapter: BrokerAdapter = {
-      brokerId: "examplebroker",
-      brokerName: "ExampleBroker",
-      method: "form",
-      searchUrl: "https://www.examplebroker.test/search",
-      optOutUrl: "https://www.examplebroker.test/optout",
-      requiredFields: ["firstName", "lastName"],
-      searchFields: ["firstName", "lastName"],
-      search: vi.fn(async (_page, profile) => {
-        if (profile.lastName === "Maiden") throw error;
-        return [];
-      }),
-      optOut: vi.fn(),
-    };
-    const profile = {
-      firstName: "Jordan",
-      lastName: "Synthetic",
-      formerNames: ["Jordan Maiden"],
-      emails: [],
-      phones: [],
-      addresses: [],
-    };
+    const adapter = adapterWith(async (_page, query) => {
+      if (query.lastName === "Maiden") throw error;
+      return [];
+    });
     const search = await runRemoval(adapter, {} as Page, profile, { dryRun: true });
     expect(search).toMatchObject({ status: "no_match_found", evidence: { secondarySearchBlocked: code } });
     expect(isInconclusiveSearch(search)).toBe(true);
   });
+
+  it("Spec 036 AC-1: a search that is cancelled before the former names leaves the result open", async () => {
+    const stop = new AbortController();
+    const adapter = adapterWith(async () => {
+      stop.abort();
+      return [];
+    });
+    const search = await runRemoval(adapter, {} as Page, profile, { dryRun: true, signal: stop.signal });
+    expect(isInconclusiveSearch(search)).toBe(true);
+  });
+
+  it.each([
+    ["TX", true],
+    ["NY", false],
+  ])("Spec 036 AC-1: whether a name-only BeenVerified search in %s proves nothing: %s", async (state, expected) => {
+    const search = await runRemoval(
+      new BeenVerifiedAdapter(),
+      pageWith(404),
+      { ...profile, addresses: [{ street: "1 Test St", city: "Springfield", state, zip: "00000", country: "US" }] },
+      { dryRun: true, strictNameOnlySearch: true },
+    );
+    expect(search.status).toBe("no_match_found");
+    expect(isInconclusiveSearch(search)).toBe(expected);
+    // The evidence is written to the log, so it must not say where the person lives.
+    expect(JSON.stringify(search.evidence)).not.toContain(state);
+  });
+
+  it("Spec 036 AC-1: a partly blocked search keeps what the vault knew", () => {
+    const waiting = { capturedAt: "2026-12-01T00:00:00.000Z", candidates: [] };
+    expect(resolveNextPendingMatches(waiting, result(partial))).toBe(waiting);
+    expect(resolveNextPendingMatches(waiting, result({}))).toBeUndefined();
+
+    expect(resolveNextRunStatus("dry_run_match_found", result(partial))).toBe("dry_run_match_found");
+    expect(resolveNextRunStatus(undefined, result(partial))).toBe("requires_manual_verification");
+    expect(resolveNextRunStatus("dry_run_match_found", result({}))).toBe("no_match_found");
+  });
+});
+
+describe("Spec 036: a results page that failed to load", () => {
+  beforeEach(() => {
+    vi.stubEnv("FLARESOLVERR_URL", "");
+    vi.stubEnv("TURNSTILE_SOLVER_URL", "");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    setBuiltinSolverExecutorForTesting(null);
+  });
+
+  const searchable = listBrokerAdapters().filter((adapter) => adapter.search);
+  const query = {
+    firstName: "Jordan",
+    lastName: "Synthetic",
+    addresses: [{ street: "", city: "Albany", state: "NY", zip: "", country: "US" }],
+  };
+
+  it.each(searchable.map((adapter) => [adapter.brokerId, adapter] as const))(
+    "Spec 036 AC-1: %s does not report an empty result",
+    async (_brokerId, adapter) => {
+      vi.stubEnv("ABROGARE_BUILTIN_SOLVER", "0");
+      await expect(adapter.search!(pageWith(503), query)).rejects.toBeInstanceOf(SearchBlockedError);
+
+      vi.stubEnv("ABROGARE_BUILTIN_SOLVER", "1");
+      setBuiltinSolverExecutorForTesting({
+        solvePage: async (url) => ({
+          url,
+          status: 503,
+          headers: {},
+          response: FAILED_PAGE,
+          cookies: [],
+          userAgent: "test",
+        }),
+        solveTurnstile: async () => {
+          throw new Error("No Turnstile in this test.");
+        },
+      });
+      await expect(adapter.search!(pageWith(403), query)).rejects.toBeInstanceOf(SearchBlockedError);
+    },
+  );
 });

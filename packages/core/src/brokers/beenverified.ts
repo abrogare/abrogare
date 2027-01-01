@@ -8,7 +8,7 @@ import {
   type SearchRequestDescription,
 } from "./types.js";
 import type { SearchCandidate } from "./matching.js";
-import { hasAntiBotMarkerOnPage } from "./detection.js";
+import { assertPageLoaded, hasAntiBotMarkerOnPage } from "./detection.js";
 import { toUsStateCode } from "./us-states.js";
 import {
   resolveChallengePageSolver,
@@ -251,6 +251,7 @@ export class BeenVerifiedAdapter implements BrokerAdapter {
   readonly searchUrl = "https://www.beenverified.com/people/";
   readonly optOutUrl = "https://www.beenverified.com/svc/optout/search/";
   readonly searchFields = ["firstName", "lastName", "addresses"] as const;
+  readonly statesSearchedWithoutAddress = BEENVERIFIED_PUBLIC_DIRECTORY_STATES;
   readonly requiredFields = ["firstName", "lastName", "addresses"] as const;
   readonly searchCapability = "working" as const;
   readonly searchCapabilityReason =
@@ -529,6 +530,7 @@ export class BeenVerifiedAdapter implements BrokerAdapter {
             if (solution.status === 404) return [];
             const fsParsed = parseBeenVerifiedResults(solution.response);
             if (fsParsed.length > 0) return fsParsed;
+            assertPageLoaded(solution.status, this.brokerName, { transport: challengeSolver.transport, targetUrl });
             if (/<title>\s*beenverified\s*\|\s*error\s*<\/title>|no\s+(?:matching\s+)?(?:records?|results?)\s+found|page not found/i.test(solution.response)) {
               return [];
             }
@@ -548,6 +550,7 @@ export class BeenVerifiedAdapter implements BrokerAdapter {
         );
       }
 
+      assertPageLoaded(status, this.brokerName, { transport: "playwright", targetUrl });
       return [];
     } catch (err) {
       if (err instanceof SearchBlockedError) throw err;

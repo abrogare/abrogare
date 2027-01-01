@@ -16,6 +16,7 @@ import {
   resolveTurnstileSolver,
   setBuiltinSolverExecutorForTesting,
   setRuntimeBuiltinSolverConfig,
+  statusAfterChallenge,
   validateSolverTargetUrl,
 } from "./builtin-solver.js";
 import { setRuntimeFlareSolverrConfig } from "./flaresolverr.js";
@@ -60,6 +61,24 @@ describe("isBuiltinSolverEnabled (Spec 003 AC-1)", () => {
 
     setRuntimeBuiltinSolverConfig(null);
     expect(isBuiltinSolverEnabled()).toBe(false);
+  });
+});
+
+describe("statusAfterChallenge", () => {
+  const challenge = { title: "Just a moment...", html: "<p>Checking your browser</p>" };
+  const untitled = { title: "", html: "<p>Loading</p>" };
+  const results = { title: "People search", html: "<p>No listings.</p>" };
+  const outage = { title: "Service Unavailable", html: "<p>Try again later.</p>" };
+
+  it.each([
+    ["a solved challenge", 403, challenge, results, 200],
+    ["a solved challenge without a title", 503, untitled, results, 200],
+    ["an unsolved challenge", 403, challenge, challenge, 403],
+    ["an outage", 503, outage, outage, 503],
+    ["an outage without a title", 503, untitled, untitled, 503],
+    ["a rate limit", 429, challenge, results, 429],
+  ])("Spec 036 AC-1: %s with HTTP %i", (_name, status, first, last, expected) => {
+    expect(statusAfterChallenge(status, first, last)).toBe(expected);
   });
 });
 

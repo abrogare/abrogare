@@ -7,7 +7,7 @@ import {
 } from "./types.js";
 import type { PiiProfile } from "../pii.js";
 import { resolveChallengePageSolver } from "../builtin-solver.js";
-import { hasAntiBotMarkerOnPage } from "./detection.js";
+import { assertPageLoaded, hasAntiBotMarkerOnPage } from "./detection.js";
 import * as cheerio from "cheerio";
 import type { SearchCandidate } from "./matching.js";
 
@@ -210,7 +210,11 @@ export class AdvancedBackgroundChecksAdapter implements BrokerAdapter {
           { transport: solver.transport, targetUrl },
         );
       }
-      return parseAdvancedBackgroundChecksResults(solution.response);
+      const parsed = parseAdvancedBackgroundChecksResults(solution.response);
+      if (parsed.length === 0) {
+        assertPageLoaded(solution.status, this.brokerName, { transport: solver.transport, targetUrl });
+      }
+      return parsed;
     } catch (err) {
       if (err instanceof SearchBlockedError) throw err;
       throw new SearchBlockedError(

@@ -12,6 +12,7 @@ import { evaluateRemovalVerification } from "../verification/removal-verifier.js
 import { MAX_PROOF_ARTIFACT_BYTES, type ProofArtifactKind } from "../verification/evidence-proof.js";
 import { ensureHouseholdProofKey, type EncryptedProofStore } from "../verification/proof-store.js";
 import { resolveNextPendingMatches } from "./pending-matches.js";
+import { resolveNextRunStatus } from "./search-outcome.js";
 
 export type BrokerRunResult = RemovalResult & { matchDetails?: MatchScoreResult };
 
@@ -117,7 +118,6 @@ export async function runBrokersForPerson(
     string,
     {
       lastRunAt: string;
-      lastStatus: BrokerRunResult["status"];
       verification?: BrokerVerificationRecord;
       result: BrokerRunResult;
     }
@@ -234,7 +234,6 @@ export async function runBrokersForPerson(
 
     historyUpdates.set(adapter.brokerId, {
       lastRunAt: result.timestamp,
-      lastStatus: result.status,
       ...(finalVerification ? { verification: finalVerification } : {}),
       result,
     });
@@ -279,7 +278,7 @@ export async function runBrokersForPerson(
         const nextEntry = {
           ...prevEntry,
           lastRunAt: update.lastRunAt,
-          lastStatus: update.lastStatus,
+          lastStatus: resolveNextRunStatus(prevEntry?.lastStatus, update.result),
           ...(update.verification ? { verification: update.verification } : {}),
         };
         if (nextPendingMatches) {

@@ -595,6 +595,19 @@ function isUnresolvedChallengePage(title: string, html: string): boolean {
   return CHALLENGE_BODY_PATTERN.test(html.slice(0, 12_000));
 }
 
+/**
+ * A challenge answers with a 403 or 503. Once it is solved, the page behind it counts as a 200.
+ * Any other 403 or 503 is a real failure, so it stays as it is.
+ */
+export function statusAfterChallenge(
+  status: number,
+  first: { title: string; html: string },
+  last: { title: string; html: string },
+): number {
+  const isChallenge = ({ title, html }: typeof first) => !title.trim() || isUnresolvedChallengePage(title, html);
+  return (status === 403 || status === 503) && isChallenge(first) && !isChallenge(last) ? 200 : status;
+}
+
 function runExclusive<T>(task: () => Promise<T>): Promise<T> {
   const previous = mutexTail;
   let release!: () => void;
@@ -672,6 +685,7 @@ const defaultPatchrightExecutor: BuiltinSolverExecutor = {
         let status = resp?.status() ?? 0;
         let title = await page.title().catch(() => "");
         let html = await page.content().catch(() => "");
+        const firstPage = { title, html };
 
         if (
           status !== 429 &&
@@ -705,17 +719,13 @@ const defaultPatchrightExecutor: BuiltinSolverExecutor = {
               title = await page.title();
               html = await page.content();
               if (title.trim() && !isUnresolvedChallengePage(title, html)) {
-                status = 200;
                 break;
               }
             } catch {
               // Page is mid-navigation after clearance redirect — keep polling.
             }
           }
-          // After clearance redirect, reflect 200 when HTML cleared.
-          if (!isUnresolvedChallengePage(title, html) && (status === 403 || status === 503)) {
-            status = 200;
-          }
+          status = statusAfterChallenge(status, firstPage, { title, html });
         }
 
         const finalUrl = page.url();

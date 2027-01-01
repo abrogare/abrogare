@@ -6,6 +6,7 @@ import {
   type RemovalResult,
   type SearchRequestDescription,
 } from "./types.js";
+import { assertPageLoaded } from "./detection.js";
 import type { SearchCandidate } from "./matching.js";
 import type { PiiProfile } from "../pii.js";
 import { getTurnstileSolverClientFromEnv, TurnstileSolverError } from "../turnstile-solver.js";
@@ -266,6 +267,7 @@ export class ThatsThemAdapter implements BrokerAdapter {
 
       let html = await page.content();
       let wafState = detectThatsThemWafState(html);
+      let solvedStatus: number | undefined;
 
       // Give transient auto-pass "Checking your browser / Redirecting..." interstitial time to settle.
       if (wafState === "checking") {
@@ -314,6 +316,7 @@ export class ThatsThemAdapter implements BrokerAdapter {
                 );
               }
               html = solution.response;
+              solvedStatus = solution.status;
               wafState = detectThatsThemWafState(html);
             } catch (err) {
               if (err instanceof SearchBlockedError) throw err;
@@ -415,6 +418,7 @@ export class ThatsThemAdapter implements BrokerAdapter {
         );
       }
 
+      assertPageLoaded(solvedStatus ?? status, this.brokerName, { transport: "playwright", targetUrl });
       return [];
     } catch (err) {
       if (err instanceof SearchBlockedError) throw err;

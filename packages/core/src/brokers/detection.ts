@@ -1,4 +1,5 @@
 import type { Page } from "playwright";
+import { SearchBlockedError, type OutboundRequestDisclosure } from "./types.js";
 
 /**
  * Shared anti-bot / CAPTCHA detection helpers, consolidating logic that
@@ -100,6 +101,28 @@ export function isBlockingInterstitialHtml(html: string): boolean {
  */
 export function isExplicitRateLimitResponse(status: number, html: string): boolean {
   return status === 429 || EXPLICIT_RATE_LIMIT_PATTERN.test(html || "");
+}
+
+/**
+ * Whether a page failed to load, so a lack of results on it proves nothing.
+ * Brokers also answer with a 404 when a name has no listings, so that counts as loaded.
+ */
+export function failedToLoad(status: number): boolean {
+  return status !== 404 && (status < 200 || status >= 400);
+}
+
+/** Call this before reporting that a page shows no results. */
+export function assertPageLoaded(
+  status: number,
+  brokerName: string,
+  request: { transport: OutboundRequestDisclosure["transport"]; targetUrl: string },
+): void {
+  if (!failedToLoad(status)) return;
+  throw new SearchBlockedError(
+    "SEARCH_FAILED",
+    `${brokerName} returned HTTP ${status || "no-response"} instead of search results.`,
+    request,
+  );
 }
 
 /**

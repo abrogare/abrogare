@@ -15,6 +15,17 @@ export function isInconclusiveSearch(
   return (
     result.status === "failed" ||
     result.status === "requires_manual_verification" ||
-    result.evidence.secondarySearchBlocked !== undefined
+    result.evidence.secondarySearchBlocked !== undefined ||
+    result.evidence.incompleteCoverage === true
   );
+}
+
+/**
+ * The run status to save after a run. A search that only partly finished does not replace what
+ * is known, such as a submitted request or a match that is waiting for review.
+ */
+export function resolveNextRunStatus(previous: string | undefined, result: RemovalResult): string {
+  return result.status === "no_match_found" && isInconclusiveSearch(result)
+    ? (previous ?? "requires_manual_verification")
+    : result.status;
 }

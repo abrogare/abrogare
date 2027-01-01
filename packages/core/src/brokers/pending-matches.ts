@@ -10,6 +10,7 @@ import {
   type MatchScoreResult,
   type SearchCandidate,
 } from "./matching.js";
+import { isInconclusiveSearch } from "./search-outcome.js";
 import type { RemovalResult } from "./types.js";
 
 export const MAX_PENDING_MATCH_CANDIDATES = 25;
@@ -240,6 +241,7 @@ export function rescorePendingMatchSnapshot(
  *   - `dry_run_match_found` -> replace with fresh bounded snapshot
  *   - `no_match_found` | `already_absent` | `submitted` -> clear (`undefined`)
  *   - `failed` | `requires_manual_verification` | `requires_extra_data_approval` -> preserve existing
+ *   - a search that only partly finished -> preserve existing
  */
 export function resolveNextPendingMatches(
   previous: PendingMatchSnapshot | undefined,
@@ -248,6 +250,7 @@ export function resolveNextPendingMatches(
   if (result.status === "dry_run_match_found") {
     return buildPendingMatchSnapshot(result) ?? previous;
   }
+  if (isInconclusiveSearch(result)) return previous;
   if (
     result.status === "no_match_found" ||
     result.status === "already_absent" ||

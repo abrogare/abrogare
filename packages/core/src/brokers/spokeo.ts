@@ -8,7 +8,7 @@ import {
 } from "./types.js";
 import type { SearchCandidate } from "./matching.js";
 import { resolveChallengePageSolver } from "../builtin-solver.js";
-import { hasAntiBotMarkerOnPage } from "./detection.js";
+import { assertPageLoaded, failedToLoad, hasAntiBotMarkerOnPage } from "./detection.js";
 import { toUsStateName } from "./us-states.js";
 import * as cheerio from "cheerio";
 
@@ -295,7 +295,7 @@ export class SpokeoAdapter implements BrokerAdapter {
         if (status === 429 || /too many requests/i.test(html)) {
           return { blocked: true, rateLimited: true, candidates: [] };
         }
-        if (status === 403 || (await hasAntiBotMarkerOnPage(page))) {
+        if (failedToLoad(status) || (await hasAntiBotMarkerOnPage(page))) {
           return { blocked: true, rateLimited: false, candidates: [] };
         }
         return { blocked: false, rateLimited: false, candidates: parsed };
@@ -347,7 +347,12 @@ export class SpokeoAdapter implements BrokerAdapter {
         );
       }
       const parsed = parseSpokeoResults(solution.response);
-      if (parsed.length > 0 || !fallbackUrl) return parsed;
+      if (parsed.length > 0) return parsed;
+      assertPageLoaded(solution.status, this.brokerName, {
+        transport: challengeSolver.transport,
+        targetUrl: primaryUrl,
+      });
+      if (!fallbackUrl) return [];
       const stateSol = await challengeSolver.solve(fallbackUrl);
       if (stateSol.status === 429) {
         throw new SearchBlockedError(
@@ -356,7 +361,14 @@ export class SpokeoAdapter implements BrokerAdapter {
           { transport: challengeSolver.transport, targetUrl: fallbackUrl },
         );
       }
-      return parseSpokeoResults(stateSol.response);
+      const stateWide = parseSpokeoResults(stateSol.response);
+      if (stateWide.length === 0) {
+        assertPageLoaded(stateSol.status, this.brokerName, {
+          transport: challengeSolver.transport,
+          targetUrl: fallbackUrl,
+        });
+      }
+      return stateWide;
     } catch (err) {
       if (err instanceof SearchBlockedError) throw err;
       throw new SearchBlockedError(

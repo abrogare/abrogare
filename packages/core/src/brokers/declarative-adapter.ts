@@ -14,6 +14,7 @@ import {
   type SharedPortalFamily,
 } from "./types.js";
 import {
+  assertPageLoaded,
   detectCloudflareAsnBlock,
   hasAntiBotMarkerOnPage,
   isBlockingInterstitialHtml,
@@ -822,6 +823,9 @@ export class DeclarativeBrokerAdapter implements BrokerAdapter {
                 { transport: "playwright", targetUrl: url },
               );
             }
+            if (parseDeclarativeSearchHtml(html, this.spec).length === 0) {
+              assertPageLoaded(status, this.brokerName, { transport: "playwright", targetUrl: url });
+            }
             return { html, finalUrl: (typeof page.url === "function" ? page.url() : "") || url };
           },
           parsePage: (html) => parseDeclarativeSearchHtml(html, this.spec),
@@ -879,6 +883,9 @@ export class DeclarativeBrokerAdapter implements BrokerAdapter {
               `${this.brokerName} remained behind an anti-bot challenge after solver attempt.`,
               { transport: solver.transport, targetUrl: url },
             );
+          }
+          if (parsed.length === 0) {
+            assertPageLoaded(solution.status, this.brokerName, { transport: solver.transport, targetUrl: url });
           }
           return { html, finalUrl: url };
         },
