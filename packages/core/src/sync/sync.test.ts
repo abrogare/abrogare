@@ -189,6 +189,25 @@ describe("Spec 017: Zero-Knowledge E2EE Sync & Ed25519 Signed Catalog Manifest",
     expect(mergedPull.household?.people.length).toBe(2);
   });
 
+  it("AC-2: keeps every dismissed record that has no link, also if the result is merged again", () => {
+    const local = sampleHouseholdA();
+    const dismissed = { brokerId: "examplebroker", observedName: "Avery Synthetic", observedRelatives: [] };
+    local.people[0]!.dismissedCandidates = [
+      { ...dismissed, candidateId: "first", dismissedAt: "2026-12-17T00:00:00.000Z" },
+      { ...dismissed, candidateId: "second", dismissedAt: "2026-12-18T00:00:00.000Z" },
+    ];
+    const withoutPerson = HouseholdSchema.parse({ people: [] });
+
+    for (const remote of [withoutPerson, sampleHouseholdB()]) {
+      const once = mergeHouseholds(local, remote);
+      const twice = mergeHouseholds(local, once);
+      for (const merged of [once, twice]) {
+        const person = merged.people.find((entry) => entry.id === PERSON_A_ID)!;
+        expect(person.dismissedCandidates).toEqual(local.people[0]!.dismissedCandidates);
+      }
+    }
+  });
+
   it("AC-3: FolderSyncTransport writes atomically with zero plaintext on disk and rejects path traversal filenames", async () => {
     expect(
       () => new FolderSyncTransport({ folderPath: join(tmpDir, "safe"), fileName: "../escape.json" }),

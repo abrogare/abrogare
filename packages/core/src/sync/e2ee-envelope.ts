@@ -257,7 +257,8 @@ function mergePersonRecords(local: PersonRecord, remote: PersonRecord): PersonRe
 
   const dismissedMap = new Map<string, PersonRecord["dismissedCandidates"][number]>();
   for (const item of [...local.dismissedCandidates, ...remote.dismissedCandidates]) {
-    const key = `${item.brokerId}|${item.profileUrl ?? ""}|${item.observedName ?? ""}`.toLowerCase();
+    // Without a link, only the record ID tells two dismissed records apart.
+    const key = `${item.brokerId}|${item.profileUrl || item.candidateId}|${item.observedName ?? ""}`.toLowerCase();
     const prev = dismissedMap.get(key);
     if (!prev || compareIsoDesc(item.dismissedAt, prev.dismissedAt) >= 0) {
       dismissedMap.set(key, item);

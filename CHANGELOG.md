@@ -18,6 +18,7 @@ All notable releases of **Abrogare** are documented in this ledger.
 - Background searches and web opt-outs now follow the name-only search setting.
 - Excluding a broker also stops its queued searches, letters, confirmation links, and re-checks. One that has already started cannot be stopped.
 - The run log no longer keeps the details of an error, because they could repeat what was typed into a broker's form. Entries from older versions are not changed.
+- A sync keeps every record you marked as "not a match", also if the broker gives the records no link.
 - One confirmation or queued job sends at most one email to a broker, also when a manual and a background send overlap (#171, #174).
 - A queued follow-up is dropped if its request was answered, resolved, or replaced, and a send no longer overwrites a newer status (#169). Follow-ups that an older version queued are not sent. If their request is still open, they show as failed in the queue, and reminders that are still due are queued again.
 - If the mail server gives no clear answer, Abrogare says that the letter may have been sent and asks before sending it again.

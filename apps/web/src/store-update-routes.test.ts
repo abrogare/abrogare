@@ -20,6 +20,12 @@ const TAYLOR = "00000000-0000-4000-8000-0000000000a2";
 const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
 
 const person = (id: string, firstName: string) => ({ id, firstName, lastName: "Synthetic" });
+const dismissedCandidates = ["first", "second"].map((candidateId) => ({
+  brokerId: "spokeo",
+  candidateId,
+  observedRelatives: [],
+  dismissedAt: "2026-12-01T12:00:00.000Z",
+}));
 const names = (household: Household) => household.people.map((entry) => entry.firstName).sort();
 
 describe("routes save onto the newest version of the vault", () => {
@@ -38,7 +44,7 @@ describe("routes save onto the newest version of the vault", () => {
     const entry = { lastRunAt: "2026-12-01T12:00:00.000Z", lastStatus: "no_match_found", verification };
     await vault.save(
       HouseholdSchema.parse({
-        people: [{ ...person(JORDAN, "Jordan"), brokerRunHistory: { spokeo: entry } }],
+        people: [{ ...person(JORDAN, "Jordan"), brokerRunHistory: { spokeo: entry }, dismissedCandidates }],
         settings: { sync: { backend: "folder", folderPath: join(dir, "share") } },
       }),
     );
@@ -91,6 +97,7 @@ describe("routes save onto the newest version of the vault", () => {
     expect(res.status).toBe(200);
     const saved = await vault.load();
     expect(names(saved)).toEqual(["Jordan", "Robin", "Taylor"]);
+    expect(saved.people.find((entry) => entry.id === JORDAN)!.dismissedCandidates).toEqual(dismissedCandidates);
     expect(saved.settings?.sync).toMatchObject({ backend: "folder", lastSyncedRevision: direction === "push" ? 2 : 1 });
   });
 
