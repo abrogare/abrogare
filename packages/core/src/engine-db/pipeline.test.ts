@@ -16,6 +16,7 @@ import {
   buildPipelinePlanForPerson,
   createAutonomousJobHandlers,
   evaluateSlaAndVerificationJobs,
+  requireJobPerson,
   selectRemovalChannel,
   validateBrokerConfirmationUrl,
   type AutonomousJobDeps,
@@ -1295,6 +1296,7 @@ describe("Spec 036: excluded brokers", () => {
     "email_follow_up",
     "confirm_link",
     "verify_removal",
+    "health_probe",
   ] as const)("Spec 036 AC-4: %s does not contact an excluded broker", async (jobType) => {
     const db = createDb();
     const contact = vi.fn(async () => {
@@ -1310,6 +1312,7 @@ describe("Spec 036: excluded brokers", () => {
       executeEmailOptOut: contact,
       executeEmailFollowUp: contact,
       executeConfirmLink: contact,
+      executeHealthProbe: contact,
       settleEmailSend: neverSettles,
       now,
     });
@@ -1327,6 +1330,52 @@ describe("Spec 036: excluded brokers", () => {
       status: "failed",
       lastErrorCode: "BROKER_EXCLUDED",
     });
+  });
+
+  it("Spec 036 AC-4: a broker that is excluded while the browser opens gets no letter instead", async () => {
+    const db = createDb();
+    const now = () => new Date(SENT_AT);
+    const handlers = createAutonomousJobHandlers({
+      db,
+      getHousehold: async () => makeHousehold(),
+      getAdapter: () => makeAdapter({ optOutCapability: "automated" }),
+      executeSearch: async () => [
+        {
+          candidateId: "p1",
+          profileUrl: "https://www.examplebroker.test/p1",
+          observedName: "Jordan Synthetic",
+          observedCity: "Austin",
+          observedState: "TX",
+        },
+      ],
+      executeWebOptOut: async () => {
+        requireJobPerson(excludingHousehold(), { personId: PERSON, brokerId: BROKER });
+        throw new Error("The broker was contacted.");
+      },
+      executeEmailOptOut: neverSettles,
+      executeEmailFollowUp: neverSettles,
+      settleEmailSend: neverSettles,
+      approvalPolicy: () => "auto",
+      now,
+    });
+    const runner = new DurableJobRunner(db, handlers, { now });
+    db.enqueueJob({
+      personId: PERSON,
+      brokerId: BROKER,
+      jobType: "search_broker",
+      runAfter: SENT_AT,
+      payload: { autoRoute: true },
+    });
+    await runner.runNext();
+    const before = db.getBrokerLifecycle(PERSON, BROKER, now());
+    await runner.runNext();
+
+    expect(db.listJobs({ brokerId: BROKER }).find((job) => job.jobType === "web_opt_out")).toMatchObject({
+      status: "failed",
+      lastErrorCode: "BROKER_EXCLUDED",
+    });
+    expect(db.listJobs({ brokerId: BROKER }).filter((job) => job.jobType === "email_opt_out")).toEqual([]);
+    expect(db.getBrokerLifecycle(PERSON, BROKER, now())?.stage).toBe(before!.stage);
   });
 
   it("Spec 036 AC-5: the sweep skips an excluded broker", () => {

@@ -163,6 +163,7 @@ import {
   buildPipelinePlanForPerson,
   createAutonomousJobHandlers,
   createWorkerBrowserActions,
+  requireJobPerson,
   evaluateSlaAndVerificationJobs,
   selectRemovalChannel,
   validateBrokerConfirmationUrl,
@@ -1060,6 +1061,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           retryable: true,
         });
       }
+      requireJobPerson(household, send);
       // Locking the vault stops the worker, so a letter that is not on its way yet must stay here.
       signal.throwIfAborted();
       return sendTrackedEmail({

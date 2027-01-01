@@ -55,16 +55,31 @@ async function setup(settings: Household["settings"] = {}) {
     search,
     optOut: vi.fn(),
   };
+  const openBrowser = vi.fn(async () => undefined as void);
   const actions = createWorkerBrowserActions({
     store,
     logPath: join(dir, "runs.jsonl"),
-    withBrowserPage: async (fn) => fn({} as Page),
+    withBrowserPage: async (fn) => {
+      await openBrowser();
+      return fn({} as Page);
+    },
     env: {},
   });
   const person = household.people[0]!;
-  const signal = new AbortController().signal;
+  const stop = new AbortController();
+  const { signal } = stop;
   return {
     search,
+    adapter,
+    stop,
+    openBrowser,
+    /** Saves a change after the job has read the vault and before the browser is ready. */
+    changeWhileOpening: (change: (household: Household) => void) =>
+      openBrowser.mockImplementation(async () => {
+        const latest = await store.load();
+        change(latest);
+        await store.save(latest);
+      }),
     runSearch: () => actions.executeSearch(person, household, adapter, signal),
     runOptOut: () => actions.executeWebOptOut(person, household, adapter, {}, candidate, signal),
   };
@@ -92,5 +107,52 @@ describe("Spec 036: browser steps of background jobs", () => {
     const nameOnly = await setup({ strictNameOnlySearch: true });
     await nameOnly[step]();
     expect(JSON.stringify(nameOnly.search.mock.calls[0]![1])).not.toContain("Austin");
+
+    const changed = await setup();
+    changed.changeWhileOpening((household) => {
+      household.settings = { strictNameOnlySearch: true };
+    });
+    await changed[step]();
+    expect(JSON.stringify(changed.search.mock.calls[0]![1])).not.toContain("Austin");
+  });
+
+  it.each(["runSearch", "runOptOut"] as const)("Spec 036 AC-3: %s follows the paywall setting", async (step) => {
+    for (const allowPaywallBypass of [false, true]) {
+      const worker = await setup({ allowPaywallBypass });
+      const paywallSearch = vi.fn(async () => []);
+      Object.assign(worker.adapter, { paywallSearch });
+      await worker[step]();
+      expect(paywallSearch).toHaveBeenCalledTimes(allowPaywallBypass ? 1 : 0);
+    }
+  });
+
+  it.each(["runSearch", "runOptOut"] as const)(
+    "Spec 036 AC-4: %s stops if the job's target goes away while the browser opens",
+    async (step) => {
+      const excluded = await setup();
+      excluded.changeWhileOpening((household) => {
+        household.excludedBrokers = [{ brokerId: "examplebroker", excludedAt: "2026-12-30T00:00:00.000Z" }];
+      });
+      await expect(excluded[step]()).rejects.toMatchObject({ errorCode: "BROKER_EXCLUDED", retryable: false });
+      expect(excluded.search).not.toHaveBeenCalled();
+
+      const deleted = await setup();
+      deleted.changeWhileOpening((household) => {
+        household.people = [];
+      });
+      await expect(deleted[step]()).rejects.toMatchObject({ errorCode: "TARGET_NOT_FOUND", retryable: false });
+      expect(deleted.search).not.toHaveBeenCalled();
+    },
+  );
+
+  it("Spec 036 AC-2: a search that never started can be retried", async () => {
+    const noBrowser = await setup();
+    noBrowser.openBrowser.mockRejectedValue(new Error("The browser did not start."));
+    await expect(noBrowser.runSearch()).rejects.toMatchObject({ errorCode: "SEARCH_INCONCLUSIVE", retryable: true });
+
+    const stopped = await setup();
+    stopped.openBrowser.mockImplementation(async () => stopped.stop.abort());
+    await expect(stopped.runSearch()).rejects.toMatchObject({ errorCode: "SEARCH_INCONCLUSIVE", retryable: true });
+    expect(stopped.search).not.toHaveBeenCalled();
   });
 });

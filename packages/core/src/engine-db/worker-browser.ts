@@ -1,6 +1,6 @@
 import type { Page } from "playwright";
 import { runRemoval } from "../brokers/engine.js";
-import { runBrokersForPerson } from "../brokers/run-for-person.js";
+import { runBrokersForPerson, type BrokerRunResult } from "../brokers/run-for-person.js";
 import { isInconclusiveSearch } from "../brokers/search-outcome.js";
 import type { BrokerThrottler } from "../brokers/throttler.js";
 import { JsonlRunLogger } from "../logging/run-logger.js";
@@ -9,7 +9,7 @@ import { resolveEffectiveSettings } from "../people/settings.js";
 import type { PeopleStore } from "../people/store.js";
 import type { Household } from "../people/types.js";
 import type { EncryptedProofStore } from "../verification/proof-store.js";
-import type { AutonomousJobDeps } from "./pipeline.js";
+import { requireJobPerson, type AutonomousJobDeps } from "./pipeline.js";
 
 export interface WorkerBrowserOptions {
   store: PeopleStore;
@@ -21,6 +21,12 @@ export interface WorkerBrowserOptions {
   throttler?: BrokerThrottler;
   env?: NodeJS.ProcessEnv;
 }
+
+const inconclusiveSearch = (cause?: unknown) =>
+  Object.assign(
+    new Error("The search did not finish, so it does not show whether a listing exists.", { cause }),
+    { errorCode: "SEARCH_INCONCLUSIVE", retryable: true },
+  );
 
 /** The steps of background jobs that open a broker's site. They follow the same settings as manual runs. */
 export function createWorkerBrowserActions(
@@ -34,46 +40,56 @@ export function createWorkerBrowserActions(
     );
     return { strictNameOnlySearch, allowPaywallBypass };
   };
+  /** Opening a browser is slow, so this reads what the user changed meanwhile. */
+  const loadLatest = async (personId: string, brokerId: string) => {
+    const household = await store.load();
+    return { household, person: requireJobPerson(household, { personId, brokerId }) };
+  };
 
   return {
-    async executeSearch(person, household, adapter, signal) {
-      const { results } = await withBrowserPage((page) =>
-        runBrokersForPerson({
-          store,
-          personId: person.id,
-          adapters: [adapter],
-          page,
-          dryRun: true,
-          dueOnly: false,
-          ...searchSettings(household),
-          logger: new JsonlRunLogger(options.logPath),
-          signal,
-          serializeSave,
-          throttler,
-          ...(proofStore ? { proofStore, captureProofScreenshots: true } : {}),
-        }),
-      );
-      const result = results[0];
-      if (!result || isInconclusiveSearch(result)) {
-        throw Object.assign(new Error("The search did not finish, so it does not show whether a listing exists."), {
-          errorCode: "SEARCH_INCONCLUSIVE",
-          retryable: true,
+    async executeSearch({ id: personId }, _household, adapter, signal) {
+      let result: BrokerRunResult | undefined;
+      try {
+        result = await withBrowserPage(async (page) => {
+          const { household } = await loadLatest(personId, adapter.brokerId);
+          const { results } = await runBrokersForPerson({
+            store,
+            personId,
+            adapters: [adapter],
+            page,
+            dryRun: true,
+            dueOnly: false,
+            ...searchSettings(household),
+            logger: new JsonlRunLogger(options.logPath),
+            signal,
+            serializeSave,
+            throttler,
+            ...(proofStore ? { proofStore, captureProofScreenshots: true } : {}),
+          });
+          return results[0];
         });
+      } catch (err) {
+        // The job's target is gone, so another try would not help.
+        if ((err as { retryable?: boolean } | undefined)?.retryable === false) throw err;
+        throw inconclusiveSearch(err);
       }
+      // There is no result if the job was stopped before the search.
+      if (!result || isInconclusiveSearch(result)) throw inconclusiveSearch();
       return (result.scoredCandidates ?? []).map((match) => match.candidate);
     },
 
-    async executeWebOptOut(person, household, adapter, _minimalProfile, candidate, signal) {
-      return withBrowserPage((page) =>
-        runRemoval(adapter, page, personToPiiProfile(person, household), {
+    async executeWebOptOut({ id: personId }, _household, adapter, _minimalProfile, candidate, signal) {
+      return withBrowserPage(async (page) => {
+        const { household, person } = await loadLatest(personId, adapter.brokerId);
+        return runRemoval(adapter, page, personToPiiProfile(person, household), {
           dryRun: false,
           candidateId: candidate.candidateId,
           ...searchSettings(household),
           dismissedCandidates: person.dismissedCandidates,
           throttler,
           signal,
-        }),
-      );
+        });
+      });
     },
   };
 }

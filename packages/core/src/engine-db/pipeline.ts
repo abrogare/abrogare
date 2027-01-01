@@ -713,6 +713,34 @@ function makeNonRetryableError(code: string, message: string): Error & { errorCo
   return err;
 }
 
+function assertBrokerNotExcluded(household: Household, brokerId: string): void {
+  if (isBrokerExcluded(household, brokerId)) {
+    throw makeNonRetryableError("BROKER_EXCLUDED", "The user excluded this broker.");
+  }
+}
+
+/**
+ * Returns the person a job is for. Throws if the person was deleted or the broker was excluded.
+ * Slow steps call this again with a fresh household just before they contact the broker.
+ */
+export function requireJobPerson(
+  household: Household,
+  target: { personId: string; brokerId: string },
+): PersonRecord {
+  const person = household.people.find((entry) => entry.id === target.personId);
+  if (!person) {
+    throw makeNonRetryableError("TARGET_NOT_FOUND", "The person was not found.");
+  }
+  assertBrokerNotExcluded(household, target.brokerId);
+  return person;
+}
+
+/** Whether `requireJobPerson()` stopped the job, so the broker was not contacted. */
+function isTargetGone(err: unknown): boolean {
+  const code = (err as { errorCode?: unknown } | undefined)?.errorCode;
+  return code === "BROKER_EXCLUDED" || code === "TARGET_NOT_FOUND";
+}
+
 function pickTopActiveListing(
   db: EngineDatabase,
   personId: string,
@@ -758,15 +786,11 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
 
   async function loadTarget(job: EngineJobRecord) {
     const household = await deps.getHousehold();
-    const person = household.people.find((p) => p.id === job.personId);
     const adapter = deps.getAdapter(job.brokerId);
-    if (!person || !adapter) {
-      throw makeNonRetryableError("TARGET_NOT_FOUND", "Person or broker adapter not found.");
+    if (!adapter) {
+      throw makeNonRetryableError("TARGET_NOT_FOUND", "Broker adapter not found.");
     }
-    if (isBrokerExcluded(household, job.brokerId)) {
-      throw makeNonRetryableError("BROKER_EXCLUDED", "The user excluded this broker.");
-    }
-    return { household, person, adapter };
+    return { household, person: requireJobPerson(household, job), adapter };
   }
 
   /**
@@ -882,6 +906,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
         throw makeNonRetryableError("NO_CONFIRMED_LISTING", "No active observed listing to opt out.");
       }
 
+      const before = deps.db.getBrokerLifecycle(person.id, adapter.brokerId, now());
       const ts = now().toISOString();
       deps.db.transitionBrokerStage(person.id, adapter.brokerId, {
         stage: "web_submitting",
@@ -909,6 +934,17 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
           signal,
         );
       } catch (err) {
+        if (isTargetGone(err)) {
+          // Nothing was sent, so the broker goes back to its stage and gets no letter instead.
+          if (before) {
+            deps.db.transitionBrokerStage(person.id, adapter.brokerId, {
+              stage: before.stage,
+              optOutChannel: before.optOutChannel,
+              at: now().toISOString(),
+            });
+          }
+          throw err;
+        }
         // Automatic Web -> Email failover on unexpected web automation failure!
         const route = selectRemovalChannel(adapter, getChannelOptions());
         if (route.complianceEmail) {
@@ -1328,6 +1364,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
       if (!deps.executeHealthProbe) {
         return { summaryCode: "HEALTH_PROBE_SKIPPED" };
       }
+      assertBrokerNotExcluded(await deps.getHousehold(), job.brokerId);
       const res = await deps.executeHealthProbe(adapter, signal);
       return { summaryCode: res.ok ? "HEALTH_OK" : "HEALTH_DEGRADED" };
     },

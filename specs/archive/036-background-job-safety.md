@@ -4,7 +4,7 @@ title: "Background jobs follow the same rules as manual runs"
 status: implemented
 lane: full
 created: "2026-12-30"
-updated: "2026-12-30"
+updated: "2027-01-01"
 pr: ""
 ---
 
@@ -29,17 +29,20 @@ pr: ""
 
 ## Acceptance Criteria
 
-- **AC-1:** IF a search finds no match and was blocked, failed, or only partly finished, THEN THE SYSTEM SHALL NOT treat the listing as gone.
-- **AC-2:** WHEN a background search is inconclusive, THE SYSTEM SHALL fail the job with `SEARCH_INCONCLUSIVE`, allow a retry, and keep the broker's stage.
-- **AC-3:** Background searches and web opt-outs SHALL follow the name-only and paywall settings. WHILE name-only search is on, they SHALL NOT use the person's address.
-- **AC-4:** IF a broker is excluded when its job runs, THEN THE SYSTEM SHALL fail the job with `BROKER_EXCLUDED` and SHALL NOT contact the broker.
+- **AC-1:** IF a search finds no match and was blocked, failed, stopped, or only partly finished, THEN THE SYSTEM SHALL NOT treat the listing as gone, and SHALL keep the saved status and the matches that wait for review. This includes a results page that failed to load, and a search without an address on a site that does not cover the person's state that way.
+- **AC-2:** WHEN a background search is inconclusive or cannot start, THE SYSTEM SHALL fail the job with `SEARCH_INCONCLUSIVE`, allow a retry, and keep the broker's stage.
+- **AC-3:** Background searches and web opt-outs SHALL follow the name-only and paywall settings as they are when the browser is ready. WHILE name-only search is on, they SHALL NOT use the person's address.
+- **AC-4:** IF a broker is excluded when its job runs, THEN THE SYSTEM SHALL fail the job with `BROKER_EXCLUDED` and SHALL NOT contact the broker. The job checks this when it starts, again once the browser is ready, and again just before a letter goes out.
 - **AC-5:** WHEN the follow-up sweep runs, THE SYSTEM SHALL skip excluded brokers.
 
 ## Boundaries & Failure Modes
 
 - **Pre-conditions:** The vault is unlocked.
 - **Post-conditions:** A job that fails for these reasons changes no listing or stage.
-- **Failure / undefined cases:** A broker that is excluded after its letter was handed to the mail server cannot be stopped.
+- **Failure / undefined cases:**
+  - A search or web opt-out that has already started, and a letter that is on its way to the mail server, cannot be stopped by excluding the broker.
+  - An email job that finds an earlier letter to the broker first settles that letter, also if the broker is excluded. This only reads the user's own mailbox and sends nothing.
+  - FlareSolverr reports every page as loaded, so a failed page that it returns without an error cannot be recognized.
 
 ## Open Questions
 
@@ -47,15 +50,15 @@ None.
 
 ## Plan (Bounded Blast Radius)
 
-- **Files to touch:** `brokers/search-outcome.ts`, `brokers/engine.ts`, `verification/removal-verifier.ts`, `engine-db/worker-browser.ts`, `engine-db/pipeline.ts`, and `apps/web/src/server.ts`.
+- **Files to touch:** `brokers/search-outcome.ts`, `brokers/engine.ts`, `brokers/detection.ts` and the adapters that use it, `brokers/pending-matches.ts`, `brokers/run-for-person.ts`, `scheduling/run-scheduled.ts`, `builtin-solver.ts`, `verification/removal-verifier.ts`, `engine-db/worker-browser.ts`, `engine-db/pipeline.ts`, and `apps/web/src/server.ts`.
 - **Ordered TDD slices:** AC-1, then AC-2 and AC-3, then AC-4 and AC-5.
 
 ## Verification
 
 | Criterion | Test File | Independent / Live Oracle |
 | --- | --- | --- |
-| AC-1 | `packages/core/src/brokers/search-outcome.test.ts` | Blocked, failed, and partial results |
+| AC-1 | `packages/core/src/brokers/search-outcome.test.ts`, `packages/core/src/builtin-solver.test.ts` | Blocked, failed, stopped, and partial results, and an HTTP 503 page for every adapter |
 | AC-2 | `packages/core/src/engine-db/worker-browser.test.ts` | Encrypted temp store and a failing broker |
 | AC-3 | `packages/core/src/engine-db/worker-browser.test.ts` | The exact profile the broker receives |
-| AC-4 | `packages/core/src/engine-db/pipeline.test.ts` | Real SQLite queue |
+| AC-4 | `packages/core/src/engine-db/pipeline.test.ts`, `packages/core/src/engine-db/worker-browser.test.ts`, `apps/web/src/pipeline-routes.test.ts` | Real SQLite queue, encrypted temp store, and a fake mail server |
 | AC-5 | `packages/core/src/engine-db/pipeline.test.ts` | Real SQLite queue |

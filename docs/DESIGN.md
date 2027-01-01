@@ -617,6 +617,7 @@ expanding this file indefinitely.
 
 ## Rules for every search
 
-- A blocked, failed, or partly blocked search never proves that a listing is gone (`isInconclusiveSearch()`).
+- A blocked, failed, stopped, or partly finished search never proves that a listing is gone (`isInconclusiveSearch()`).
+- An adapter calls `assertPageLoaded()` before it reports that a page shows no results. An error page is not an empty result.
 - Background jobs follow the same name-only setting as manual runs (`createWorkerBrowserActions()`).
-- Every job that contacts a broker checks the exclusion list when it runs, not only when it is queued.
+- Every job that contacts a broker checks the exclusion list when it runs, not only when it is queued. After a slow step, such as opening a browser, it reads the vault and checks again (`requireJobPerson()`).

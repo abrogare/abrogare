@@ -13,9 +13,10 @@ All notable releases of **Abrogare** are documented in this ledger.
 - **API:** `POST /api/people/:id/brokers/:brokerId/email-send` now requires the `previewId` returned by `email-draft`. Without a current one it answers `409` and sends nothing.
 
 ### Fixed
-- A background search that is blocked, fails, or only partly finishes no longer marks a listing as removed. The job is tried again later.
+- A search that is blocked, fails, is stopped, or only partly finishes no longer marks a listing as removed or clears a match that waits for your review. In the background, it is tried again later.
+- A broker page that fails to load no longer counts as "no listing found".
 - Background searches and web opt-outs now follow the name-only search setting.
-- Excluding a broker also stops its queued searches, letters, and re-checks.
+- Excluding a broker also stops its queued searches, letters, and re-checks. One that has already started cannot be stopped.
 - One confirmation or queued job sends at most one email to a broker, also when a manual and a background send overlap (#171, #174).
 - A queued follow-up is dropped if its request was answered, resolved, or replaced, and a send no longer overwrites a newer status (#169). Follow-ups that an older version queued are not sent. If their request is still open, they show as failed in the queue, and reminders that are still due are queued again.
 - If the mail server gives no clear answer, Abrogare says that the letter may have been sent and asks before sending it again.
