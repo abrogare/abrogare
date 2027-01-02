@@ -218,37 +218,66 @@ describe("Spec 036: a results page that failed to load", () => {
     <div class="bg-white shadow-md"><h2><a href="/people/taylor+other/x1">Taylor Other</a></h2></div>
   </body></html>`;
   const FIRST_PAGE = LAST_PAGE.replace("</body>", '<a rel="next" href="/page-2">Next</a></body>');
+  // What the browser gets on every page. If it is blocked, the solver has to read all of them.
+  const BLOCKED = {
+    "HTTP 403": "<html><body>Something went wrong.</body></html>",
+    "a browser check": "<body>Confirm you're human<script src='/sentinel/s.js'></script></body>",
+  };
+  const PAGE_2 = {
+    "an error page": { status: 503, html: FAILED_PAGE, provesNothing: true },
+    "an unknown page": { status: 200, html: "<html><body>Welcome.</body></html>", provesNothing: true },
+    "the last page": { status: 200, html: LAST_PAGE, provesNothing: false },
+  };
 
-  it.each(
-    ["thatsthem", "searchpeoplefree", "usphonebook", "freepeopledirectory", "anywho"].flatMap((brokerId) => [
-      [brokerId, 503, FAILED_PAGE, true] as const,
-      [brokerId, 200, LAST_PAGE, false] as const,
+  it.each([
+    ...(["thatsthem", "searchpeoplefree", "usphonebook", "freepeopledirectory", "anywho"] as const).flatMap(
+      (brokerId) => [
+        [brokerId, "the results", "an error page"] as const,
+        [brokerId, "the results", "the last page"] as const,
+      ],
+    ),
+    ...(
+      [
+        ["thatsthem", "HTTP 403"],
+        ["thatsthem", "a browser check"],
+        ["searchpeoplefree", "HTTP 403"],
+      ] as const
+    ).flatMap(([brokerId, shows]) => [
+      [brokerId, shows, "an error page"] as const,
+      [brokerId, shows, "an unknown page"] as const,
+      [brokerId, shows, "the last page"] as const,
     ]),
-  )(
-    "Spec 036 AC-1: whether a %s search proves nothing if page 2 answers with HTTP %i",
-    async (brokerId, status, html, expected) => {
-      const answer = (url: string) =>
-        url.endsWith("/page-2") ? { status, html } : { status: 200, html: FIRST_PAGE };
+  ])(
+    "Spec 036 AC-1: whether a %s search proves nothing if the browser shows %s and page 2 is %s",
+    async (brokerId, shows, secondPage) => {
+      const { provesNothing, ...pageTwo } = PAGE_2[secondPage];
+      const answer = (url: string) => (url.endsWith("/page-2") ? pageTwo : { status: 200, html: FIRST_PAGE });
+      const browserAnswer = (url: string) =>
+        shows === "the results" ? answer(url) : { status: 403, html: BLOCKED[shows] };
+      const readBySolver: string[] = [];
       let shown = "";
       const page = {
         ...pageWith(200),
         goto: async (url: string) => {
           shown = url;
-          return { status: () => answer(url).status };
+          return { status: () => browserAnswer(url).status };
         },
-        content: async () => answer(shown).html,
+        content: async () => browserAnswer(shown).html,
         url: () => shown,
       } as unknown as Page;
       vi.stubEnv("ABROGARE_BUILTIN_SOLVER", "1");
       setBuiltinSolverExecutorForTesting({
-        solvePage: async (url) => ({
-          url,
-          status: answer(url).status,
-          headers: {},
-          response: answer(url).html,
-          cookies: [],
-          userAgent: "test",
-        }),
+        solvePage: async (url) => {
+          readBySolver.push(url);
+          return {
+            url,
+            status: answer(url).status,
+            headers: {},
+            response: answer(url).html,
+            cookies: [],
+            userAgent: "test",
+          };
+        },
         solveTurnstile: async () => {
           throw new Error("No Turnstile in this test.");
         },
@@ -258,7 +287,8 @@ describe("Spec 036: a results page that failed to load", () => {
       const search = await runRemoval(adapter, page, person, { dryRun: true });
       expect(search.status).toBe("no_match_found");
       expect(search.scoredCandidates).toHaveLength(1);
-      expect(isInconclusiveSearch(search)).toBe(expected);
+      expect([shown, ...readBySolver].some((url) => url.endsWith("/page-2"))).toBe(true);
+      expect(isInconclusiveSearch(search)).toBe(provesNothing);
     },
   );
 

@@ -10,7 +10,7 @@ import { assertPageLoaded, currentPageStatus } from "./detection.js";
 import type { SearchCandidate } from "./matching.js";
 import type { PiiProfile } from "../pii.js";
 import { getTurnstileSolverClientFromEnv, TurnstileSolverError } from "../turnstile-solver.js";
-import { resolveChallengePageSolver, resolveTurnstileSolver } from "../builtin-solver.js";
+import { resolveChallengePageSolver, resolveTurnstileSolver, type ChallengePageSolver } from "../builtin-solver.js";
 import { solveTurnstileOnPage } from "../turnstile-page-helper.js";
 import { toUsStateCode } from "./us-states.js";
 import { collectPaginatedCandidates } from "./pagination.js";
@@ -84,6 +84,11 @@ function decodeBase64Href(encoded: string | undefined): string | undefined {
     // Ignore malformed base64 href attributes.
   }
   return undefined;
+}
+
+/** Whether ThatsThem says that it has nobody by this name. */
+function showsNoRecords(status: number, html: string): boolean {
+  return status === 404 || /found\s+0\s+results|no\s+records?\s+found|couldn['’]t\s+find/i.test(html);
 }
 
 /**
@@ -269,6 +274,45 @@ export class ThatsThemAdapter implements BrokerAdapter {
       let status = res?.status() ?? 0;
       let wafState = detectThatsThemWafState(html);
       const wasChallenged = status === 403 || wafState !== "ok";
+      let firstPageSolver: ChallengePageSolver | undefined;
+
+      const openInBrowser = async (url: string) => {
+        const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 25000 });
+        await page.waitForTimeout(1200);
+        return { status: response?.status() ?? 0, response: await page.content() };
+      };
+      // If a solver read page 1, the browser is blocked, so the solver has to read the other pages too.
+      const readAllPages = async (firstPageHtml: string, solver?: ChallengePageSolver) => {
+        const finalUrl = (requestedUrl: string) =>
+          (!solver && typeof page.url === "function" ? page.url() : "") || requestedUrl;
+        const paginated = await collectPaginatedCandidates({
+          initialUrl: finalUrl(targetUrl),
+          maxPages: 5,
+          delayBeforeNextPage: async () => {
+            await page.waitForTimeout(1000 + Math.floor(Math.random() * 800));
+          },
+          fetchPage: async (url, pageNumber) => {
+            if (pageNumber === 1) return { html: firstPageHtml, finalUrl: finalUrl(targetUrl) };
+            const next = await (solver ? solver.solve(url) : openInBrowser(url));
+            const nextWaf = detectThatsThemWafState(next.response);
+            if (next.status === 429 || nextWaf !== "ok") {
+              throw new Error(`Pagination stopped on page ${pageNumber} (${nextWaf})`);
+            }
+            if (parseThatsThemResults(next.response).length === 0) {
+              assertPageLoaded(next.status, this.brokerName, {
+                transport: solver?.transport ?? "playwright",
+                targetUrl: url,
+              });
+              if (wasChallenged && !showsNoRecords(next.status, next.response)) {
+                throw new Error(`Pagination stopped on page ${pageNumber} (unknown page)`);
+              }
+            }
+            return { html: next.response, finalUrl: finalUrl(url) };
+          },
+          parsePage: (pageHtml) => parseThatsThemResults(pageHtml),
+        });
+        return paginated.candidates;
+      };
 
       // Give transient auto-pass "Checking your browser / Redirecting..." interstitial time to settle.
       if (wafState === "checking") {
@@ -321,6 +365,7 @@ export class ThatsThemAdapter implements BrokerAdapter {
               html = solution.response;
               status = solution.status;
               wafState = detectThatsThemWafState(html);
+              firstPageSolver = pageSolver;
             } catch (err) {
               if (err instanceof SearchBlockedError) throw err;
               throw new SearchBlockedError(
@@ -348,33 +393,7 @@ export class ThatsThemAdapter implements BrokerAdapter {
       }
 
       const parsed = parseThatsThemResults(html);
-      if (parsed.length > 0) {
-        const paginated = await collectPaginatedCandidates({
-          initialUrl: (typeof page.url === "function" ? page.url() : "") || targetUrl,
-          maxPages: 5,
-          delayBeforeNextPage: async () => {
-            await page.waitForTimeout(1000 + Math.floor(Math.random() * 800));
-          },
-          fetchPage: async (url, pageNumber) => {
-            if (pageNumber === 1) {
-              return { html, finalUrl: (typeof page.url === "function" ? page.url() : "") || targetUrl };
-            }
-            const nextRes = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 25000 });
-            await page.waitForTimeout(1200);
-            const nextHtml = await page.content();
-            const nextWaf = detectThatsThemWafState(nextHtml);
-            if ((nextRes?.status() ?? 0) === 429 || nextWaf !== "ok") {
-              throw new Error(`Pagination stopped on page ${pageNumber} (${nextWaf})`);
-            }
-            if (parseThatsThemResults(nextHtml).length === 0) {
-              assertPageLoaded(nextRes?.status() ?? 0, this.brokerName, { transport: "playwright", targetUrl: url });
-            }
-            return { html: nextHtml, finalUrl: (typeof page.url === "function" ? page.url() : "") || url };
-          },
-          parsePage: (pageHtml) => parseThatsThemResults(pageHtml),
-        });
-        return paginated.candidates;
-      }
+      if (parsed.length > 0) return await readAllPages(html, firstPageSolver);
 
       if (status === 403) {
         const pageSolver = resolveChallengePageSolver();
@@ -389,8 +408,8 @@ export class ThatsThemAdapter implements BrokerAdapter {
               );
             }
             const solvedParsed = parseThatsThemResults(solution.response);
-            if (solvedParsed.length > 0) return solvedParsed;
-            if (/found\s+0\s+results|no\s+records?\s+found|couldn['’]t\s+find/i.test(solution.response) || solution.status === 404) {
+            if (solvedParsed.length > 0) return await readAllPages(solution.response, pageSolver);
+            if (showsNoRecords(solution.status, solution.response)) {
               assertPageLoaded(solution.status, this.brokerName, { transport: pageSolver.transport, targetUrl });
               return [];
             }
@@ -412,9 +431,8 @@ export class ThatsThemAdapter implements BrokerAdapter {
         );
       }
 
-      const showsNoRecords =
-        /found\s+0\s+results|no\s+records?\s+found|couldn['’]t\s+find/i.test(html) || status === 404;
-      if (wafState === "checking" && !showsNoRecords) {
+      const isEmptyResult = showsNoRecords(status, html);
+      if (wafState === "checking" && !isEmptyResult) {
         throw new SearchBlockedError(
           "WAF_INTERSTITIAL_TIMEOUT",
           "That'sThem browser check did not finish redirecting in time.",
@@ -423,7 +441,7 @@ export class ThatsThemAdapter implements BrokerAdapter {
       }
 
       assertPageLoaded(status, this.brokerName, { transport: "playwright", targetUrl });
-      if (wasChallenged && !showsNoRecords) {
+      if (wasChallenged && !isEmptyResult) {
         throw new SearchBlockedError(
           "UNVERIFIED_RESULT_DOM",
           "That'sThem showed an unknown page after its browser check.",

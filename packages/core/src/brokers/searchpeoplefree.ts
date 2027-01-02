@@ -277,6 +277,10 @@ export class SearchPeopleFreeAdapter implements BrokerAdapter {
       );
     };
 
+    const waitBeforeNextPage = async () => {
+      await page.waitForTimeout(900 + Math.floor(Math.random() * 800));
+    };
+
     const useFlareSolverr = async (
       targetUrl: string,
     ): Promise<{ candidates: SearchCandidate[]; verifiedEmpty: boolean }> => {
@@ -290,7 +294,24 @@ export class SearchPeopleFreeAdapter implements BrokerAdapter {
       }
       try {
         const solution = await client.solve(targetUrl);
-        return evaluateResponse(solution.status ?? 0, solution.response ?? "", client.transport, targetUrl);
+        const firstPageHtml = solution.response ?? "";
+        const firstPage = evaluateResponse(solution.status ?? 0, firstPageHtml, client.transport, targetUrl);
+        if (firstPage.candidates.length === 0) return firstPage;
+        // The browser is blocked, so the solver has to read the other pages too.
+        const paginated = await collectPaginatedCandidates({
+          initialUrl: targetUrl,
+          maxPages: 5,
+          delayBeforeNextPage: waitBeforeNextPage,
+          fetchPage: async (url, pageNumber) => {
+            if (pageNumber === 1) return { html: firstPageHtml, finalUrl: targetUrl };
+            const next = await client.solve(url);
+            const html = next.response ?? "";
+            evaluateResponse(next.status ?? 0, html, client.transport, url);
+            return { html, finalUrl: url };
+          },
+          parsePage: (pageHtml) => parseSearchPeopleFreeResults(pageHtml),
+        });
+        return { candidates: paginated.candidates, verifiedEmpty: false };
       } catch (err) {
         if (err instanceof SearchBlockedError) throw err;
         const rateLimited = /429|too many requests|rate[- ]?limit/i.test(
@@ -328,9 +349,7 @@ export class SearchPeopleFreeAdapter implements BrokerAdapter {
       const paginated = await collectPaginatedCandidates({
         initialUrl: (typeof page.url === "function" ? page.url() : "") || targetUrl,
         maxPages: 5,
-        delayBeforeNextPage: async () => {
-          await page.waitForTimeout(900 + Math.floor(Math.random() * 800));
-        },
+        delayBeforeNextPage: waitBeforeNextPage,
         fetchPage: async (url, pageNumber) => {
           if (pageNumber === 1) {
             return { html, finalUrl: (typeof page.url === "function" ? page.url() : "") || targetUrl };
