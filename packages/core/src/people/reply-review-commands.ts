@@ -108,83 +108,83 @@ export async function saveReplySync(
     return { household: null, requestSaved: false, newQuestions: 0 };
   }
 
-  const household = await store.load();
-  const reviews = new Map((household.replyReviews ?? []).map((review) => [review.id, review]));
-  const current = household.people.find((person) => person.id === personId)?.brokerRunHistory[brokerId]?.emailRequest;
-  const isOutdated = haveRequestsChanged(household, synced.attribution);
-  const isUnchanged =
-    isDeepStrictEqual(current, basedOn) &&
-    (isAnswer || !isOutdated) &&
-    (input.mayChangeRequest?.(household) ?? true);
-  const nowIso = (input.now ?? new Date()).toISOString();
-  const candidate = { personId, brokerId, ref: basedOn.ref };
-  const before = {
-    state: basedOn.state,
-    refusalCount: basedOn.refusalCount,
-    lastUpdatedAt: basedOn.lastUpdatedAt,
-  };
-
-  let changed = false;
   let requestSaved = false;
-  const put = (review: ReplyReview) => {
-    reviews.set(review.id, review);
-    changed = true;
-  };
+  let newQuestions = 0;
+  const saved = await store.update((household) => {
+    const reviews = new Map((household.replyReviews ?? []).map((review) => [review.id, review]));
+    const current = household.people.find((person) => person.id === personId)?.brokerRunHistory[brokerId]?.emailRequest;
+    const isOutdated = haveRequestsChanged(household, synced.attribution);
+    const isUnchanged =
+      isDeepStrictEqual(current, basedOn) &&
+      (isAnswer || !isOutdated) &&
+      (input.mayChangeRequest?.(household) ?? true);
+    const nowIso = (input.now ?? new Date()).toISOString();
+    const candidate = { personId, brokerId, ref: basedOn.ref };
+    const before = {
+      state: basedOn.state,
+      refusalCount: basedOn.refusalCount,
+      lastUpdatedAt: basedOn.lastUpdatedAt,
+    };
 
-  if (isAnswer) {
-    const question = reviews.get(assignReplyId);
-    if (question?.status !== "pending") throw new ReplyReviewNotPendingError();
-    if (!isUnchanged || !question.candidates.some((entry) => isDeepStrictEqual(entry, candidate))) {
-      throw new ReplyRequestChangedError();
-    }
-    requestSaved = synced.assignment === "applied";
-    put(
-      decide(question, {
-        kind: "assigned",
-        ref: basedOn.ref,
-        decidedAt: requestSaved ? synced.updatedRequest.lastUpdatedAt : nowIso,
-        ...(requestSaved ? { before } : {}),
-      }),
-    );
-  } else if (synced.appliedReplyId && isUnchanged) {
-    requestSaved = !reviews.has(synced.appliedReplyId);
-  }
+    let changed = false;
+    const put = (review: ReplyReview) => {
+      reviews.set(review.id, review);
+      changed = true;
+    };
 
-  if (isUnchanged) {
-    for (const reply of synced.newlyMatched) {
-      if (reviews.has(reply.id)) continue;
-      const isApplied = requestSaved && reply.id === synced.appliedReplyId;
-      const review: ReplyReview = { ...reply, status: "pending", candidates: [candidate], createdAt: nowIso };
+    if (isAnswer) {
+      const question = reviews.get(assignReplyId);
+      if (question?.status !== "pending") throw new ReplyReviewNotPendingError();
+      if (!isUnchanged || !question.candidates.some((entry) => isDeepStrictEqual(entry, candidate))) {
+        throw new ReplyRequestChangedError();
+      }
+      requestSaved = synced.assignment === "applied";
       put(
-        decide(review, {
-          kind: "applied",
+        decide(question, {
+          kind: "assigned",
           ref: basedOn.ref,
-          decidedAt: isApplied ? synced.updatedRequest.lastUpdatedAt : nowIso,
-          ...(isApplied ? { before } : {}),
+          decidedAt: requestSaved ? synced.updatedRequest.lastUpdatedAt : nowIso,
+          ...(requestSaved ? { before } : {}),
         }),
       );
+    } else if (synced.appliedReplyId && isUnchanged) {
+      requestSaved = !reviews.has(synced.appliedReplyId);
     }
-  }
 
-  let newQuestions = 0;
-  for (const question of synced.unclearReplies) {
-    if (isOutdated || reviews.has(question.id)) continue;
-    put(question);
-    newQuestions += 1;
-  }
+    if (isUnchanged) {
+      for (const reply of synced.newlyMatched) {
+        if (reviews.has(reply.id)) continue;
+        const isApplied = requestSaved && reply.id === synced.appliedReplyId;
+        const review: ReplyReview = { ...reply, status: "pending", candidates: [candidate], createdAt: nowIso };
+        put(
+          decide(review, {
+            kind: "applied",
+            ref: basedOn.ref,
+            decidedAt: isApplied ? synced.updatedRequest.lastUpdatedAt : nowIso,
+            ...(isApplied ? { before } : {}),
+          }),
+        );
+      }
+    }
 
-  if (!changed && !requestSaved) return { household, requestSaved, newQuestions };
+    for (const question of synced.unclearReplies) {
+      if (isOutdated || reviews.has(question.id)) continue;
+      put(question);
+      newQuestions += 1;
+    }
 
-  const setRequest = input.keepRunStatus ? withOnlyEmailRequest : withBrokerEmailRequest;
-  const updated = requestSaved
-    ? setRequest(household, personId, brokerId, synced.updatedRequest)
-    : household;
-  const next = {
-    ...updated,
-    replyReviews: pruneReplyReviews(reviews.values(), updated, Date.parse(nowIso)),
-  };
-  await store.save(next);
-  return { household: next, requestSaved, newQuestions };
+    if (!changed && !requestSaved) return undefined;
+
+    const setRequest = input.keepRunStatus ? withOnlyEmailRequest : withBrokerEmailRequest;
+    const updated = requestSaved
+      ? setRequest(household, personId, brokerId, synced.updatedRequest)
+      : household;
+    return {
+      ...updated,
+      replyReviews: pruneReplyReviews(reviews.values(), updated, Date.parse(nowIso)),
+    };
+  });
+  return { household: saved, requestSaved, newQuestions };
 }
 
 export interface SaveLinkResultInput {
@@ -213,27 +213,32 @@ export async function saveLinkResult(
   input: SaveLinkResultInput,
 ): Promise<BrokerEmailRequest | undefined> {
   const { personId, brokerId, basedOn, url, result } = input;
-  const household = await store.load();
-  const current = household.people.find((person) => person.id === personId)?.brokerRunHistory[brokerId]?.emailRequest;
-  if (current?.ref !== basedOn.ref || current.pendingConfirmationUrl !== basedOn.pendingConfirmationUrl) {
-    return undefined;
-  }
+  let saved: BrokerEmailRequest | undefined;
+  await store.update((household) => {
+    const current = household.people.find((person) => person.id === personId)?.brokerRunHistory[brokerId]?.emailRequest;
+    if (current?.ref !== basedOn.ref || current.pendingConfirmationUrl !== basedOn.pendingConfirmationUrl) {
+      return undefined;
+    }
 
-  const confirmed = result.confirmed && result.finalDomainTrusted;
-  // A link that works only once fails the second time, but it was still confirmed.
-  if (!confirmed && current.confirmationLinkStatus === "confirmed") return current;
+    const confirmed = result.confirmed && result.finalDomainTrusted;
+    // A link that works only once fails the second time, but it was still confirmed.
+    if (!confirmed && current.confirmationLinkStatus === "confirmed") {
+      saved = current;
+      return undefined;
+    }
 
-  const updated: BrokerEmailRequest = confirmed
-    ? {
-        ...current,
-        state: current.state === "click_link" ? "received" : current.state,
-        pendingConfirmationUrl: url,
-        confirmationLinkStatus: "confirmed",
-        confirmationLinkVerifiedAt: (input.now ?? new Date()).toISOString(),
-      }
-    : { ...current, confirmationLinkStatus: result.finalDomainTrusted === false ? "blocked" : "failed" };
-  await store.save(withOnlyEmailRequest(household, personId, brokerId, updated));
-  return updated;
+    saved = confirmed
+      ? {
+          ...current,
+          state: current.state === "click_link" ? "received" : current.state,
+          pendingConfirmationUrl: url,
+          confirmationLinkStatus: "confirmed",
+          confirmationLinkVerifiedAt: (input.now ?? new Date()).toISOString(),
+        }
+      : { ...current, confirmationLinkStatus: result.finalDomainTrusted === false ? "blocked" : "failed" };
+    return withOnlyEmailRequest(household, personId, brokerId, saved);
+  });
+  return saved;
 }
 
 /** Records the user's answer that a reply is about none of the possible requests. */
@@ -242,16 +247,17 @@ export async function dismissReplyReview(
   reviewId: string,
   now: Date = new Date(),
 ): Promise<void> {
-  const household = await store.load();
-  const reviews = household.replyReviews ?? [];
-  if (!reviews.some((review) => review.id === reviewId && review.status === "pending")) {
-    throw new ReplyReviewNotPendingError();
-  }
-  await store.save({
-    ...household,
-    replyReviews: reviews.map((review) =>
-      review.id === reviewId ? decide(review, { kind: "dismissed", decidedAt: now.toISOString() }) : review,
-    ),
+  await store.update((household) => {
+    const reviews = household.replyReviews ?? [];
+    if (!reviews.some((review) => review.id === reviewId && review.status === "pending")) {
+      throw new ReplyReviewNotPendingError();
+    }
+    return {
+      ...household,
+      replyReviews: reviews.map((review) =>
+        review.id === reviewId ? decide(review, { kind: "dismissed", decidedAt: now.toISOString() }) : review,
+      ),
+    };
   });
 }
 

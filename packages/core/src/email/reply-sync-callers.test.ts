@@ -7,8 +7,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { BrokerThrottler } from "../brokers/throttler.js";
 import type { BrokerAdapter } from "../brokers/types.js";
 import { createAbrogareMcpServer } from "../mcp/server.js";
-import type { PeopleStore } from "../people/store.js";
-import type { Household, PersonRecord } from "../people/types.js";
+import { MemoryPeopleStore } from "../people/testing.js";
+import type { PersonRecord } from "../people/types.js";
 import { InAppScheduler } from "../scheduling/in-app-scheduler.js";
 import type { FetchedImapReply } from "./imap-transport.js";
 
@@ -75,19 +75,11 @@ const ABOUT_BLAKE = reply({ subject: "Re: Data Deletion Request [Ref: req-bbbbbb
 
 describe("reply sync callers use reply attribution (Spec 030)", () => {
   let dir: string;
-  let store: PeopleStore;
+  let store: MemoryPeopleStore;
 
-  beforeEach(async () => {
+  beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "abrogare-reply-callers-"));
-    let vault: Household = { people: [], relationships: [] };
-    store = {
-      name: "memory",
-      load: async () => structuredClone(vault),
-      save: async (next) => {
-        vault = structuredClone(next);
-      },
-    };
-    await store.save({
+    store = new MemoryPeopleStore({
       people: [member(ALICE, "Alice", "req-aaaaaaaa"), member(BLAKE, "Blake", "req-bbbbbbbb")],
       relationships: [],
       settings: {
@@ -119,16 +111,13 @@ describe("reply sync callers use reply attribution (Spec 030)", () => {
 
   /** Fails on any vault write made outside the lock, and counts the writes. */
   function lockedStore() {
-    const inner = store;
+    const commit = store.commit.bind(store);
     let isLocked = false;
     let writes = 0;
-    store = {
-      ...inner,
-      save: async (next) => {
-        expect(isLocked).toBe(true);
-        writes += 1;
-        await inner.save(next);
-      },
+    store.commit = async (next, options) => {
+      expect(isLocked).toBe(true);
+      writes += 1;
+      await commit(next, options);
     };
     const serializeSave = async <T>(fn: () => Promise<T>): Promise<T> => {
       isLocked = true;
@@ -235,7 +224,7 @@ describe("reply sync callers use reply attribution (Spec 030)", () => {
   it("Spec 030 AC-5: the in-app scheduler opens a one-time link only after its reply is saved", async () => {
     const household = await store.load();
     household.settings!.emailTransport!.confirmLinksAutomatically = true;
-    await store.save(household);
+    store.household = household;
     const url = "https://www.spokeo.com/optout/confirm?token=synthetic";
     const linkReply = reply({ subject: "Ref: req-bbbbbbbb", text: `Please click the link to confirm your removal request:\n${url}` });
     const linkOf = async () => {
@@ -254,7 +243,7 @@ describe("reply sync callers use reply attribution (Spec 030)", () => {
       if (++fetches !== 2) return [];
       const current = await store.load();
       current.people[0]!.brokerRunHistory.spokeo!.emailRequest!.ref = "req-cccccccc";
-      await store.save(current);
+      store.household = current;
       return [linkReply];
     };
     await runScheduler(replaceAlice, undefined, click);

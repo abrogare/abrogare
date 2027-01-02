@@ -6,7 +6,7 @@ import { syncBrokerRepliesViaImap, type ResolvedEmailTransportConfig } from "./e
 import type { FetchedImapReply } from "./imap-transport.js";
 import { saveBrokerEmailRequest } from "../people/person-commands.js";
 import { dismissReplyReview, saveReplySync } from "../people/reply-review-commands.js";
-import type { PeopleStore } from "../people/store.js";
+import { MemoryPeopleStore } from "../people/testing.js";
 import { buildHouseholdDashboard } from "../dashboard/summary.js";
 import { mergeHouseholds } from "../sync/e2ee-envelope.js";
 import { attributeReply, buildReplyAttributionContext, replyReviewId } from "./reply-attribution.js";
@@ -187,17 +187,6 @@ describe("reply attribution (Spec 030)", () => {
     return result.kind === "unclear" ? result.candidates.map((c) => c.ref) : null;
   }
 
-  function memoryStore(initial: Household): PeopleStore & { current: () => Household } {
-    let saved = initial;
-    return {
-      load: async () => structuredClone(saved),
-      save: async (next: Household) => {
-        saved = structuredClone(next);
-      },
-      current: () => saved,
-    } as PeopleStore & { current: () => Household };
-  }
-
   function setRequest(h: Household, personId: string, brokerId: string, change: Partial<BrokerEmailRequest>) {
     const entry = h.people.find((p) => p.id === personId)!.brokerRunHistory[brokerId]!;
     entry.emailRequest = { ...entry.emailRequest!, ...change };
@@ -205,12 +194,12 @@ describe("reply attribution (Spec 030)", () => {
 
   /** One full mailbox check: read the vault, fetch, decide, and save. */
   async function syncAndSave(
-    store: ReturnType<typeof memoryStore>,
+    store: MemoryPeopleStore,
     personId: string,
     replies: FetchedImapReply[],
     options: { assignReplyId?: string; now?: Date } = {},
   ) {
-    const h = store.current();
+    const h = store.household;
     const synced = await sync(h, personId, "spokeo", replies, options);
     await saveReplySync(store, {
       personId,
@@ -389,18 +378,18 @@ describe("reply attribution (Spec 030)", () => {
   });
 
   it("Spec 030 AC-5: a saved question or answer holds after a request closes or its member is removed", async () => {
-    const store = memoryStore(household());
+    const store = new MemoryPeopleStore(household());
     await syncAndSave(store, ALICE, [reply()]);
     await syncAndSave(store, BLAKE, [reply()]);
-    expect(store.current().replyReviews).toHaveLength(1);
+    expect(store.household.replyReviews).toHaveLength(1);
 
-    const withoutAlice = structuredClone(store.current());
+    const withoutAlice = structuredClone(store.household);
     withoutAlice.people = withoutAlice.people.filter((p) => p.id === BLAKE);
     const blake = await sync(withoutAlice, BLAKE, "spokeo", [reply()]);
     expect([blake.updatedRequest.state, blake.unclearReplies]).toEqual(["sent", []]);
 
     await dismissReplyReview(store, replyReviewId(reply()), NOW);
-    expect(attribute(store.current(), reply())).toBeNull();
+    expect(attribute(store.household, reply())).toBeNull();
     await expect(dismissReplyReview(store, replyReviewId(reply()), NOW)).rejects.toThrow("already answered");
   });
 
@@ -408,55 +397,55 @@ describe("reply attribution (Spec 030)", () => {
     const h = household();
     setRequest(h, BLAKE, "spokeo", { sentAt: "2026-12-10T18:00:00.000Z" });
     h.people = h.people.filter((p) => p.id === ALICE);
-    const store = memoryStore(h);
+    const store = new MemoryPeopleStore(h);
     await syncAndSave(store, ALICE, [reply()]);
-    expect(spokeoStates(store.current())).toEqual(["done_claimed"]);
+    expect(spokeoStates(store.household)).toEqual(["done_claimed"]);
 
     const blake = person(BLAKE, "Blake", {
       spokeo: request("req-bbbbbbbb", "spokeo", "plus_subaddress", { sentAt: "2026-12-10T18:00:00.000Z" }),
     });
-    await store.save({ ...store.current(), people: [blake] });
+    store.household = { ...store.household, people: [blake] };
     await syncAndSave(store, BLAKE, [reply()]);
-    expect(spokeoStates(store.current())).toEqual(["sent"]);
+    expect(spokeoStates(store.household)).toEqual(["sent"]);
   });
 
   it("Spec 030 AC-5: an answer is kept while the email can still be found, then dropped", async () => {
-    const store = memoryStore(household());
+    const store = new MemoryPeopleStore(household());
     await syncAndSave(store, ALICE, [reply()]);
     await dismissReplyReview(store, replyReviewId(reply()), NOW);
 
     // Both requests are replaced, and an unrelated reply triggers a save.
-    const replaced = structuredClone(store.current());
+    const replaced = structuredClone(store.household);
     setRequest(replaced, ALICE, "spokeo", { ref: "req-eeeeeeee", sentAt: NOW.toISOString() });
     setRequest(replaced, BLAKE, "spokeo", { ref: "req-ffffffff", sentAt: NOW.toISOString() });
     setRequest(replaced, ALICE, "acxiom", { sentAt: NOW.toISOString() });
-    await store.save(replaced);
+    store.household = replaced;
     const unrelated = (n: number, ref: string) => reply({ messageId: `<later-${n}@spokeo.example>`, subject: `Ref: ${ref}` });
     await syncAndSave(store, ALICE, [unrelated(1, "req-eeeeeeee")]);
-    expect(attribute(store.current(), reply())).toBeNull();
+    expect(attribute(store.household, reply())).toBeNull();
     await syncAndSave(store, BLAKE, [reply()]);
-    expect(spokeoStates(store.current())[1]).toBe("sent");
+    expect(spokeoStates(store.household)[1]).toBe("sent");
 
     // A mailbox check starts one day before the oldest request, so months later it cannot return.
     const muchLater = new Date("2027-03-01T12:00:00.000Z");
-    const resent = structuredClone(store.current());
+    const resent = structuredClone(store.household);
     for (const [id, brokerId] of OPEN_REQUESTS) setRequest(resent, id, brokerId, { sentAt: muchLater.toISOString() });
-    await store.save(resent);
+    store.household = resent;
     await syncAndSave(store, BLAKE, [unrelated(2, "req-ffffffff")], { now: muchLater });
-    expect(store.current().replyReviews!.map((review) => review.createdAt)).toEqual([muchLater.toISOString()]);
+    expect(store.household.replyReviews!.map((review) => review.createdAt)).toEqual([muchLater.toISOString()]);
   });
 
   it("Spec 030 AC-5: a result based on an outdated request is not saved", async () => {
-    const store = memoryStore(household());
-    const before = store.current();
+    const store = new MemoryPeopleStore(household());
+    const before = store.household;
     const synced = await sync(before, ALICE, "spokeo", [reply({ subject: "Ref: req-aaaaaaaa", text: WANTS_ID })]);
     const changed = structuredClone(before);
     setRequest(changed, ALICE, "spokeo", { state: "done_claimed" });
-    await store.save(changed);
+    store.household = changed;
 
     const input = { personId: ALICE, brokerId: "spokeo", basedOn: requestOf(before, ALICE, "spokeo"), synced, now: NOW };
     expect((await saveReplySync(store, input)).requestSaved).toBe(false);
-    expect(store.current()).toEqual(changed);
+    expect(store.household).toEqual(changed);
   });
 
   const CLOSED = { state: "done_claimed", lastUpdatedAt: "2026-12-11T12:00:00.000Z" } as const;
@@ -470,21 +459,21 @@ describe("reply attribution (Spec 030)", () => {
     const start = household();
     if (change.startsWith("was added")) start.people[1]!.brokerRunHistory = { spokeo: { lastStatus: "error" } };
     else setRequest(start, BLAKE, "spokeo", { state: "done_claimed", lastUpdatedAt: "2026-12-02T12:00:00.000Z" });
-    const store = memoryStore(start);
+    const store = new MemoryPeopleStore(start);
     const synced = await sync(start, ALICE, "spokeo", [reply()]);
     expect(synced.updatedRequest.state).toBe("done_claimed");
 
     const changed = structuredClone(start);
     apply(changed);
-    await store.save(changed);
+    store.household = changed;
     const input = { personId: ALICE, brokerId: "spokeo", basedOn: requestOf(start, ALICE, "spokeo"), synced, now: NOW };
     expect(await saveReplySync(store, input)).toMatchObject({ requestSaved: false, newQuestions: 0 });
-    expect(store.current()).toEqual(changed);
+    expect(store.household).toEqual(changed);
 
     // The next check sees both requests, so it asks.
     await syncAndSave(store, ALICE, [reply()]);
-    expect(spokeoStates(store.current())).toEqual(["sent", blakeState]);
-    expect(store.current().replyReviews!.map((review) => [review.status, review.candidates.length])).toEqual([["pending", 2]]);
+    expect(spokeoStates(store.household)).toEqual(["sent", blakeState]);
+    expect(store.household.replyReviews!.map((review) => [review.status, review.candidates.length])).toEqual([["pending", 2]]);
   });
 
   it("Spec 030 AC-5: a result is dropped when another broker's address changed during the mailbox check", async () => {
@@ -494,65 +483,65 @@ describe("reply attribution (Spec 030)", () => {
     };
     const saved = { createdAt: NOW.toISOString(), updatedAt: NOW.toISOString() };
     start.customBrokers = [{ id: "custom-other", name: "Other Broker", complianceEmail: "desk@other.example", ...saved }];
-    const store = memoryStore(start);
+    const store = new MemoryPeopleStore(start);
     const message = reply({ to: "optout@example.com" });
     const synced = await sync(start, ALICE, "spokeo", [message]);
     expect(synced.updatedRequest.state).toBe("done_claimed");
 
     const changed = structuredClone(start);
     changed.customBrokers![0]!.complianceEmail = "desk@spokeo.example";
-    await store.save(changed);
+    store.household = changed;
     const input = { personId: ALICE, brokerId: "spokeo", basedOn: requestOf(start, ALICE, "spokeo"), synced, now: NOW };
     expect((await saveReplySync(store, input)).requestSaved).toBe(false);
-    expect(store.current()).toEqual(changed);
+    expect(store.household).toEqual(changed);
     await syncAndSave(store, ALICE, [message]);
-    expect(requestOf(store.current(), ALICE, "spokeo").state).toBe("sent");
-    expect(store.current().replyReviews!.map((review) => [review.status, review.candidates.length])).toEqual([["pending", 2]]);
+    expect(requestOf(store.household, ALICE, "spokeo").state).toBe("sent");
+    expect(store.household.replyReviews!.map((review) => [review.status, review.candidates.length])).toEqual([["pending", 2]]);
   });
 
   it("Spec 030 AC-5: a question is not saved with outdated choices, but the user's own answer is saved", async () => {
     const start = household();
-    const store = memoryStore(start);
+    const store = new MemoryPeopleStore(start);
     const input = { personId: ALICE, brokerId: "spokeo", basedOn: requestOf(start, ALICE, "spokeo"), now: NOW };
     const question = await sync(start, ALICE, "spokeo", [reply()]);
     expect(question.unclearReplies).toHaveLength(1);
 
     const replaced = structuredClone(start);
     setRequest(replaced, BLAKE, "spokeo", { ref: "req-eeeeeeee" });
-    await store.save(replaced);
+    store.household = replaced;
     expect((await saveReplySync(store, { ...input, synced: question })).newQuestions).toBe(0);
-    expect(store.current()).toEqual(replaced);
+    expect(store.household).toEqual(replaced);
     await syncAndSave(store, ALICE, [reply()]);
-    expect(store.current().replyReviews![0]!.candidates.map((c) => c.ref)).toEqual(["req-aaaaaaaa", "req-eeeeeeee"]);
+    expect(store.household.replyReviews![0]!.candidates.map((c) => c.ref)).toEqual(["req-aaaaaaaa", "req-eeeeeeee"]);
 
     // The user chose Alice, so another request that is sent meanwhile does not matter.
     const assignReplyId = replyReviewId(reply());
-    const answer = await sync(store.current(), ALICE, "spokeo", [reply()], { assignReplyId });
-    const added = structuredClone(store.current());
+    const answer = await sync(store.household, ALICE, "spokeo", [reply()], { assignReplyId });
+    const added = structuredClone(store.household);
     setRequest(added, BLAKE, "spokeo", { ref: "req-ffffffff" });
-    await store.save(added);
+    store.household = added;
     expect((await saveReplySync(store, { ...input, synced: answer, assignReplyId })).requestSaved).toBe(true);
-    expect(spokeoStates(store.current())).toEqual(["done_claimed", "sent"]);
+    expect(spokeoStates(store.household)).toEqual(["done_claimed", "sent"]);
   });
 
   it("Spec 030 AC-3: an unclear reply about done requests is asked about once one of them reopens", async () => {
-    const store = memoryStore(household());
+    const store = new MemoryPeopleStore(household());
     const forAlice = reply({ messageId: "<a@spokeo.example>", subject: "Ref: req-aaaaaaaa" });
     const forBlake = reply({ messageId: "<b@spokeo.example>", subject: "Ref: req-bbbbbbbb" });
     await syncAndSave(store, ALICE, [forAlice]);
     await syncAndSave(store, BLAKE, [forBlake, forAlice]);
-    expect(spokeoStates(store.current())).toEqual(["done_claimed", "done_claimed"]);
+    expect(spokeoStates(store.household)).toEqual(["done_claimed", "done_claimed"]);
 
     const refusal = reply({ messageId: "<no@spokeo.example>", subject: "Ref: req-aaaaaaaa", text: "We are unable to process your request and must decline it." });
     const mail = [refusal, reply(), forBlake, forAlice];
-    const pending = () => store.current().replyReviews!.filter((review) => review.status === "pending").length;
+    const pending = () => store.household.replyReviews!.filter((review) => review.status === "pending").length;
     await syncAndSave(store, ALICE, mail);
-    const reopened = store.current().people;
-    expect(requestOf(store.current(), ALICE, "spokeo").state).not.toBe("done_claimed");
+    const reopened = store.household.people;
+    expect(requestOf(store.household, ALICE, "spokeo").state).not.toBe("done_claimed");
     expect(pending()).toBe(0);
 
     await syncAndSave(store, ALICE, mail);
-    expect(store.current().people).toEqual(reopened);
+    expect(store.household.people).toEqual(reopened);
     expect(pending()).toBe(1);
   });
 
@@ -567,20 +556,20 @@ describe("reply attribution (Spec 030)", () => {
         );
         const ordered = [...checks].sort((a, b) => a.received - b.received);
         const run = async (isVisible: (ref: string | undefined) => boolean) => {
-          const store = memoryStore(household());
+          const store = new MemoryPeopleStore(household());
           for (const { personId, received } of ordered) {
             const visible = mail.slice(0, received).filter((_, n) => isVisible(messages[n]!.ref)).reverse();
             await syncAndSave(store, personId, visible);
-            const saved = store.current();
+            const saved = store.household;
             // Repeating a check applies nothing twice. It may ask about a reply if the first one reopened a request.
             await syncAndSave(store, personId, visible);
-            const repeated = store.current();
+            const repeated = store.household;
             expect(repeated.people).toEqual(saved.people);
             expect(repeated.replyReviews ?? []).toEqual(expect.arrayContaining(saved.replyReviews ?? []));
             await syncAndSave(store, personId, visible);
-            expect(store.current()).toEqual(repeated);
+            expect(store.household).toEqual(repeated);
           }
-          return store.current();
+          return store.household;
         };
         const together = await run(() => true);
         for (const [personId, ownRef] of [[ALICE, "req-aaaaaaaa"], [BLAKE, "req-bbbbbbbb"]] as const) {
@@ -615,20 +604,20 @@ describe("reply attribution (Spec 030)", () => {
   });
 
   it("Spec 030 AC-8: an older reply never undoes a newer one, even once the newer email is gone", async () => {
-    const store = memoryStore(household());
+    const store = new MemoryPeopleStore(household());
     await syncAndSave(store, BLAKE, [reply()]);
     const newer = reply({ messageId: "<newer@spokeo.example>", subject: "Ref: req-bbbbbbbb", date: "Fri, 11 Dec 2026 12:00:00 +0000", text: WANTS_ID });
     const older = reply({ messageId: "<older@spokeo.example>", subject: "Ref: req-bbbbbbbb", date: "Wed, 09 Dec 2026 12:00:00 +0000" });
     await syncAndSave(store, BLAKE, [newer, older]);
-    expect(spokeoStates(store.current())).toEqual(["sent", "wants_id"]);
+    expect(spokeoStates(store.household)).toEqual(["sent", "wants_id"]);
 
     for (const mailbox of [[newer, older], [older]]) {
       await syncAndSave(store, BLAKE, mailbox);
-      expect(spokeoStates(store.current())).toEqual(["sent", "wants_id"]);
+      expect(spokeoStates(store.household)).toEqual(["sent", "wants_id"]);
     }
     const chosen = await syncAndSave(store, BLAKE, [reply()], { assignReplyId: replyReviewId(reply()) });
     expect(chosen.assignment).toBe("recorded");
-    expect(spokeoStates(store.current())).toEqual(["sent", "wants_id"]);
+    expect(spokeoStates(store.household)).toEqual(["sent", "wants_id"]);
   });
 
   it.each([
@@ -639,30 +628,30 @@ describe("reply attribution (Spec 030)", () => {
     async (category, text, ticket) => {
       expect(classifyBrokerReply(text).category).toBe(category);
       const newer = { messageId: "<newer@spokeo.example>", date: "Fri, 11 Dec 2026 12:00:00 +0000", text };
-      const store = memoryStore(household());
+      const store = new MemoryPeopleStore(household());
       const named = [reply({ ...newer, subject: "Ref: req-bbbbbbbb" }), reply({ subject: "Ref: req-bbbbbbbb" })];
       await syncAndSave(store, BLAKE, named);
-      expect(spokeoStates(store.current())).toEqual(["sent", "done_claimed"]);
-      expect(requestOf(store.current(), BLAKE, "spokeo").brokerTicketId).toBe(ticket);
+      expect(spokeoStates(store.household)).toEqual(["sent", "done_claimed"]);
+      expect(requestOf(store.household, BLAKE, "spokeo").brokerTicketId).toBe(ticket);
 
       // The user answers the newer question first.
-      const asked = memoryStore(household());
+      const asked = new MemoryPeopleStore(household());
       const unnamed = [reply(newer), reply()];
       await syncAndSave(asked, BLAKE, unnamed);
       await syncAndSave(asked, BLAKE, unnamed, { assignReplyId: replyReviewId(unnamed[0]!) });
       const older = await syncAndSave(asked, BLAKE, unnamed, { assignReplyId: replyReviewId(unnamed[1]!) });
       expect(older.assignment).toBe("applied");
-      expect(spokeoStates(asked.current())).toEqual(["sent", "done_claimed"]);
+      expect(spokeoStates(asked.household)).toEqual(["sent", "done_claimed"]);
     },
   );
 
   it("Spec 030 AC-7: Needs You shows one question with every possible request until it is moot", async () => {
-    const store = memoryStore(household());
+    const store = new MemoryPeopleStore(household());
     await syncAndSave(store, ALICE, [reply()]);
     const questions = (h: Household) =>
       buildHouseholdDashboard(h, { now: NOW }).needsYou.filter((item) => item.category === "reply_assignment");
 
-    const h = structuredClone(store.current());
+    const h = structuredClone(store.household);
     expect(questions(h)).toHaveLength(1);
     expect(questions(h)[0]).toMatchObject({ actionKind: "assign_reply", replyId: replyReviewId(reply()) });
     expect(questions(h)[0]!.replyChoices!.map((c) => [c.personName, c.brokerId])).toEqual([["Alice Example", "spokeo"], ["Blake Example", "spokeo"]]);
@@ -674,25 +663,25 @@ describe("reply attribution (Spec 030)", () => {
   });
 
   it("Spec 030 AC-5: a question whose requests were all replaced is hidden, and its reply reaches no new request", async () => {
-    const store = memoryStore(household());
+    const store = new MemoryPeopleStore(household());
     await syncAndSave(store, ALICE, [reply()]);
-    const replaced = structuredClone(store.current());
+    const replaced = structuredClone(store.household);
     setRequest(replaced, ALICE, "spokeo", { ref: "req-eeeeeeee" });
     setRequest(replaced, BLAKE, "spokeo", { ref: "req-ffffffff" });
-    await store.save(replaced);
+    store.household = replaced;
 
-    const { needsYou } = buildHouseholdDashboard(store.current(), { now: NOW });
+    const { needsYou } = buildHouseholdDashboard(store.household, { now: NOW });
     expect(needsYou.filter((item) => item.category === "reply_assignment")).toEqual([]);
     await syncAndSave(store, ALICE, [reply()]);
     await syncAndSave(store, BLAKE, [reply()]);
-    expect(store.current()).toEqual(replaced);
+    expect(store.household).toEqual(replaced);
   });
 
   describe("device sync", () => {
     async function twoDevices() {
-      const store = memoryStore(household());
+      const store = new MemoryPeopleStore(household());
       await syncAndSave(store, ALICE, [reply()]);
-      return [memoryStore(store.current()), memoryStore(store.current())] as const;
+      return [new MemoryPeopleStore(store.household), new MemoryPeopleStore(store.household)] as const;
     }
     const assignReplyId = replyReviewId(reply());
 
@@ -700,9 +689,9 @@ describe("reply attribution (Spec 030)", () => {
       const [phone, laptop] = await twoDevices();
       await syncAndSave(phone, BLAKE, [reply()], { assignReplyId });
       // A later broker run on the other device must not bring the old request back.
-      const stale = structuredClone(laptop.current());
+      const stale = structuredClone(laptop.household);
       stale.people[1]!.brokerRunHistory.spokeo!.lastRunAt = "2026-12-20T12:00:00.000Z";
-      for (const merged of [mergeHouseholds(phone.current(), stale), mergeHouseholds(stale, phone.current())]) {
+      for (const merged of [mergeHouseholds(phone.household, stale), mergeHouseholds(stale, phone.household)]) {
         expect(spokeoStates(merged)).toEqual(["sent", "done_claimed"]);
         expect(merged.replyReviews!.map((r) => [r.status, r.assignedRef])).toEqual([["assigned", "req-bbbbbbbb"]]);
       }
@@ -713,25 +702,25 @@ describe("reply attribution (Spec 030)", () => {
       await syncAndSave(phone, ALICE, [reply()], { assignReplyId });
       await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
       for (const merged of [
-        mergeHouseholds(phone.current(), laptop.current()),
-        mergeHouseholds(laptop.current(), phone.current()),
+        mergeHouseholds(phone.household, laptop.household),
+        mergeHouseholds(laptop.household, phone.household),
       ]) {
         expect(spokeoStates(merged)).toEqual(["sent", "sent"]);
         expect(merged.replyReviews!.map((r) => [r.status, r.assignedRef])).toEqual([["pending", undefined]]);
         // The question works again, and the same email can still be applied.
-        const store = memoryStore(merged);
+        const store = new MemoryPeopleStore(merged);
         await syncAndSave(store, BLAKE, [reply()], { assignReplyId });
-        expect(spokeoStates(store.current())).toEqual(["sent", "done_claimed"]);
+        expect(spokeoStates(store.household)).toEqual(["sent", "done_claimed"]);
       }
     });
 
     it("Spec 030 AC-10: undoing a conflict keeps a later change that came from another reply", async () => {
       const [phone, laptop] = await twoDevices();
       await syncAndSave(phone, ALICE, [reply()], { assignReplyId });
-      const later = structuredClone(phone.current());
+      const later = structuredClone(phone.household);
       setRequest(later, ALICE, "spokeo", { state: "no_record", lastUpdatedAt: "2026-12-13T12:00:00.000Z" });
       await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
-      expect(spokeoStates(mergeHouseholds(later, laptop.current()))).toEqual(["no_record", "sent"]);
+      expect(spokeoStates(mergeHouseholds(later, laptop.household))).toEqual(["no_record", "sent"]);
     });
 
     const LATER = new Date("2026-12-14T12:00:00.000Z");
@@ -746,10 +735,10 @@ describe("reply attribution (Spec 030)", () => {
       await syncAndSave(phone, ALICE, [reply()], { assignReplyId });
       await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
       const undone = { states: ["sent", "sent"], reviews: [["pending", undefined]] };
-      let merged = mergeHouseholds(phone.current(), laptop.current());
+      let merged = mergeHouseholds(phone.household, laptop.household);
       for (const stale of [phone, laptop, phone]) {
-        expect(outcome(mergeHouseholds(stale.current(), merged))).toEqual(undone);
-        merged = mergeHouseholds(merged, stale.current());
+        expect(outcome(mergeHouseholds(stale.household, merged))).toEqual(undone);
+        merged = mergeHouseholds(merged, stale.household);
         expect(outcome(merged)).toEqual(undone);
       }
     });
@@ -760,7 +749,7 @@ describe("reply attribution (Spec 030)", () => {
         const [phone, laptop] = await twoDevices();
         await syncAndSave(phone, ALICE, [reply()], { assignReplyId });
         await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
-        const store = memoryStore(mergeHouseholds(phone.current(), laptop.current()));
+        const store = new MemoryPeopleStore(mergeHouseholds(phone.household, laptop.household));
         if (answer === "assigned") await syncAndSave(store, BLAKE, [reply()], { assignReplyId, now: LATER });
         else await dismissReplyReview(store, assignReplyId, LATER);
 
@@ -768,9 +757,9 @@ describe("reply attribution (Spec 030)", () => {
           answer === "assigned"
             ? { states: ["sent", "done_claimed"], reviews: [["assigned", "req-bbbbbbbb"]] }
             : { states: ["sent", "sent"], reviews: [["dismissed", undefined]] };
-        expect(outcome(store.current())).toEqual(expected);
-        for (const stale of [phone.current(), laptop.current()]) {
-          for (const merged of [mergeHouseholds(store.current(), stale), mergeHouseholds(stale, store.current())]) {
+        expect(outcome(store.household)).toEqual(expected);
+        for (const stale of [phone.household, laptop.household]) {
+          for (const merged of [mergeHouseholds(store.household, stale), mergeHouseholds(stale, store.household)]) {
             expect(outcome(merged)).toEqual(expected);
             // The outdated device can sync again after the first merge was saved.
             expect(outcome(mergeHouseholds(merged, stale))).toEqual(expected);
@@ -789,9 +778,9 @@ describe("reply attribution (Spec 030)", () => {
         const first = reply({ text: WANTS_ID });
         await syncAndSave(device, personId, [first], { assignReplyId });
         await syncAndSave(device, personId, [newer, first], { assignReplyId: newerId, now: LATER });
-        expect(requestOf(device.current(), personId, "spokeo")).toMatchObject({ state: "wants_id", refusalCount: 2 });
+        expect(requestOf(device.household, personId, "spokeo")).toMatchObject({ state: "wants_id", refusalCount: 2 });
       }
-      const merged = mergeHouseholds(phone.current(), laptop.current());
+      const merged = mergeHouseholds(phone.household, laptop.household);
       for (const personId of [ALICE, BLAKE]) {
         expect(requestOf(merged, personId, "spokeo")).toEqual(requestOf(household(), personId, "spokeo"));
       }
@@ -801,13 +790,13 @@ describe("reply attribution (Spec 030)", () => {
       "Spec 030 AC-10: three devices agree in every sync order when the third gave %s",
       async (third) => {
         const [phone, laptop] = await twoDevices();
-        const tablet = memoryStore(phone.current());
+        const tablet = new MemoryPeopleStore(phone.household);
         await syncAndSave(phone, ALICE, [reply()], { assignReplyId });
         await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
         if (third === "Alice's request") await syncAndSave(tablet, ALICE, [reply()], { assignReplyId, now: LATER });
         if (third === "None of these") await dismissReplyReview(tablet, assignReplyId, LATER);
 
-        const [a, b, c] = [phone.current(), laptop.current(), tablet.current()];
+        const [a, b, c] = [phone.household, laptop.household, tablet.household];
         for (const [x, y, z] of [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]] as const) {
           const expected = { states: ["sent", "sent"], reviews: [["pending", undefined]] };
           expect(outcome(mergeHouseholds(mergeHouseholds(x, y), z))).toEqual(expected);
@@ -824,8 +813,8 @@ describe("reply attribution (Spec 030)", () => {
       await syncAndSave(laptop, ALICE, [aboutAlice], { now: earlier });
       await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
       for (const merged of [
-        mergeHouseholds(phone.current(), laptop.current()),
-        mergeHouseholds(laptop.current(), phone.current()),
+        mergeHouseholds(phone.household, laptop.household),
+        mergeHouseholds(laptop.household, phone.household),
       ]) {
         expect(spokeoStates(merged)).toEqual(["wants_id", "sent"]);
       }
@@ -848,25 +837,25 @@ describe("reply attribution (Spec 030)", () => {
         pendingConfirmationUrl: "https://spokeo.example/confirm",
         confirmationLinkStatus: "pending",
       });
-      const start = memoryStore(h);
+      const start = new MemoryPeopleStore(h);
       await syncAndSave(start, BLAKE, [reply()]);
-      const [phone, laptop] = [memoryStore(start.current()), memoryStore(start.current())];
+      const [phone, laptop] = [new MemoryPeopleStore(start.household), new MemoryPeopleStore(start.household)];
       const answered = await syncAndSave(phone, ALICE, [reply(), earlier], { assignReplyId });
       expect(answered.assignment).toBe("applied");
       await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
 
-      const [a, b] = [phone.current(), laptop.current()];
+      const [a, b] = [phone.household, laptop.household];
       for (const merged of [
         mergeHouseholds(a, b),
         mergeHouseholds(b, a),
         mergeHouseholds(mergeHouseholds(a, b), a),
         mergeHouseholds(a, mergeHouseholds(a, b)),
       ]) {
-        const store = memoryStore(merged);
-        expect(requestOf(store.current(), ALICE, "spokeo")).toEqual(requestOf(h, ALICE, "spokeo"));
+        const store = new MemoryPeopleStore(merged);
+        expect(requestOf(store.household, ALICE, "spokeo")).toEqual(requestOf(h, ALICE, "spokeo"));
         const synced = await syncAndSave(store, ALICE, [reply(), earlier]);
         expect(synced.newRepliesCount).toBe(0);
-        expect(requestOf(store.current(), ALICE, "spokeo")).toEqual(requestOf(h, ALICE, "spokeo"));
+        expect(requestOf(store.household, ALICE, "spokeo")).toEqual(requestOf(h, ALICE, "spokeo"));
       }
     });
 
@@ -892,25 +881,25 @@ describe("reply attribution (Spec 030)", () => {
 
     it("Spec 030 AC-10: the same answer given at the same moment merges the same in both directions", async () => {
       const [phone, laptop] = await twoDevices();
-      const changed = structuredClone(laptop.current());
+      const changed = structuredClone(laptop.household);
       setRequest(changed, ALICE, "spokeo", { state: "wants_id", refusalCount: 1, lastUpdatedAt: "2026-12-11T12:00:00.000Z" });
-      const other = memoryStore(changed);
+      const other = new MemoryPeopleStore(changed);
       await syncAndSave(phone, ALICE, [reply()], { assignReplyId });
       await syncAndSave(other, ALICE, [reply()], { assignReplyId });
-      const [a, b] = [mergeHouseholds(phone.current(), other.current()), mergeHouseholds(other.current(), phone.current())];
+      const [a, b] = [mergeHouseholds(phone.household, other.household), mergeHouseholds(other.household, phone.household)];
       expect(a.replyReviews).toEqual(b.replyReviews);
       expect(requestOf(a, ALICE, "spokeo")).toEqual(requestOf(b, ALICE, "spokeo"));
     });
 
     it("Spec 030 AC-10: undoing answers given at the same moment does not depend on the sync order", async () => {
       const [phone, laptop] = await twoDevices();
-      const changed = structuredClone(laptop.current());
+      const changed = structuredClone(laptop.household);
       setRequest(changed, ALICE, "spokeo", { state: "wants_id", refusalCount: 1, lastUpdatedAt: "2026-12-11T12:00:00.000Z" });
-      const [tablet, other] = [memoryStore(laptop.current()), memoryStore(changed)];
+      const [tablet, other] = [new MemoryPeopleStore(laptop.household), new MemoryPeopleStore(changed)];
       await syncAndSave(phone, ALICE, [reply()], { assignReplyId });
       await syncAndSave(other, ALICE, [reply()], { assignReplyId });
       await syncAndSave(tablet, BLAKE, [reply()], { assignReplyId });
-      const [a, b, c] = [phone.current(), other.current(), tablet.current()];
+      const [a, b, c] = [phone.household, other.household, tablet.household];
       for (const merged of [
         mergeHouseholds(mergeHouseholds(a, b), c),
         mergeHouseholds(mergeHouseholds(b, a), c),
@@ -923,12 +912,12 @@ describe("reply attribution (Spec 030)", () => {
     });
 
     it("Spec 030 AC-5: a handled reply is not applied again when its headers are spaced differently", async () => {
-      const store = memoryStore(household());
+      const store = new MemoryPeopleStore(household());
       const refused = reply({ subject: "Re: Data Deletion Request [Ref: req-aaaaaaaa]", references: "<a@example.com> <b@example.com>", text: WANTS_ID });
       await syncAndSave(store, ALICE, [refused]);
       const respaced = { ...refused, subject: "Re: Data Deletion Request  [Ref: req-aaaaaaaa]", references: "<a@example.com>\r\n\t<b@example.com>" };
       expect((await syncAndSave(store, ALICE, [respaced])).newRepliesCount).toBe(0);
-      expect(requestOf(store.current(), ALICE, "spokeo").refusalCount).toBe(1);
+      expect(requestOf(store.household, ALICE, "spokeo").refusalCount).toBe(1);
     });
 
     it("Spec 030 AC-5: a mailbox check does not apply a reply that was given to another request meanwhile", async () => {
@@ -937,75 +926,75 @@ describe("reply attribution (Spec 030)", () => {
       const synced = await sync(onlyAlice, ALICE, "spokeo", [reply()]);
       expect(synced.appliedReplyId).toBe(assignReplyId);
 
-      const store = memoryStore(household());
+      const store = new MemoryPeopleStore(household());
       await syncAndSave(store, BLAKE, [reply()]);
       await syncAndSave(store, BLAKE, [reply()], { assignReplyId });
       const saved = await saveReplySync(store, { personId: ALICE, brokerId: "spokeo", basedOn: requestOf(onlyAlice, ALICE, "spokeo"), synced, now: NOW });
       expect(saved.requestSaved).toBe(false);
-      expect(spokeoStates(store.current())).toEqual(["sent", "done_claimed"]);
+      expect(spokeoStates(store.household)).toEqual(["sent", "done_claimed"]);
     });
 
     it("Spec 030 AC-10: after a conflict, the copy that still has the ticket number wins", async () => {
       const h = household();
       setRequest(h, ALICE, "spokeo", { state: "received", brokerTicketId: "CASE-1" });
-      const start = memoryStore(h);
+      const start = new MemoryPeopleStore(h);
       await syncAndSave(start, ALICE, [reply()]);
-      const [phone, laptop] = [memoryStore(start.current()), memoryStore(start.current())];
+      const [phone, laptop] = [new MemoryPeopleStore(start.household), new MemoryPeopleStore(start.household)];
       await syncAndSave(phone, ALICE, [reply()], { assignReplyId });
       await syncAndSave(laptop, BLAKE, [reply()], { assignReplyId });
-      for (const merged of [mergeHouseholds(phone.current(), laptop.current()), mergeHouseholds(laptop.current(), phone.current())]) {
+      for (const merged of [mergeHouseholds(phone.household, laptop.household), mergeHouseholds(laptop.household, phone.household)]) {
         expect(requestOf(merged, ALICE, "spokeo")).toEqual(requestOf(h, ALICE, "spokeo"));
       }
     });
 
     it("Spec 030 AC-8: an older reply without a date is not applied once the newer email is gone", async () => {
       const about = { subject: "Ref: req-aaaaaaaa", date: undefined };
-      const store = memoryStore(household());
+      const store = new MemoryPeopleStore(household());
       const older = reply({ ...about, messageId: "<older@spokeo.example>" });
       await syncAndSave(store, ALICE, [reply({ ...about, messageId: "<newer@spokeo.example>", text: WANTS_ID }), older]);
       await syncAndSave(store, ALICE, [older]);
-      expect(spokeoStates(store.current())[0]).toBe("wants_id");
+      expect(spokeoStates(store.household)[0]).toBe("wants_id");
     });
 
     it("Spec 030 AC-8: a reply assigned again after a conflict does not undo a newer one that is gone", async () => {
       const unclear = reply({ date: undefined });
       const id = replyReviewId(unclear);
-      const [phone, laptop] = [memoryStore(household()), memoryStore(household())];
+      const [phone, laptop] = [new MemoryPeopleStore(household()), new MemoryPeopleStore(household())];
       for (const [device, person] of [[phone, ALICE], [laptop, BLAKE]] as const) {
         await syncAndSave(device, person, [unclear]);
         await syncAndSave(device, person, [unclear], { assignReplyId: id });
       }
-      const store = memoryStore(mergeHouseholds(phone.current(), laptop.current()));
+      const store = new MemoryPeopleStore(mergeHouseholds(phone.household, laptop.household));
       const newer = reply({ subject: "Ref: req-aaaaaaaa", messageId: "<newer@spokeo.example>", text: WANTS_ID });
       await syncAndSave(store, ALICE, [newer, unclear]);
       expect((await syncAndSave(store, ALICE, [newer, unclear], { assignReplyId: id })).assignment).toBe("recorded");
       await syncAndSave(store, ALICE, [unclear]);
-      expect(spokeoStates(store.current())).toEqual(["wants_id", "sent"]);
+      expect(spokeoStates(store.household)).toEqual(["wants_id", "sent"]);
     });
 
     it("Spec 030 AC-5: a follow-up email does not make a handled reply look lost", async () => {
-      const store = memoryStore(household());
+      const store = new MemoryPeopleStore(household());
       const refused = reply({ subject: "Ref: req-aaaaaaaa", text: WANTS_ID });
       await syncAndSave(store, ALICE, [refused]);
-      const { refusalCount, lastReplyMessageId } = requestOf(store.current(), ALICE, "spokeo");
+      const { refusalCount, lastReplyMessageId } = requestOf(store.household, ALICE, "spokeo");
       // The send routes build the request from scratch, so they do not know about the list of applied replies.
       const followUp = request("req-aaaaaaaa", "spokeo", "plus_subaddress", { refusalCount, lastReplyMessageId, lastUpdatedAt: "2026-12-13T12:00:00.000Z" });
       await saveBrokerEmailRequest(store, ALICE, "spokeo", followUp);
       const synced = await syncAndSave(store, ALICE, [refused], { now: new Date("2026-12-14T12:00:00.000Z") });
       expect(synced.newRepliesCount).toBe(0);
-      expect(requestOf(store.current(), ALICE, "spokeo")).toMatchObject({ state: "sent", refusalCount: 1 });
+      expect(requestOf(store.household, ALICE, "spokeo")).toMatchObject({ state: "sent", refusalCount: 1 });
     });
 
     it("Spec 030 AC-8: an earlier reply with a wrong date is not applied again once the newer email is gone", async () => {
-      const store = memoryStore(household());
+      const store = new MemoryPeopleStore(household());
       const misdated = reply({ subject: "Ref: req-aaaaaaaa", messageId: "<a@spokeo.example>", date: "Sat, 12 Dec 2026 11:00:00 +0000", text: WANTS_ID });
       const second = reply({ subject: "Ref: req-aaaaaaaa", messageId: "<b@spokeo.example>", text: "Please click the link to confirm your request." });
       await syncAndSave(store, ALICE, [misdated]);
       await syncAndSave(store, ALICE, [second, misdated]);
-      const handled = store.current();
+      const handled = store.household;
       expect(spokeoStates(handled)[0]).toBe("click_link");
       await syncAndSave(store, ALICE, [misdated]);
-      expect(store.current()).toEqual(handled);
+      expect(store.household).toEqual(handled);
     });
 
     it("Spec 030 AC-10: a vault without reply records merges unchanged", () => {
@@ -1028,25 +1017,25 @@ describe("reply attribution (Spec 030)", () => {
         { inReplyTo: "<req-bbbbbbbb.0001@example.com>" },
       ],
     ])("Spec 030 AC-1: each reaches the request named in its %s", async (_where, aboutAlice, aboutBlake) => {
-      const store = memoryStore(household());
+      const store = new MemoryPeopleStore(household());
       await syncAndSave(store, ALICE, [reply({ messageId, ...aboutAlice })]);
       await syncAndSave(store, BLAKE, [reply({ messageId, ...aboutBlake })]);
-      expect(store.current().replyReviews!.map((r) => r.assignedRef)).toEqual(["req-aaaaaaaa", "req-bbbbbbbb"]);
-      expect(spokeoStates(store.current())[1]).toBe("done_claimed");
+      expect(store.household.replyReviews!.map((r) => r.assignedRef)).toEqual(["req-aaaaaaaa", "req-bbbbbbbb"]);
+      expect(spokeoStates(store.household)[1]).toBe("done_claimed");
     });
 
     it("Spec 030 AC-1: a later one about the same request is still applied", async () => {
-      const store = memoryStore(household());
+      const store = new MemoryPeopleStore(household());
       const first = reply({ messageId, subject: "Ref: req-aaaaaaaa", date: at(10), text: WANTS_ID });
       const second = reply({ messageId, subject: "Ref: req-aaaaaaaa", date: at(14) });
       await syncAndSave(store, ALICE, [first]);
-      expect(spokeoStates(store.current())[0]).toBe("wants_id");
+      expect(spokeoStates(store.household)[0]).toBe("wants_id");
       await syncAndSave(store, ALICE, [second, first]);
-      expect(spokeoStates(store.current())[0]).toBe("done_claimed");
+      expect(spokeoStates(store.household)[0]).toBe("done_claimed");
     });
 
     it("Spec 030 AC-3: one that names no request is a question, not a repeat of the first", async () => {
-      const store = memoryStore(household());
+      const store = new MemoryPeopleStore(household());
       await syncAndSave(store, ALICE, [reply({ messageId, subject: "Ref: req-aaaaaaaa", date: at(10), text: WANTS_ID })]);
       const synced = await syncAndSave(store, ALICE, [reply({ messageId, date: at(14) })]);
       expect(synced.unclearReplies).toHaveLength(1);
@@ -1062,7 +1051,7 @@ describe("reply attribution (Spec 030)", () => {
     it("Spec 030 AC-8: answering an older question does not apply that earlier reply again", async () => {
       const h = household();
       setRequest(h, ALICE, "spokeo", { state: "wants_id", refusalCount: 1, lastReplyMessageId: messageId, lastUpdatedAt: HANDLED_AT });
-      const store = memoryStore(h);
+      const store = new MemoryPeopleStore(h);
       const applied = reply({ messageId, subject: "Ref: req-aaaaaaaa", date: at(14), text: WANTS_ID });
       const older = reply({ messageId: "<older@spokeo.example>", date: at(10) });
       const mailbox = [applied, older];
@@ -1072,30 +1061,30 @@ describe("reply attribution (Spec 030)", () => {
 
       const again = await syncAndSave(store, ALICE, mailbox);
       expect(again.newRepliesCount).toBe(0);
-      expect(requestOf(store.current(), ALICE, "spokeo")).toMatchObject({ state: "wants_id", refusalCount: 1 });
+      expect(requestOf(store.household, ALICE, "spokeo")).toMatchObject({ state: "wants_id", refusalCount: 1 });
     });
 
     it("Spec 030 AC-1: a later one is applied when the first was handled before reply records existed", async () => {
       const h = household();
       setRequest(h, ALICE, "spokeo", { state: "wants_id", refusalCount: 1, lastReplyMessageId: messageId, lastUpdatedAt: HANDLED_AT });
-      const store = memoryStore(h);
+      const store = new MemoryPeopleStore(h);
       const first = reply({ messageId, subject: "Ref: req-aaaaaaaa", date: at(10), text: WANTS_ID });
       const second = reply({ messageId, subject: "Ref: req-aaaaaaaa", date: at(14) });
       await syncAndSave(store, ALICE, [first]);
-      expect(requestOf(store.current(), ALICE, "spokeo")).toMatchObject({ state: "wants_id", refusalCount: 1 });
+      expect(requestOf(store.household, ALICE, "spokeo")).toMatchObject({ state: "wants_id", refusalCount: 1 });
       await syncAndSave(store, ALICE, [second, first]);
-      expect(spokeoStates(store.current())[0]).toBe("done_claimed");
+      expect(spokeoStates(store.household)[0]).toBe("done_claimed");
     });
 
     it("Spec 030 AC-1: a later one is applied after the user assigned the first", async () => {
-      const store = memoryStore(household());
+      const store = new MemoryPeopleStore(household());
       const first = reply({ messageId, date: at(10), text: WANTS_ID });
       const second = reply({ messageId, subject: "Ref: req-aaaaaaaa", date: at(14) });
       await syncAndSave(store, ALICE, [first]);
       await syncAndSave(store, ALICE, [first], { assignReplyId: replyReviewId(first) });
-      expect(spokeoStates(store.current())[0]).toBe("wants_id");
+      expect(spokeoStates(store.household)[0]).toBe("wants_id");
       await syncAndSave(store, ALICE, [second, first]);
-      expect(spokeoStates(store.current())[0]).toBe("done_claimed");
+      expect(spokeoStates(store.household)[0]).toBe("done_claimed");
     });
 
     it("Spec 030 AC-5: every header and quoted reference counts toward the id", () => {

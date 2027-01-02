@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import { runScheduledChecks } from "./run-scheduled.js";
 import { BrokerThrottler } from "../brokers/throttler.js";
 import type { PersonRecord } from "../people/types.js";
-import type { PeopleStore } from "../people/store.js";
+import { MemoryPeopleStore } from "../people/testing.js";
 import type { BrokerAdapter, RemovalResult } from "../brokers/types.js";
 import type { Page } from "playwright";
 
@@ -33,23 +33,12 @@ function makeFakeAdapter(brokerId: string, result: RemovalResult): BrokerAdapter
   };
 }
 
-function makeFakeStore(household: { people: PersonRecord[] }): PeopleStore {
-  return {
-    name: "fake",
-    load: vi.fn(async () => ({ people: household.people, relationships: [] })),
-    save: vi.fn(async (h) => {
-      household.people = h.people;
-    }),
-  };
-}
-
 const fakePage = {} as Page;
 
 describe("runScheduledChecks", () => {
   it("runs a broker that has never been checked before", async () => {
     const person = makePerson();
-    const household = { people: [person] };
-    const store = makeFakeStore(household);
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
     const adapter = makeFakeAdapter("advancedbackgroundchecks", {
       broker: "advancedbackgroundchecks",
       status: "no_match_found",
@@ -76,8 +65,7 @@ describe("runScheduledChecks", () => {
         advancedbackgroundchecks: { lastRunAt: "2026-09-08T00:00:00.000Z", lastStatus: "no_match_found" },
       },
     });
-    const household = { people: [person] };
-    const store = makeFakeStore(household);
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
     const adapter = makeFakeAdapter("advancedbackgroundchecks", {
       broker: "advancedbackgroundchecks",
       status: "no_match_found",
@@ -97,10 +85,9 @@ describe("runScheduledChecks", () => {
     expect(summary.skippedCount).toBe(1);
   });
 
-  it("updates the person's brokerRunHistory rollup and persists it via store.save()", async () => {
+  it("updates the person's brokerRunHistory rollup and saves it", async () => {
     const person = makePerson();
-    const household = { people: [person] };
-    const store = makeFakeStore(household);
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
     const adapter = makeFakeAdapter("advancedbackgroundchecks", {
       broker: "advancedbackgroundchecks",
       status: "no_match_found",
@@ -116,8 +103,8 @@ describe("runScheduledChecks", () => {
       now: new Date("2026-09-09T00:00:00.000Z"),
     });
 
-    expect(store.save).toHaveBeenCalled();
-    const savedPerson = household.people[0];
+    expect(store.saved).toHaveLength(1);
+    const savedPerson = store.household.people[0];
     expect(savedPerson.brokerRunHistory.advancedbackgroundchecks.lastStatus).toBe("no_match_found");
     expect(savedPerson.brokerRunHistory.advancedbackgroundchecks.lastRunAt).toBeTruthy();
   });
@@ -125,8 +112,7 @@ describe("runScheduledChecks", () => {
   it("runs every due (person, broker) pair across multiple people and multiple adapters", async () => {
     const personA = makePerson({ id: "11111111-1111-4111-8111-111111111111" });
     const personB = makePerson({ id: "22222222-2222-4222-8222-222222222222" });
-    const household = { people: [personA, personB] };
-    const store = makeFakeStore(household);
+    const store = new MemoryPeopleStore({ people: [personA, personB], relationships: [] });
     const adapterX = makeFakeAdapter("advancedbackgroundchecks", {
       broker: "advancedbackgroundchecks",
       status: "no_match_found",
@@ -155,8 +141,7 @@ describe("runScheduledChecks", () => {
 
   it("counts a run whose result status is 'failed' toward errorCount, and still processes remaining pairs", async () => {
     const person = makePerson();
-    const household = { people: [person] };
-    const store = makeFakeStore(household);
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
     const brokenAdapter: BrokerAdapter = {
       brokerId: "broken",
       brokerName: "broken",
@@ -197,8 +182,7 @@ describe("runScheduledChecks", () => {
 
   it("passes allowPaywallBypass through to runRemoval when set", async () => {
     const person = makePerson();
-    const household = { people: [person] };
-    const store = makeFakeStore(household);
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
 
     const paywallSearchSpy = vi.fn(async () => [
       { candidateId: "bypassed", observedName: "John Smith", observedCity: "", observedState: "" },
@@ -227,8 +211,7 @@ describe("runScheduledChecks", () => {
 
   it("does not call paywallSearch when allowPaywallBypass is omitted (defaults to false)", async () => {
     const person = makePerson();
-    const household = { people: [person] };
-    const store = makeFakeStore(household);
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
 
     const paywallSearchSpy = vi.fn(async () => [
       { candidateId: "bypassed", observedName: "John Smith", observedCity: "", observedState: "" },
@@ -266,8 +249,7 @@ describe("runScheduledChecks", () => {
         },
       ],
     });
-    const household = { people: [person] };
-    const store = makeFakeStore(household);
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
     const adapter: BrokerAdapter = {
       ...makeFakeAdapter("usphonebook", {
         broker: "usphonebook",
@@ -296,7 +278,7 @@ describe("runScheduledChecks", () => {
 
     expect(adapter.optOut).not.toHaveBeenCalled();
     expect(summary.ranCount).toBe(1);
-    expect(household.people[0].brokerRunHistory.usphonebook.lastStatus).toBe("no_match_found");
+    expect(store.household.people[0].brokerRunHistory.usphonebook.lastStatus).toBe("no_match_found");
   });
 
   it("reloads and merges household on save so concurrent edits during a scheduled run are preserved", async () => {
@@ -306,8 +288,7 @@ describe("runScheduledChecks", () => {
       firstName: "Concurrent",
       lastName: "Member",
     });
-    const household = { people: [person] };
-    const store = makeFakeStore(household);
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
     const adapter: BrokerAdapter = {
       ...makeFakeAdapter("spokeo", {
         broker: "spokeo",
@@ -316,7 +297,7 @@ describe("runScheduledChecks", () => {
         evidence: {},
       }),
       search: vi.fn(async () => {
-        household.people = [{ ...person, firstName: "EditedMidRun" }, addedPerson];
+        store.household = { people: [{ ...person, firstName: "EditedMidRun" }, addedPerson], relationships: [] };
         return [];
       }),
     };
@@ -329,9 +310,9 @@ describe("runScheduledChecks", () => {
       now: new Date("2026-09-09T00:00:00.000Z"),
     });
 
-    expect(household.people).toHaveLength(2);
-    expect(household.people[0].firstName).toBe("EditedMidRun");
-    expect(household.people[0].brokerRunHistory.spokeo.lastStatus).toBe("no_match_found");
+    expect(store.household.people).toHaveLength(2);
+    expect(store.household.people[0].firstName).toBe("EditedMidRun");
+    expect(store.household.people[0].brokerRunHistory.spokeo.lastStatus).toBe("no_match_found");
   });
 
   it("Spec 006 AC-3: skips excluded brokers (reporting excludedCount), honors recheckIntervalDays, aborts cleanly, and tags .runs.jsonl with scheduled: true", async () => {

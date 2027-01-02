@@ -199,23 +199,24 @@ async function recordBrokerRunSummary(
   lastRunAt: string,
   lastStatus: string,
 ): Promise<void> {
-  const household = await store.load();
-  const people: PersonRecord[] = household.people.map((p) => {
-    if (p.id !== personId) return p;
-    const prev = p.brokerRunHistory[brokerId];
-    return {
-      ...p,
-      brokerRunHistory: {
-        ...p.brokerRunHistory,
-        [brokerId]: {
-          ...prev,
-          lastRunAt,
-          lastStatus,
+  await store.update((household) => {
+    const people: PersonRecord[] = household.people.map((p) => {
+      if (p.id !== personId) return p;
+      const prev = p.brokerRunHistory[brokerId];
+      return {
+        ...p,
+        brokerRunHistory: {
+          ...p.brokerRunHistory,
+          [brokerId]: {
+            ...prev,
+            lastRunAt,
+            lastStatus,
+          },
         },
-      },
-    };
+      };
+    });
+    return { ...household, people };
   });
-  await store.save({ ...household, people });
 }
 
 const EMAIL_SCRUB_RE = /\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/gi;

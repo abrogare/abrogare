@@ -12,7 +12,7 @@ import {
   type EncryptedEnvelope,
   type ScryptKdfParams,
 } from "./crypto.js";
-import type { PeopleStore } from "./store.js";
+import type { PeopleStore, PeopleStoreUpdateOptions } from "./store.js";
 
 const SALT_LENGTH = 16;
 
@@ -88,6 +88,20 @@ export class LocalEncryptedFileStore implements PeopleStore {
     const key = await deriveKeyFromPassphrase(this.passphrase, salt, kdfParams);
     const decrypted = decryptJson<unknown>(onDisk.envelope, key);
     return HouseholdSchema.parse(decrypted);
+  }
+
+  async update(
+    change: (household: Household) => Household | undefined,
+    options?: PeopleStoreUpdateOptions,
+  ): Promise<Household> {
+    const household = await this.load().catch((err: unknown) => {
+      if (options?.evenIfUnreadable) return HouseholdSchema.parse({});
+      throw err;
+    });
+    const next = change(household);
+    if (!next) return household;
+    await this.save(next, options);
+    return next;
   }
 
   async save(household: Household, options?: { signal?: AbortSignal }): Promise<void> {

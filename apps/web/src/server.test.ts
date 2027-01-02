@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import type { Household } from "@abrogare/core";
+import { MemoryPeopleStore } from "@abrogare/core/dist/people/testing.js";
 import { buildServer as rawBuildServer } from "./server.js";
 import { withCookieJar } from "./test-cookie-jar.js";
 
@@ -226,16 +226,8 @@ describe("BWS unlock mode and localhost security guards", () => {
   it("unlocks BWS mode without a passphrase payload and accesses the BWS store", async () => {
     process.env.BWS_ACCESS_TOKEN = "token-value";
     process.env.ABROGARE_BWS_SECRET_ID = "secret-123";
-    let household: Household = { people: [], relationships: [] };
-    const app = buildServer({
-      createBwsStore: () => ({
-        name: "mock-bws",
-        load: async () => household,
-        save: async (h) => {
-          household = h;
-        },
-      }),
-    });
+    const store = new MemoryPeopleStore();
+    const app = buildServer({ createBwsStore: () => store });
 
     const unlockRes = await app.request("/api/unlock", {
       method: "POST",

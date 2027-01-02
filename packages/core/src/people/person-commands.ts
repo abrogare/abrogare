@@ -130,8 +130,6 @@ export async function addPerson(
   store: PeopleStore,
   fields: PersonFieldsInput & { firstName: string; lastName: string },
 ): Promise<PersonRecord> {
-  const household = await store.load();
-
   const newPerson: PersonRecord = {
     id: randomUUID(),
     firstName: fields.firstName,
@@ -163,8 +161,25 @@ export async function addPerson(
     dismissedCandidates: [],
   };
 
-  await store.save({ ...household, people: [...household.people, newPerson] });
+  await store.update((household) => ({ ...household, people: [...household.people, newPerson] }));
   return newPerson;
+}
+
+/** Changes one person and returns the saved record. */
+async function updatePerson(
+  store: PeopleStore,
+  id: string,
+  change: (person: PersonRecord, household: Household) => PersonRecord,
+): Promise<PersonRecord> {
+  const household = await store.update((current) => {
+    const existing = current.people.find((p) => p.id === id);
+    if (!existing) {
+      throw new Error(`Person not found: ${id}`);
+    }
+    const updated = change(existing, current);
+    return { ...current, people: current.people.map((p) => (p.id === id ? updated : p)) };
+  });
+  return household.people.find((p) => p.id === id)!;
 }
 
 export async function editPerson(
@@ -172,13 +187,7 @@ export async function editPerson(
   id: string,
   fields: PersonFieldsInput,
 ): Promise<PersonRecord> {
-  const household = await store.load();
-  const existing = household.people.find((p) => p.id === id);
-  if (!existing) {
-    throw new Error(`Person not found: ${id}`);
-  }
-
-  const updated: PersonRecord = {
+  return updatePerson(store, id, (existing) => ({
     ...existing,
     ...(fields.firstName !== undefined && { firstName: fields.firstName }),
     ...(fields.lastName !== undefined && { lastName: fields.lastName }),
@@ -218,11 +227,7 @@ export async function editPerson(
     ...(fields.writtenPermissionSignedAt !== undefined && {
       writtenPermissionSignedAt: normalizeOptionalString(fields.writtenPermissionSignedAt),
     }),
-  };
-
-  const people = household.people.map((p) => (p.id === id ? updated : p));
-  await store.save({ ...household, people });
-  return updated;
+  }));
 }
 
 /**
@@ -237,49 +242,38 @@ export async function updatePersonDropTracking(
   patch: DropTrackingPatchInput,
 ): Promise<PersonRecord> {
   const validated = DropTrackingPatchSchema.parse(patch);
-  const household = await store.load();
-  const existing = household.people.find((p) => p.id === personId);
-  if (!existing) {
-    throw new Error(`Person not found: ${personId}`);
-  }
+  return updatePerson(store, personId, (existing) => {
+    const prev = existing.dropTracking;
+    const submittedAt =
+      validated.submittedAt === undefined
+        ? prev?.submittedAt
+        : validated.submittedAt === null
+          ? undefined
+          : validated.submittedAt;
+    const lastDropStatus =
+      validated.lastDropStatus === undefined
+        ? prev?.lastDropStatus ?? (submittedAt ? "submitted" : undefined)
+        : validated.lastDropStatus === null
+          ? undefined
+          : validated.lastDropStatus;
+    const notes =
+      validated.notes === undefined
+        ? prev?.notes
+        : normalizeOptionalString(validated.notes);
 
-  const prev = existing.dropTracking;
-  const submittedAt =
-    validated.submittedAt === undefined
-      ? prev?.submittedAt
-      : validated.submittedAt === null
-        ? undefined
-        : validated.submittedAt;
-  const lastDropStatus =
-    validated.lastDropStatus === undefined
-      ? prev?.lastDropStatus ?? (submittedAt ? "submitted" : undefined)
-      : validated.lastDropStatus === null
-        ? undefined
-        : validated.lastDropStatus;
-  const notes =
-    validated.notes === undefined
-      ? prev?.notes
-      : normalizeOptionalString(validated.notes);
+    const nextTracking: DropTracking = {
+      ...(submittedAt ? { submittedAt } : {}),
+      residencyVerified: validated.residencyVerified ?? prev?.residencyVerified ?? false,
+      ...(submittedAt ? { canAmendOrCancelAt: computeDropAmendUnlockAt(submittedAt) } : {}),
+      ...(lastDropStatus ? { lastDropStatus } : {}),
+      authorizedAgentDisclosed:
+        validated.authorizedAgentDisclosed ?? prev?.authorizedAgentDisclosed ?? false,
+      ...(notes ? { notes } : {}),
+      updatedAt: new Date().toISOString(),
+    };
 
-  const nextTracking: DropTracking = {
-    ...(submittedAt ? { submittedAt } : {}),
-    residencyVerified: validated.residencyVerified ?? prev?.residencyVerified ?? false,
-    ...(submittedAt ? { canAmendOrCancelAt: computeDropAmendUnlockAt(submittedAt) } : {}),
-    ...(lastDropStatus ? { lastDropStatus } : {}),
-    authorizedAgentDisclosed:
-      validated.authorizedAgentDisclosed ?? prev?.authorizedAgentDisclosed ?? false,
-    ...(notes ? { notes } : {}),
-    updatedAt: new Date().toISOString(),
-  };
-
-  const updated: PersonRecord = {
-    ...existing,
-    dropTracking: nextTracking,
-  };
-
-  const people = household.people.map((p) => (p.id === personId ? updated : p));
-  await store.save({ ...household, people });
-  return updated;
+    return { ...existing, dropTracking: nextTracking };
+  });
 }
 
 /**
@@ -287,17 +281,18 @@ export async function updatePersonDropTracking(
  * saved Household always satisfies HouseholdSchema's referential integrity.
  */
 export async function deletePerson(store: PeopleStore, id: string): Promise<void> {
-  const household = await store.load();
-  const exists = household.people.some((p) => p.id === id);
-  if (!exists) {
-    throw new Error(`Person not found: ${id}`);
-  }
+  await store.update((household) => {
+    const exists = household.people.some((p) => p.id === id);
+    if (!exists) {
+      throw new Error(`Person not found: ${id}`);
+    }
 
-  const people = household.people.filter((p) => p.id !== id);
-  const relationships = household.relationships.filter(
-    (edge) => edge.personA !== id && edge.personB !== id,
-  );
-  await store.save({ ...household, people, relationships });
+    const people = household.people.filter((p) => p.id !== id);
+    const relationships = household.relationships.filter(
+      (edge) => edge.personA !== id && edge.personB !== id,
+    );
+    return { ...household, people, relationships };
+  });
 }
 
 export async function listPeople(store: PeopleStore): Promise<PersonRecord[]> {
@@ -316,15 +311,16 @@ export async function linkPeople(
   personB: string,
   type: RelationshipType,
 ): Promise<void> {
-  const household = await store.load();
-  const ids = new Set(household.people.map((p) => p.id));
+  await store.update((household) => {
+    const ids = new Set(household.people.map((p) => p.id));
 
-  if (!ids.has(personA)) throw new Error(`Person not found: ${personA}`);
-  if (!ids.has(personB)) throw new Error(`Person not found: ${personB}`);
+    if (!ids.has(personA)) throw new Error(`Person not found: ${personA}`);
+    if (!ids.has(personB)) throw new Error(`Person not found: ${personB}`);
 
-  await store.save({
-    ...household,
-    relationships: [...household.relationships, { personA, personB, type }],
+    return {
+      ...household,
+      relationships: [...household.relationships, { personA, personB, type }],
+    };
   });
 }
 
@@ -334,7 +330,6 @@ export async function unlinkPeople(
   personB: string,
   type?: RelationshipType,
 ): Promise<void> {
-  const household = await store.load();
   const matches = (edge: RelationshipEdge) => {
     const samePair =
       (edge.personA === personA && edge.personB === personB) ||
@@ -343,12 +338,13 @@ export async function unlinkPeople(
     return type === undefined || edge.type === type;
   };
 
-  const remaining = household.relationships.filter((edge) => !matches(edge));
-  if (remaining.length === household.relationships.length) {
-    throw new Error(`Relationship not found between ${personA} and ${personB}`);
-  }
-
-  await store.save({ ...household, relationships: remaining });
+  await store.update((household) => {
+    const remaining = household.relationships.filter((edge) => !matches(edge));
+    if (remaining.length === household.relationships.length) {
+      throw new Error(`Relationship not found between ${personA} and ${personB}`);
+    }
+    return { ...household, relationships: remaining };
+  });
 }
 
 export async function saveBrokerEmailRequest(
@@ -357,8 +353,9 @@ export async function saveBrokerEmailRequest(
   brokerId: string,
   emailRequest: BrokerEmailRequest,
 ): Promise<PersonRecord> {
-  const household = withBrokerEmailRequest(await store.load(), personId, brokerId, emailRequest);
-  await store.save(household);
+  const household = await store.update((current) =>
+    withBrokerEmailRequest(current, personId, brokerId, emailRequest),
+  );
   return household.people.find((p) => p.id === personId)!;
 }
 
@@ -474,24 +471,28 @@ export async function saveSentLetter(
   letter: SentLetterRecord,
 ): Promise<boolean> {
   const { request, basedOn } = letter;
-  const household = await store.load();
-  const person = household.people.find((entry) => entry.id === personId);
-  if (!person) return false;
+  let hasLetterStatus = false;
+  await store.update((household) => {
+    const person = household.people.find((entry) => entry.id === personId);
+    if (!person) return undefined;
 
-  const current = person.brokerRunHistory[brokerId]?.emailRequest;
-  if (current && current.messageId === request.messageId) {
-    return emailRequestVersion(current) === emailRequestVersion(request);
-  }
-  const startsNewRequest = request.ref !== basedOn?.ref;
-  if (isSameRequest(current, basedOn) || (startsNewRequest && isSameExceptLink(current, basedOn))) {
-    await store.save(withBrokerEmailRequest(household, personId, brokerId, request));
-    return true;
-  }
-  if (current?.ref === request.ref && current.messageId === basedOn?.messageId) {
-    const updated = { ...current, messageId: request.messageId };
-    await store.save(withOnlyEmailRequest(household, personId, brokerId, updated));
-  }
-  return false;
+    const current = person.brokerRunHistory[brokerId]?.emailRequest;
+    if (current && current.messageId === request.messageId) {
+      hasLetterStatus = emailRequestVersion(current) === emailRequestVersion(request);
+      return undefined;
+    }
+    const startsNewRequest = request.ref !== basedOn?.ref;
+    if (isSameRequest(current, basedOn) || (startsNewRequest && isSameExceptLink(current, basedOn))) {
+      hasLetterStatus = true;
+      return withBrokerEmailRequest(household, personId, brokerId, request);
+    }
+    if (current?.ref === request.ref && current.messageId === basedOn?.messageId) {
+      const updated = { ...current, messageId: request.messageId };
+      return withOnlyEmailRequest(household, personId, brokerId, updated);
+    }
+    return undefined;
+  });
+  return hasLetterStatus;
 }
 
 export interface DismissCandidateInput {
@@ -551,12 +552,6 @@ export async function dismissCandidate(
   personId: string,
   input: DismissCandidateInput,
 ): Promise<PersonRecord> {
-  const household = await store.load();
-  const existing = household.people.find((p) => p.id === personId);
-  if (!existing) {
-    throw new Error(`Person not found: ${personId}`);
-  }
-
   const normalizedUrl = normalizeProfileUrlForDismissal(input.profileUrl);
   const entry: DismissedCandidate = {
     brokerId: input.brokerId.trim(),
@@ -574,27 +569,22 @@ export async function dismissCandidate(
     ...(input.reason?.trim() ? { reason: input.reason.trim().slice(0, 160) } : {}),
   };
 
-  const prev = existing.dismissedCandidates ?? [];
-  const filtered = prev.filter((item) => {
-    if (item.brokerId !== entry.brokerId) return true;
-    if (item.candidateId === entry.candidateId) return false;
-    if (normalizedUrl && normalizeProfileUrlForDismissal(item.profileUrl) === normalizedUrl) {
-      return false;
-    }
-    return true;
+  return updatePerson(store, personId, (existing, household) => {
+    const prev = existing.dismissedCandidates ?? [];
+    const filtered = prev.filter((item) => {
+      if (item.brokerId !== entry.brokerId) return true;
+      if (item.candidateId === entry.candidateId) return false;
+      if (normalizedUrl && normalizeProfileUrlForDismissal(item.profileUrl) === normalizedUrl) {
+        return false;
+      }
+      return true;
+    });
+
+    return syncPendingMatchesAfterDismissalChange(
+      { ...existing, dismissedCandidates: [...filtered, entry] },
+      household,
+    );
   });
-
-  const updated = syncPendingMatchesAfterDismissalChange(
-    {
-      ...existing,
-      dismissedCandidates: [...filtered, entry],
-    },
-    household,
-  );
-
-  const people = household.people.map((p) => (p.id === personId ? updated : p));
-  await store.save({ ...household, people });
-  return updated;
 }
 
 /**
@@ -607,34 +597,23 @@ export async function restoreDismissedCandidate(
   candidateId: string,
   profileUrl?: string,
 ): Promise<PersonRecord> {
-  const household = await store.load();
-  const existing = household.people.find((p) => p.id === personId);
-  if (!existing) {
-    throw new Error(`Person not found: ${personId}`);
-  }
-
   const normalizedUrl = normalizeProfileUrlForDismissal(profileUrl);
-  const prev = existing.dismissedCandidates ?? [];
-  const remaining = prev.filter((item) => {
-    if (item.brokerId !== brokerId) return true;
-    if (item.candidateId === candidateId) return false;
-    if (normalizedUrl && normalizeProfileUrlForDismissal(item.profileUrl) === normalizedUrl) {
-      return false;
-    }
-    return true;
+  return updatePerson(store, personId, (existing, household) => {
+    const prev = existing.dismissedCandidates ?? [];
+    const remaining = prev.filter((item) => {
+      if (item.brokerId !== brokerId) return true;
+      if (item.candidateId === candidateId) return false;
+      if (normalizedUrl && normalizeProfileUrlForDismissal(item.profileUrl) === normalizedUrl) {
+        return false;
+      }
+      return true;
+    });
+
+    return syncPendingMatchesAfterDismissalChange(
+      { ...existing, dismissedCandidates: remaining },
+      household,
+    );
   });
-
-  const updated = syncPendingMatchesAfterDismissalChange(
-    {
-      ...existing,
-      dismissedCandidates: remaining,
-    },
-    household,
-  );
-
-  const people = household.people.map((p) => (p.id === personId ? updated : p));
-  await store.save({ ...household, people });
-  return updated;
 }
 
 export async function listDismissedCandidates(

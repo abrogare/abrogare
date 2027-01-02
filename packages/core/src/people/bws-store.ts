@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { HouseholdSchema, type Household } from "./types.js";
-import type { PeopleStore } from "./store.js";
+import type { PeopleStore, PeopleStoreUpdateOptions } from "./store.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -81,6 +81,21 @@ export class BitwardenSecretsPeopleStore implements PeopleStore {
         { cause: err },
       );
     }
+  }
+
+  async update(
+    change: (household: Household) => Household | undefined,
+    options?: PeopleStoreUpdateOptions,
+  ): Promise<Household> {
+    const household = await this.load().catch((err: unknown) => {
+      if (options?.evenIfUnreadable) return HouseholdSchema.parse({});
+      throw err;
+    });
+    const next = change(household);
+    if (!next) return household;
+    if (options?.signal?.aborted) throw new Error("Vault save aborted before commit.");
+    await this.save(next);
+    return next;
   }
 
   async save(household: Household): Promise<void> {

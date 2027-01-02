@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { runBrokersForPerson } from "./run-for-person.js";
-import type { PersonRecord, Household } from "../people/types.js";
-import type { PeopleStore } from "../people/store.js";
+import type { PersonRecord } from "../people/types.js";
+import { MemoryPeopleStore } from "../people/testing.js";
 import type { BrokerAdapter, RemovalResult } from "./types.js";
 import type { SearchCandidate } from "./matching.js";
 import type { Page } from "playwright";
@@ -17,20 +17,6 @@ function makePerson(overrides: Partial<PersonRecord> = {}): PersonRecord {
     brokerRunHistory: {},
     ...overrides,
   };
-}
-
-function makeFakeStore(initial: Household): PeopleStore & { current: Household; saveCount: number } {
-  const wrapper = {
-    name: "fake",
-    current: initial,
-    saveCount: 0,
-    load: vi.fn(async () => wrapper.current),
-    save: vi.fn(async (h: Household) => {
-      wrapper.current = h;
-      wrapper.saveCount++;
-    }),
-  };
-  return wrapper;
 }
 
 function makeAdapter(
@@ -62,7 +48,7 @@ const fakePage = {} as Page;
 describe("runBrokersForPerson", () => {
   it("defaults to dryRun:true and never calls optOut() even on a confirmed local match", async () => {
     const person = makePerson();
-    const store = makeFakeStore({ people: [person], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
     const adapter = makeAdapter("usphonebook", [
       {
         candidateId: "/john-smith/1",
@@ -86,13 +72,13 @@ describe("runBrokersForPerson", () => {
     expect(summary.results[0].status).toBe("dry_run_match_found");
     expect(summary.results[0].matchDetails?.score).toBeGreaterThanOrEqual(0.6);
     expect(adapter.optOut).not.toHaveBeenCalled();
-    expect(store.saveCount).toBe(1);
-    expect(store.current.people[0].brokerRunHistory.usphonebook.lastStatus).toBe("dry_run_match_found");
+    expect(store.saved).toHaveLength(1);
+    expect(store.household.people[0].brokerRunHistory.usphonebook.lastStatus).toBe("dry_run_match_found");
   });
 
   it("calls optOut() when dryRun:false and a local match clears the threshold", async () => {
     const person = makePerson();
-    const store = makeFakeStore({ people: [person], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
     const adapter = makeAdapter("usphonebook", [
       {
         candidateId: "/john-smith/1",
@@ -113,7 +99,7 @@ describe("runBrokersForPerson", () => {
     expect(summary.dryRun).toBe(false);
     expect(adapter.optOut).toHaveBeenCalledTimes(1);
     expect(summary.results[0].status).toBe("submitted");
-    expect(store.current.people[0].brokerRunHistory.usphonebook.lastStatus).toBe("submitted");
+    expect(store.household.people[0].brokerRunHistory.usphonebook.lastStatus).toBe("submitted");
   });
 
   it("uses linked household relatives to strengthen local match scoring", async () => {
@@ -123,7 +109,7 @@ describe("runBrokersForPerson", () => {
       firstName: "Jane",
       lastName: "Smith",
     });
-    const store = makeFakeStore({
+    const store = new MemoryPeopleStore({
       people: [person, spouse],
       relationships: [{ personA: person.id, personB: spouse.id, type: "spouse" }],
     });
@@ -152,7 +138,7 @@ describe("runBrokersForPerson", () => {
         spokeo: { lastRunAt: "2026-09-09T00:00:00.000Z", lastStatus: "no_match_found" },
       },
     });
-    const store = makeFakeStore({ people: [person], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
     const adapter = makeAdapter("spokeo", []);
 
     const summary = await runBrokersForPerson({
@@ -168,12 +154,12 @@ describe("runBrokersForPerson", () => {
     expect(summary.skippedCount).toBe(1);
     expect(summary.skippedBrokers).toEqual(["spokeo"]);
     expect(adapter.search).not.toHaveBeenCalled();
-    expect(store.saveCount).toBe(0);
+    expect(store.saved).toHaveLength(0);
   });
 
   it("emits onProgress events per broker and continues when one adapter fails", async () => {
     const person = makePerson();
-    const store = makeFakeStore({ people: [person], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
     const brokenAdapter: BrokerAdapter = {
       ...makeAdapter("broken", []),
       search: vi.fn(async () => {
@@ -219,7 +205,7 @@ describe("runBrokersForPerson", () => {
         },
       },
     });
-    const store = makeFakeStore({ people: [person], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
     const adapter = makeAdapter("usphonebook", []);
 
     await runBrokersForPerson({
@@ -229,12 +215,12 @@ describe("runBrokersForPerson", () => {
       page: fakePage,
     });
 
-    expect(store.current.people[0].brokerRunHistory.usphonebook.lastStatus).toBe("no_match_found");
-    expect(store.current.people[0].brokerRunHistory.usphonebook.emailRequest).toEqual(emailRequest);
+    expect(store.household.people[0].brokerRunHistory.usphonebook.lastStatus).toBe("no_match_found");
+    expect(store.household.people[0].brokerRunHistory.usphonebook.emailRequest).toEqual(emailRequest);
   });
 
   it("throws when personId does not exist in the store", async () => {
-    const store = makeFakeStore({ people: [], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [], relationships: [] });
     const adapter = makeAdapter("usphonebook", []);
 
     await expect(
@@ -254,7 +240,7 @@ describe("runBrokersForPerson", () => {
       firstName: "Alice",
       lastName: "AddedMidRun",
     });
-    const store = makeFakeStore({ people: [person], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
     const concurrentEmailRequest = {
       ref: "req-midrun01",
       state: "sent" as const,
@@ -269,7 +255,7 @@ describe("runBrokersForPerson", () => {
       search: vi.fn(async () => {
         // Simulate a concurrent UI save while Playwright is running:
         // new person added, settings updated, dismissal added, and emailRequest saved.
-        store.current = {
+        store.household = {
           people: [
             {
               ...person,
@@ -306,17 +292,17 @@ describe("runBrokersForPerson", () => {
       page: fakePage,
     });
 
-    expect(store.current.people).toHaveLength(2);
-    expect(store.current.people[0].firstName).toBe("Jonathan");
-    expect(store.current.people[0].dismissedCandidates).toHaveLength(1);
-    expect(store.current.people[0].brokerRunHistory.usphonebook.lastStatus).toBe("no_match_found");
-    expect(store.current.people[0].brokerRunHistory.usphonebook.emailRequest).toEqual(concurrentEmailRequest);
-    expect(store.current.settings?.sessionIdleMinutes).toBe(30);
+    expect(store.household.people).toHaveLength(2);
+    expect(store.household.people[0].firstName).toBe("Jonathan");
+    expect(store.household.people[0].dismissedCandidates).toHaveLength(1);
+    expect(store.household.people[0].brokerRunHistory.usphonebook.lastStatus).toBe("no_match_found");
+    expect(store.household.people[0].brokerRunHistory.usphonebook.emailRequest).toEqual(concurrentEmailRequest);
+    expect(store.household.settings?.sessionIdleMinutes).toBe(30);
   });
 
-  it("stops immediately and skips store.save() when AbortSignal aborts mid-run (e.g. session lock)", async () => {
+  it("stops immediately and saves nothing when AbortSignal aborts mid-run (e.g. session lock)", async () => {
     const person = makePerson();
-    const store = makeFakeStore({ people: [person], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [person], relationships: [] });
     const controller = new AbortController();
 
     const firstAdapter: BrokerAdapter = {
@@ -338,7 +324,7 @@ describe("runBrokersForPerson", () => {
 
     expect(firstAdapter.search).toHaveBeenCalledTimes(1);
     expect(secondAdapter.search).not.toHaveBeenCalled();
-    expect(store.saveCount).toBe(0);
+    expect(store.saved).toHaveLength(0);
     expect(summary.ranCount).toBe(1);
   });
 });

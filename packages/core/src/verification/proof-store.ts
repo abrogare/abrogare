@@ -51,8 +51,12 @@ function assertValidPersonId(personId: string): void {
   }
 }
 
+export function isValidProofBrokerId(brokerId: string): boolean {
+  return SAFE_BROKER_ID_RE.test(brokerId);
+}
+
 function assertValidBrokerId(brokerId: string): void {
-  if (!SAFE_BROKER_ID_RE.test(brokerId)) {
+  if (!isValidProofBrokerId(brokerId)) {
     throw new Error("Invalid brokerId for encrypted proof store.");
   }
 }

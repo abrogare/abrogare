@@ -11,10 +11,10 @@ import {
   type BrokerEmailRequest,
   type EmailLetterDraft,
   type Household,
-  type PeopleStore,
   type SmtpMessage,
   type SmtpSendResult,
 } from "@abrogare/core";
+import { MemoryPeopleStore } from "@abrogare/core/dist/people/testing.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   EmailUnconfirmedError,
@@ -40,12 +40,11 @@ const draft = {
 
 let dir: string;
 let db: EngineDatabase;
-let household: Household;
-let store: PeopleStore;
+let store: MemoryPeopleStore;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "abrogare-tracked-send-"));
-  household = {
+  const household: Household = {
     people: [
       {
         id: PERSON_ID,
@@ -62,13 +61,7 @@ beforeEach(() => {
     relationships: [],
   };
   db = new EngineDatabase(join(dir, "test.engine.db"), ensureHouseholdEngineDbKey(household));
-  store = {
-    name: "memory",
-    load: async () => household,
-    save: async (next) => {
-      household = next;
-    },
-  };
+  store = new MemoryPeopleStore(household);
   db.openEmailSend({ ...send, now: NOW });
 });
 
@@ -97,7 +90,7 @@ function trackedEmail(
         aliasStrategy: "none",
         maxEmailsPerDay: 10,
       },
-      household,
+      household: store.household,
       replyAlias: "optout@example.com",
       sendFn: (_config, message) => sendFn(message),
     },
@@ -127,7 +120,7 @@ const accept = async (message: SmtpMessage): Promise<SmtpSendResult> => ({
 });
 const openSend = () => db.getOpenEmailSend(PERSON_ID, "spokeo", NOW);
 const savedRequest = (): BrokerEmailRequest | undefined =>
-  household.people[0]?.brokerRunHistory.spokeo?.emailRequest;
+  store.household.people[0]?.brokerRunHistory.spokeo?.emailRequest;
 
 describe("Spec 032 sendTrackedEmail", () => {
   it("Spec 033 AC-1: the stored letter builds the same message that was sent", async () => {
@@ -206,7 +199,7 @@ describe("Spec 032 sendTrackedEmail", () => {
   it("Spec 032 AC-4: closes the send when the daily limit is reached", async () => {
     const sendFn = vi.fn(accept);
     const input = trackedEmail(sendFn);
-    household.people[0]!.brokerRunHistory.other = {
+    store.household.people[0]!.brokerRunHistory.other = {
       lastRunAt: NOW.toISOString(),
       lastStatus: "submitted",
       emailRequest: input.describe({ messageId: "<other@example.com>", sentAt: NOW.toISOString() }).request,
@@ -248,7 +241,7 @@ describe("Spec 032 sendTrackedEmail", () => {
   it("Spec 032 AC-9: a letter still counts if its member was removed while it was being sent", async () => {
     await sendTrackedEmail(
       trackedEmail((message) => {
-        household = { ...household, people: [] };
+        store.household = { ...store.household, people: [] };
         return accept(message);
       }),
     );
@@ -272,7 +265,7 @@ describe("Spec 032 sendTrackedEmail", () => {
 
   it("Spec 032 AC-3: a letter that could not be saved is saved later without sending again", async () => {
     const sendFn = vi.fn(accept);
-    const save = vi.spyOn(store, "save").mockRejectedValueOnce(new Error("disk full"));
+    const save = vi.spyOn(store, "commit").mockRejectedValueOnce(new Error("disk full"));
 
     await expect(sendTrackedEmail(trackedEmail(sendFn))).rejects.toBeInstanceOf(SentEmailNotSavedError);
     expect(openSend()?.status).toBe("accepted");

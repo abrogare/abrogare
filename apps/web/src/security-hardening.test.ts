@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { MemoryPeopleStore } from "@abrogare/core/dist/people/testing.js";
 import { buildServer } from "./server.js";
 
 function extractSessionCookie(res: Response): string {
@@ -244,11 +245,7 @@ describe("Web security hardening (DISA ASD STIG V6R5 + CIS controls)", () => {
     const app = buildServer({
       sessionIdleTimeoutMs: 60_000,
       now: () => clock,
-      createBwsStore: () => ({
-        name: "mock-bws",
-        load: async () => ({ people: [], relationships: [] }),
-        save: async () => {},
-      }),
+      createBwsStore: () => new MemoryPeopleStore(),
     });
     const status = async (): Promise<unknown> => (await app.request("/api/unlock/status")).json();
 
@@ -272,11 +269,7 @@ describe("Web security hardening (DISA ASD STIG V6R5 + CIS controls)", () => {
     delete process.env.ABROGARE_ALLOW_UNAUTHENTICATED_BWS_LAN;
 
     try {
-      const mockBws = () => ({
-        name: "mock-bws",
-        load: async () => ({ people: [], relationships: [] }),
-        save: async () => {},
-      });
+      const mockBws = () => new MemoryPeopleStore();
 
       const unguardedLan = buildServer({
         allowedOrigin: "https://203.0.113.10:4173",

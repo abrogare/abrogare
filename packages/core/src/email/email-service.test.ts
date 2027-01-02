@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { saveLinkResult } from "../people/reply-review-commands.js";
-import type { PeopleStore } from "../people/store.js";
+import { MemoryPeopleStore } from "../people/testing.js";
 import type { BrokerEmailRequest, Household } from "../people/types.js";
 import type { ConfirmLinkClickResult } from "../verification/confirmation-link.js";
 import {
@@ -389,10 +389,9 @@ describe("email-service", () => {
       const basedOn = pendingRes.updatedRequest;
       const entry = { lastRunAt: existing.sentAt, lastStatus: "submitted" as const, emailRequest: { ...basedOn, ...changedMeanwhile } };
       const people = [{ ...SAMPLE_HOUSEHOLD.people[0]!, id: personId, brokerRunHistory: { [brokerId]: entry } }];
-      let vault: Household = { people, relationships: [] };
-      const store: PeopleStore = { name: "memory", load: async () => vault, save: async (next) => void (vault = next) };
+      const store = new MemoryPeopleStore({ people, relationships: [] });
       const returned = await saveLinkResult(store, { personId, brokerId, basedOn, url, result, now });
-      return { returned, saved: vault.people[0]!.brokerRunHistory[brokerId]!.emailRequest! };
+      return { returned, saved: store.household.people[0]!.brokerRunHistory[brokerId]!.emailRequest! };
     };
 
     const success = { confirmed: true, statusCode: 200, finalUrl: `${url}&ok=1`, finalDomainTrusted: true, reason: "Confirmed." };

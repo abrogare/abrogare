@@ -1,4 +1,8 @@
-import { describe, it, expect, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import { LocalEncryptedFileStore } from "./local-file-store.js";
 import {
   addPerson,
   editPerson,
@@ -11,26 +15,97 @@ import {
   emailRequestVersion,
   saveSentLetter,
 } from "./person-commands.js";
-import type { PeopleStore } from "./store.js";
+import { MemoryPeopleStore } from "./testing.js";
 import type { BrokerEmailRequest, Household } from "./types.js";
 
-function makeMockStore(initial: Household): PeopleStore & { saved: Household[] } {
-  const saved: Household[] = [];
-  let current = initial;
-  return {
-    name: "mock",
-    saved,
-    load: vi.fn(async () => current),
-    save: vi.fn(async (h: Household) => {
-      current = h;
-      saved.push(h);
-    }),
-  };
-}
+describe("PeopleStore.update()", () => {
+  const PERSON_ID = "11111111-1111-4111-8111-111111111111";
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "abrogare-update-"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  const initial = (): Household => ({
+    people: [
+      {
+        id: PERSON_ID,
+        firstName: "John",
+        lastName: "Smith",
+        formerNames: [],
+        emails: [],
+        phones: [],
+        addresses: [],
+        brokerRunHistory: {},
+        dismissedCandidates: [],
+      },
+    ],
+    relationships: [],
+  });
+
+  async function fileStore() {
+    const store = new LocalEncryptedFileStore(join(dir, "household.enc.json"), "synthetic-passphrase");
+    await store.save(initial());
+    return { store, writes: vi.spyOn(store, "save") };
+  }
+  async function memoryStore() {
+    const store = new MemoryPeopleStore(initial());
+    return { store, writes: vi.spyOn(store, "commit") };
+  }
+
+  describe.each([
+    { kind: "encrypted file", open: fileStore },
+    { kind: "in-memory test store", open: memoryStore },
+  ])("$kind", ({ open }) => {
+    it("saves the household that the change returns, and returns it", async () => {
+      const { store, writes } = await open();
+      const returned = await store.update((household) => {
+        household.people[0]!.firstName = "Zaphod";
+        return household;
+      });
+      expect(returned.people[0]!.firstName).toBe("Zaphod");
+      expect((await store.load()).people[0]!.firstName).toBe("Zaphod");
+      expect(writes).toHaveBeenCalledTimes(1);
+    });
+
+    it("writes nothing when the change returns undefined", async () => {
+      const { store, writes } = await open();
+      expect(await store.update(() => undefined)).toEqual(initial());
+      expect(writes).not.toHaveBeenCalled();
+      expect(await store.load()).toEqual(initial());
+    });
+
+    it("keeps the old data when the change throws", async () => {
+      const { store, writes } = await open();
+      const failing = store.update((household) => {
+        household.people = [];
+        throw new Error("synthetic failure");
+      });
+      await expect(failing).rejects.toThrow("synthetic failure");
+      expect(writes).not.toHaveBeenCalled();
+      expect(await store.load()).toEqual(initial());
+    });
+
+    it("keeps the old data when the signal is aborted before the save", async () => {
+      const { store } = await open();
+      const controller = new AbortController();
+      const aborted = store.update(
+        (household) => {
+          controller.abort();
+          return { ...household, people: [] };
+        },
+        { signal: controller.signal },
+      );
+      await expect(aborted).rejects.toThrow(/aborted/);
+      expect(await store.load()).toEqual(initial());
+    });
+  });
+});
 
 describe("addPerson", () => {
   it("adds a new person with a generated UUID and persists it", async () => {
-    const store = makeMockStore({ people: [], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [], relationships: [] });
 
     const created = await addPerson(store, { firstName: "John", lastName: "Smith" });
 
@@ -41,7 +116,7 @@ describe("addPerson", () => {
 
   it("preserves existing people already in the store", async () => {
     const existing = { id: "11111111-1111-4111-8111-111111111111", firstName: "Jane", lastName: "Doe", emails: [], phones: [], addresses: [] };
-    const store = makeMockStore({ people: [existing], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [existing], relationships: [] });
 
     await addPerson(store, { firstName: "John", lastName: "Smith" });
 
@@ -55,7 +130,7 @@ describe("editPerson", () => {
   const existing = { id: "11111111-1111-4111-8111-111111111111", firstName: "John", lastName: "Smith", emails: [], phones: [], addresses: [] };
 
   it("merges provided fields into the existing person and persists", async () => {
-    const store = makeMockStore({ people: [existing], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [existing], relationships: [] });
 
     const updated = await editPerson(store, existing.id, { emails: ["new@example.com"] });
 
@@ -64,7 +139,7 @@ describe("editPerson", () => {
   });
 
   it("throws when the person id does not exist", async () => {
-    const store = makeMockStore({ people: [existing], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [existing], relationships: [] });
 
     await expect(editPerson(store, "not-a-real-id", { emails: ["x@example.com"] })).rejects.toThrow(
       /not found/i,
@@ -75,7 +150,7 @@ describe("editPerson", () => {
 describe("listPeople", () => {
   it("returns all people in the store", async () => {
     const existing = { id: "11111111-1111-4111-8111-111111111111", firstName: "John", lastName: "Smith", emails: [], phones: [], addresses: [] };
-    const store = makeMockStore({ people: [existing], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [existing], relationships: [] });
 
     const people = await listPeople(store);
 
@@ -88,7 +163,7 @@ describe("linkPeople", () => {
   const personB = { id: "22222222-2222-4222-8222-222222222222", firstName: "Jane", lastName: "Smith", emails: [], phones: [], addresses: [] };
 
   it("adds a relationship edge between two existing people and persists", async () => {
-    const store = makeMockStore({ people: [personA, personB], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [personA, personB], relationships: [] });
 
     await linkPeople(store, personA.id, personB.id, "spouse");
 
@@ -97,7 +172,7 @@ describe("linkPeople", () => {
   });
 
   it("throws when either person id does not exist in the store", async () => {
-    const store = makeMockStore({ people: [personA], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [personA], relationships: [] });
 
     await expect(linkPeople(store, personA.id, personB.id, "spouse")).rejects.toThrow(/not found/i);
   });
@@ -105,7 +180,7 @@ describe("linkPeople", () => {
 
 describe("middleName support in addPerson and editPerson", () => {
   it("persists middleName on add and updates it on edit", async () => {
-    const store = makeMockStore({ people: [], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [], relationships: [] });
 
     const created = await addPerson(store, {
       firstName: "John",
@@ -133,7 +208,7 @@ describe("deletePerson", () => {
   const personB = { id: "22222222-2222-4222-8222-222222222222", firstName: "Jane", lastName: "Smith", emails: [], phones: [], addresses: [], brokerRunHistory: {} };
 
   it("removes the person and any relationship edges referencing them", async () => {
-    const store = makeMockStore({
+    const store = new MemoryPeopleStore({
       people: [personA, personB],
       relationships: [{ personA: personA.id, personB: personB.id, type: "spouse" }],
     });
@@ -146,7 +221,7 @@ describe("deletePerson", () => {
   });
 
   it("throws when deleting a nonexistent person id", async () => {
-    const store = makeMockStore({ people: [personA], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [personA], relationships: [] });
 
     await expect(deletePerson(store, personB.id)).rejects.toThrow(/not found/i);
   });
@@ -157,7 +232,7 @@ describe("listRelationships and unlinkPeople", () => {
   const personB = { id: "22222222-2222-4222-8222-222222222222", firstName: "Jane", lastName: "Smith", emails: [], phones: [], addresses: [], brokerRunHistory: {} };
 
   it("lists relationships and unlinks regardless of argument order", async () => {
-    const store = makeMockStore({
+    const store = new MemoryPeopleStore({
       people: [personA, personB],
       relationships: [{ personA: personA.id, personB: personB.id, type: "spouse" }],
     });
@@ -168,7 +243,7 @@ describe("listRelationships and unlinkPeople", () => {
   });
 
   it("throws when no matching relationship exists", async () => {
-    const store = makeMockStore({ people: [personA, personB], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [personA, personB], relationships: [] });
 
     await expect(unlinkPeople(store, personA.id, personB.id)).rejects.toThrow(/not found/i);
   });
@@ -330,7 +405,7 @@ describe("Spec 032 saveSentLetter", () => {
   };
 
   function storeWith(emailRequest: BrokerEmailRequest | undefined) {
-    return makeMockStore({
+    return new MemoryPeopleStore({
       people: [
         {
           id: personId,
@@ -435,7 +510,7 @@ describe("Spec 032 saveSentLetter", () => {
   });
 
   it("Spec 032 AC-6: saves nothing when the member was deleted", async () => {
-    const store = makeMockStore({ people: [], relationships: [] });
+    const store = new MemoryPeopleStore({ people: [], relationships: [] });
     expect(await saveSentLetter(store, personId, "spokeo", { request: sent, basedOn: before })).toBe(false);
     expect(store.saved).toHaveLength(0);
   });
