@@ -954,14 +954,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
         if (isTargetGone(err)) {
           // Nothing was sent, so the broker goes back to its stage and gets no letter instead. A
           // newer stage stays, for example from a reply that arrived while the browser opened.
-          const current = deps.db.getBrokerLifecycle(person.id, adapter.brokerId, now());
-          if (before && current?.stage === "web_submitting") {
-            deps.db.transitionBrokerStage(person.id, adapter.brokerId, {
-              stage: before.stage,
-              optOutChannel: before.optOutChannel,
-              at: now().toISOString(),
-            });
-          }
+          if (before) deps.db.undoBrokerStage(before, "web_submitting", now().toISOString());
           throw err;
         }
         // Automatic Web -> Email failover on unexpected web automation failure!

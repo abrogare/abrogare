@@ -268,6 +268,7 @@ export class ThatsThemAdapter implements BrokerAdapter {
       let html = await page.content();
       let status = res?.status() ?? 0;
       let wafState = detectThatsThemWafState(html);
+      const wasChallenged = status === 403 || wafState !== "ok";
 
       // Give transient auto-pass "Checking your browser / Redirecting..." interstitial time to settle.
       if (wafState === "checking") {
@@ -419,6 +420,13 @@ export class ThatsThemAdapter implements BrokerAdapter {
       }
 
       assertPageLoaded(status, this.brokerName, { transport: "playwright", targetUrl });
+      if (wasChallenged && !showsNoRecords) {
+        throw new SearchBlockedError(
+          "UNVERIFIED_RESULT_DOM",
+          "That'sThem showed an unknown page after its browser check.",
+          { transport: "playwright", targetUrl },
+        );
+      }
       return [];
     } catch (err) {
       if (err instanceof SearchBlockedError) throw err;

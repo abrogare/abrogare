@@ -125,6 +125,13 @@ describe("Spec 036: when a search proves nothing", () => {
     expect(JSON.stringify(search.evidence)).not.toContain(state);
   });
 
+  it("Spec 036 AC-1: a BeenVerified search proves nothing if the person's state is unknown", async () => {
+    const person = { ...profile, formerNames: [] };
+    const search = await runRemoval(new BeenVerifiedAdapter(), pageWith(404), person, { dryRun: true });
+    expect(search.status).toBe("no_match_found");
+    expect(isInconclusiveSearch(search)).toBe(true);
+  });
+
   it("Spec 036 AC-1: a partly blocked search keeps what the vault knew", () => {
     const waiting = { capturedAt: "2026-12-01T00:00:00.000Z", candidates: [] };
     expect(resolveNextPendingMatches(waiting, result(partial))).toBe(waiting);

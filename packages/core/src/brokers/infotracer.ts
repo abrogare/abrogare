@@ -8,7 +8,7 @@ import {
   type SearchRequestDescription,
 } from "./types.js";
 import type { SearchCandidate } from "./matching.js";
-import { assertPageLoaded, currentPageStatus, submittedFormStatus } from "./detection.js";
+import { assertPageLoaded, currentPageStatus, failedToLoad, submittedFormStatus } from "./detection.js";
 import { resolveTurnstileSolver } from "../builtin-solver.js";
 import { solveTurnstileOnPage } from "../turnstile-page-helper.js";
 import { toUsStateCode } from "./us-states.js";
@@ -350,7 +350,9 @@ export class InfoTracerAdapter implements BrokerAdapter {
       });
 
       const postHtml = await page.content();
-      const postState = classifyInfoTracerPage(postHtml, await currentPageStatus(page));
+      // An answer in the background says more than the status of the page that the form is on.
+      const postStatus = failedToLoad(formStatus) ? await currentPageStatus(page) : formStatus;
+      const postState = classifyInfoTracerPage(postHtml, postStatus);
 
       if (postState === "rate_limited") {
         throw new SearchBlockedError(

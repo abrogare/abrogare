@@ -200,6 +200,55 @@ describe("ThatsThemAdapter.search", () => {
     ).resolves.toEqual([]);
   });
 
+  it.each([
+    ["accepts", "a page without records", "Found 0 results"],
+    ["does not accept", "an unknown page", "We will be back soon."],
+  ])("Spec 036 AC-1: %s %s from a solver as an empty result", async (verb, _page, text) => {
+    vi.stubEnv("ABROGARE_BUILTIN_SOLVER", undefined);
+    vi.stubEnv("TURNSTILE_SOLVER_URL", undefined);
+    setBuiltinSolverExecutorForTesting({
+      solvePage: async (url) => ({
+        url,
+        status: 200,
+        headers: {},
+        response: `<title>ThatsThem</title><body>${text}</body>`,
+        cookies: [],
+        userAgent: "Mozilla/5.0",
+      }),
+      solveTurnstile: async () => ({ token: "stub-token-aaaaaaa", elapsedSeconds: 1 }),
+    });
+    const page = {
+      goto: async () => ({ status: () => 403 }),
+      waitForTimeout: async () => undefined,
+      content: async () => "<body>Confirm you're human<script src='/sentinel/s.js'></script></body>",
+      locator: () => ({ count: async () => 0 }),
+    };
+    try {
+      const search = new ThatsThemAdapter().search(page as never, { firstName: "Jordan", lastName: "Synthetic" });
+      if (verb === "accepts") await expect(search).resolves.toEqual([]);
+      else await expect(search).rejects.toMatchObject({ code: "UNVERIFIED_RESULT_DOM" });
+    } finally {
+      setBuiltinSolverExecutorForTesting(null);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("Spec 036 AC-1: does not accept an unknown page after a browser check as an empty result", async () => {
+    const page = {
+      goto: async () => ({ status: () => 403 }),
+      evaluate: async () => 200,
+      waitForTimeout: async () => undefined,
+      content: vi
+        .fn()
+        .mockResolvedValueOnce("<title>Checking your browser</title><body>Redirecting</body>")
+        .mockResolvedValue("<title>ThatsThem</title><body>We will be back soon.</body>"),
+      locator: () => ({ count: async () => 0 }),
+    };
+    await expect(
+      new ThatsThemAdapter().search(page as never, { firstName: "Jordan", lastName: "Synthetic" }),
+    ).rejects.toMatchObject({ code: "UNVERIFIED_RESULT_DOM" });
+  });
+
   it("fails closed with WAF_RATE_LIMITED on Access denied / unusual activity", async () => {
     const adapter = new ThatsThemAdapter();
     const page = {

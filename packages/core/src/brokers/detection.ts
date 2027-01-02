@@ -1,4 +1,4 @@
-import type { Page, Request, Response } from "playwright";
+import type { Frame, Page, Request, Response } from "playwright";
 import { SearchBlockedError, type OutboundRequestDisclosure } from "./types.js";
 
 /**
@@ -151,15 +151,22 @@ export async function submittedFormStatus(page: Page, send: () => Promise<unknow
     // Loading another page cancels the open requests of the old one.
     if (request.failure()?.errorText !== "net::ERR_ABORTED") note(request, 0);
   };
+  let hasNewPage = false;
+  const onNavigation = (frame: Frame) => {
+    if (frame === page.mainFrame()) hasNewPage = true;
+  };
   page.on("response", onResponse);
   page.on("requestfailed", onFailure);
+  page.on("framenavigated", onNavigation);
   try {
     await send();
   } finally {
     page.off("response", onResponse);
     page.off("requestfailed", onFailure);
+    page.off("framenavigated", onNavigation);
   }
-  return [...answers.values()].find(failedToLoad) ?? currentPageStatus(page);
+  const statuses = [...answers.values()];
+  return statuses.find(failedToLoad) ?? (hasNewPage ? undefined : statuses[0]) ?? currentPageStatus(page);
 }
 
 /** Call this before reporting that a page shows no results. */

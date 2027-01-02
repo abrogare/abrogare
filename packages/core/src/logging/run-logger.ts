@@ -85,7 +85,7 @@ const PII_SHAPED_EVIDENCE_KEYS = new Set([
  * was typed into a form.
  */
 function withoutErrorDetails(text: string): string {
-  return text.replace(/(?::\s|\n)[\s\S]*$/, "");
+  return text.split(/:\s|\n/, 1)[0]!;
 }
 
 function sanitizeEvidence(

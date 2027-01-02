@@ -460,8 +460,9 @@ export async function runRemoval(
   // Former names are always searched without an address. The evidence goes into the log, so it
   // does not say which state was missed.
   const coveredStates = adapter.statesSearchedWithoutAddress;
-  const searchedWithoutAddress = !searchFields.includes("addresses") || secondaryVariants.length > 0;
   const homeState = toUsStateCode(fullProfile.addresses[0]?.state);
+  const searchedWithoutAddress =
+    !searchFields.includes("addresses") || !homeState || secondaryVariants.length > 0;
   const missedSearches = {
     ...(secondarySearchBlockedCode ? { secondarySearchBlocked: secondarySearchBlockedCode } : {}),
     ...(coveredStates && searchedWithoutAddress && !(homeState && coveredStates.has(homeState))

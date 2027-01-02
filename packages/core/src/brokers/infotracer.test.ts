@@ -246,6 +246,17 @@ describe("InfoTracerAdapter.search", () => {
   });
 
   it.each([
+    ["no records on a form page that came with HTTP 403", { status: 403, background: 200 }, "No records found.", 0],
+    ["records although another request fails", { status: 200, background: 403 }, SAMPLE_RESULTS_TABLE_HTML, 2],
+  ])("accepts %s", async (_name, answer, html, count) => {
+    process.env.TURNSTILE_SOLVER_URL = "http://127.0.0.1:5000";
+    solveTurnstileOnPageMock.mockResolvedValue({ token: "0.solved", elapsedSeconds: 5 });
+    const page = makeMockPage([{ status: answer.status, html: SAMPLE_FORM_HTML }, { ...answer, html }]);
+    const profile = { firstName: "John", lastName: "Smith" };
+    await expect(new InfoTracerAdapter().search(page as never, profile)).resolves.toHaveLength(count);
+  });
+
+  it.each([
     ["on a new page", { status: 503 }],
     ["in the background", { status: 200, background: 503 }],
   ])("Spec 036 AC-1: does not report an empty result if the form answers with HTTP 503 %s", async (_where, answer) => {

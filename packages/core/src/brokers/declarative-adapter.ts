@@ -775,7 +775,8 @@ export class DeclarativeBrokerAdapter implements BrokerAdapter {
         : " Open Opt-Out ↗ manually.";
       throw new SearchBlockedError(
         this.spec.blockedErrorCode ?? "ANTIBOT_BLOCKED",
-        `${this.brokerName}: ${this.searchCapabilityReason}${emailHint}`,
+        // No colon after the name: the run log leaves out what follows one.
+        `${this.brokerName} — ${this.searchCapabilityReason}${emailHint}`,
         { transport: "none", targetUrl: this.searchUrl },
       );
     }

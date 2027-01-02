@@ -27,6 +27,10 @@ const ANSWERS: Record<string, Array<[status: number, title: string, body?: strin
   "/app-retry": [[200, "App", inPage("/api/retry", "/api/retry")]],
   "/app-check": [[200, "App", inPage("/cdn-cgi/check", "/api/ok")]],
   "/app-cut": [[200, "App", inPage("/api/cut", "/api/ok")]],
+  "/app-forbidden": [[403, "App", inPage("/api/ok")]],
+  "/form-tracked": [
+    [200, "Form", `<form method="post" action="/answer" onsubmit="fetch('/api/ok', { keepalive: true })"><button>Search</button></form>`],
+  ],
   "/api/down": [[503, ""]],
   "/api/ok": [[200, ""]],
   "/api/retry": [[503, ""], [200, ""]],
@@ -73,6 +77,8 @@ describe("Spec 036 AC-1: the status of the page that a real browser shows", () =
 
   it.each([
     ["loads a page that fails", "/form", "Down", 503],
+    ["loads a page that fails while another request works", "/form-tracked", "Down", 503],
+    ["works on a page that came with HTTP 403", "/app-forbidden", "Done", 200],
     ["fails in the background", "/app-down", "Done", 503],
     ["gets no answer in the background", "/app-cut", "Done", 0],
     ["finds nothing", "/app-empty", "Done", 200],
@@ -86,7 +92,7 @@ describe("Spec 036 AC-1: the status of the page that a real browser shows", () =
       await page.waitForFunction((title) => document.title === title, lastTitle);
     });
     expect(status).toBe(expected);
-    expect(page.listenerCount("response") + page.listenerCount("requestfailed")).toBe(0);
+    for (const event of ["response", "requestfailed", "framenavigated"]) expect(page.listenerCount(event)).toBe(0);
   }, 30_000);
 
   it("counts a page that cannot be read as not loaded", async () => {

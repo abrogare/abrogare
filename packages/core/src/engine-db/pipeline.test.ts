@@ -1363,7 +1363,8 @@ describe("Spec 036: excluded brokers", () => {
     ["keeps a stage that was recorded meanwhile", "awaiting_broker_response"],
   ] as const)("Spec 036 AC-4: a broker that is excluded while the browser opens gets no letter instead, and %s", async (_name, newerStage) => {
     const db = createDb();
-    const now = () => new Date(SENT_AT);
+    let time = SENT_AT;
+    const now = () => new Date(time);
     const handlers = createAutonomousJobHandlers({
       db,
       getHousehold: async () => makeHousehold(),
@@ -1397,7 +1398,8 @@ describe("Spec 036: excluded brokers", () => {
       payload: { autoRoute: true },
     });
     await runner.runNext();
-    const before = db.getBrokerLifecycle(PERSON, BROKER, now());
+    const before = db.getBrokerLifecycle(PERSON, BROKER, now())!;
+    time = "2026-12-20T12:00:00.000Z";
     await runner.runNext();
 
     expect(db.listJobs({ brokerId: BROKER }).find((job) => job.jobType === "web_opt_out")).toMatchObject({
@@ -1405,7 +1407,14 @@ describe("Spec 036: excluded brokers", () => {
       lastErrorCode: "BROKER_EXCLUDED",
     });
     expect(db.listJobs({ brokerId: BROKER }).filter((job) => job.jobType === "email_opt_out")).toEqual([]);
-    expect(db.getBrokerLifecycle(PERSON, BROKER, now())?.stage).toBe(newerStage ?? before!.stage);
+    const after = db.getBrokerLifecycle(PERSON, BROKER, now())!;
+    expect(after.stage).toBe(newerStage ?? before.stage);
+    // Reminders count from the last action, so a step that did not happen must not move it.
+    if (!newerStage) {
+      expect(after.stageEnteredAt).toBe(before.stageEnteredAt);
+      expect(after.lastActionAt).toBe(before.lastActionAt);
+      expect(after.optOutChannel).toBe(before.optOutChannel);
+    }
   });
 
   it("Spec 036 AC-5: the sweep skips an excluded broker", () => {
