@@ -22,6 +22,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { homedir, release as osRelease } from "node:os";
 import { join } from "node:path";
 import type { Page } from "patchright";
+import { currentPageStatus } from "./brokers/detection.js";
 import { DEFAULT_BROWSER_USER_AGENT, findSystemChromiumExecutable } from "./browser.js";
 import {
   FlareSolverrError,
@@ -705,17 +706,14 @@ const defaultPatchrightExecutor: BuiltinSolverExecutor = {
               title = await page.title();
               html = await page.content();
               if (title.trim() && !isUnresolvedChallengePage(title, html)) {
-                status = 200;
                 break;
               }
             } catch {
               // Page is mid-navigation after clearance redirect — keep polling.
             }
           }
-          // After clearance redirect, reflect 200 when HTML cleared.
-          if (!isUnresolvedChallengePage(title, html) && (status === 403 || status === 503)) {
-            status = 200;
-          }
+          // The page that is shown now can be another one than the challenge, for example an outage.
+          status = await currentPageStatus(page);
         }
 
         const finalUrl = page.url();

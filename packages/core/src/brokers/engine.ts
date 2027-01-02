@@ -18,7 +18,9 @@ import {
   type SearchCandidate,
   type MatchScoreResult,
 } from "./matching.js";
+import { isCutShort } from "./pagination.js";
 import type { BrokerThrottler } from "./throttler.js";
+import { toUsStateCode } from "./us-states.js";
 import {
   buildMinimizedSearchProfile,
   buildObservedFormProfile,
@@ -295,11 +297,13 @@ export async function runRemoval(
   let candidates: SearchCandidate[];
   let activeRequestDisclosure = requestDisclosure;
   let secondarySearchBlockedCode: string | undefined;
+  let missedPage: boolean;
   try {
     if (throttler && willMakeNetworkCall) {
       await throttler.beforeRequest(adapter, signal);
     }
     candidates = await adapter.search(page, minimalProfile);
+    missedPage = isCutShort(candidates);
     if (throttler && willMakeNetworkCall) {
       throttler.recordOutcome(adapter, {
         broker: adapter.brokerId,
@@ -366,7 +370,7 @@ export async function runRemoval(
         .slice(0, MAX_FORMER_NAME_SEARCHES)
     : [];
 
-  if (secondaryVariants.length > 0 && !signal?.aborted) {
+  if (secondaryVariants.length > 0) {
     const seenIds = new Set<string>(candidates.map((c) => c.candidateId));
     const seenUrls = new Set<string>(
       candidates
@@ -376,7 +380,10 @@ export async function runRemoval(
     const queriedFormerNames: string[] = [];
 
     for (const variant of secondaryVariants) {
-      if (signal?.aborted) break;
+      if (signal?.aborted) {
+        secondarySearchBlockedCode = "SEARCH_CANCELLED";
+        break;
+      }
       // Anti-enrichment (Spec 011 AC-5): secondary former/maiden-name queries
       // are strictly name-only — never pair a maiden name with current city/state.
       const variantMinimal: Partial<PiiProfile> = {
@@ -389,6 +396,7 @@ export async function runRemoval(
         }
         queriedFormerNames.push(variant.label);
         const extraCandidates = await adapter.search(page, variantMinimal);
+        missedPage ||= isCutShort(extraCandidates);
         if (throttler && willMakeNetworkCall) {
           throttler.recordOutcome(adapter, {
             broker: adapter.brokerId,
@@ -410,9 +418,7 @@ export async function runRemoval(
         if (throttler && willMakeNetworkCall) {
           throttler.recordOutcome(adapter, err);
         }
-        if (err instanceof SearchBlockedError) {
-          secondarySearchBlockedCode = err.code;
-        }
+        secondarySearchBlockedCode = err instanceof SearchBlockedError ? err.code : "SEARCH_FAILED";
         // Fail-stop remaining secondary queries; preserve already-collected primary matches.
         break;
       }
@@ -452,6 +458,21 @@ export async function runRemoval(
     }
   }
 
+  // An adapter can return an empty list because the browser was closed under it.
+  if (signal?.aborted) secondarySearchBlockedCode ??= "SEARCH_CANCELLED";
+
+  // Former names are always searched without an address. The evidence goes into the log, so it
+  // does not say which state was missed.
+  const coveredStates = adapter.statesSearchedWithoutAddress;
+  const homeState = toUsStateCode(fullProfile.addresses[0]?.state);
+  const searchedWithoutAddress =
+    !searchFields.includes("addresses") || !homeState || secondaryVariants.length > 0;
+  const missedState = coveredStates && searchedWithoutAddress && !(homeState && coveredStates.has(homeState));
+  const missedSearches = {
+    ...(secondarySearchBlockedCode ? { secondarySearchBlocked: secondarySearchBlockedCode } : {}),
+    ...(missedPage || missedState ? { incompleteCoverage: true } : {}),
+  };
+
   if (candidates.length === 0) {
     return {
       broker: adapter.brokerId,
@@ -459,7 +480,7 @@ export async function runRemoval(
       timestamp,
       evidence: {
         candidatesReturned: 0,
-        ...(secondarySearchBlockedCode ? { secondarySearchBlocked: secondarySearchBlockedCode } : {}),
+        ...missedSearches,
       },
       scoredCandidates: [],
       requestDisclosure: activeRequestDisclosure,
@@ -496,7 +517,7 @@ export async function runRemoval(
       evidence: {
         candidatesReturned: candidates.length,
         ...(dismissedCount > 0 ? { dismissedCount } : {}),
-        ...(secondarySearchBlockedCode ? { secondarySearchBlocked: secondarySearchBlockedCode } : {}),
+        ...missedSearches,
         bestScore: Math.round((activeScored[0]?.score ?? 0) * 100) / 100,
         threshold: MATCH_CONFIDENCE_THRESHOLD,
         ...(candidateId && !selected
@@ -522,7 +543,7 @@ export async function runRemoval(
       evidence: {
         candidatesReturned: candidates.length,
         ...(dismissedCount > 0 ? { dismissedCount } : {}),
-        ...(secondarySearchBlockedCode ? { secondarySearchBlocked: secondarySearchBlockedCode } : {}),
+        ...missedSearches,
         bestScore: Math.round(selected.score * 100) / 100,
         threshold: MATCH_CONFIDENCE_THRESHOLD,
       },

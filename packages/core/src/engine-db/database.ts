@@ -1023,6 +1023,40 @@ export class EngineDatabase {
     });
   }
 
+  /**
+   * Puts a broker back to how it was before a step that did not happen, unless it has moved on
+   * since. Its dates come back too, because reminders count from the last action.
+   */
+  undoBrokerStage(before: BrokerLifecycleRecord, undone: BrokerLifecycleStage, at: string): void {
+    this.runInTransaction(() => {
+      const { changes } = this.db
+        .prepare(
+          `UPDATE broker_lifecycle
+              SET stage = ?, stage_entered_at = ?, last_action_at = ?, opt_out_channel = ?, updated_at = ?
+            WHERE person_id = ? AND broker_id = ? AND stage = ?`,
+        )
+        .run(
+          before.stage,
+          before.stageEnteredAt,
+          before.lastActionAt ?? null,
+          before.optOutChannel ?? null,
+          at,
+          before.personId,
+          before.brokerId,
+          undone,
+        );
+      if (!changes) return;
+      this.appendBrokerEventInternal({
+        personId: before.personId,
+        brokerId: before.brokerId,
+        eventType: "stage_changed",
+        summaryCode: `STAGE_${before.stage.toUpperCase()}`,
+        createdAt: at,
+        details: { fromStage: undone, toStage: before.stage },
+      });
+    });
+  }
+
   getBrokerLifecycle(
     personId: string,
     brokerId: string,

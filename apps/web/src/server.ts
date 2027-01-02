@@ -162,10 +162,11 @@ import {
   getBrokerAdapter,
   buildPipelinePlanForPerson,
   createAutonomousJobHandlers,
+  createWorkerBrowserActions,
+  requireJobPerson,
   evaluateSlaAndVerificationJobs,
   selectRemovalChannel,
   validateBrokerConfirmationUrl,
-  runRemoval,
   runBrokersForPerson,
   JsonlRunLogger,
   runLogPathFor,
@@ -1060,6 +1061,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
           retryable: true,
         });
       }
+      requireJobPerson(household, send);
       // Locking the vault stops the worker, so a letter that is not on its way yet must stay here.
       signal.throwIfAborted();
       return sendTrackedEmail({
@@ -1121,44 +1123,14 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             emailAvailable: mailRuntime.smtpConfigured,
           };
         },
-        executeSearch: async (person, _household, adapter, signal) => {
-          const logger = new JsonlRunLogger(ctx.logPath);
-          let harvested: NonNullable<BrokerRunResult["scoredCandidates"]> = [];
-          await withBrowserPage(async (page) => {
-            await runBrokersForPerson({
-              store: ctx.store,
-              personId: person.id,
-              adapters: [adapter],
-              page,
-              dryRun: true,
-              dueOnly: false,
-              logger,
-              signal,
-              serializeSave: withStoreWriteLock,
-              throttler: brokerThrottler,
-              proofStore: ctx.proofStore,
-              captureProofScreenshots: true,
-              onProgress: (ev) => {
-                if (ev.phase === "completed" && ev.result) {
-                  harvested = ev.result.scoredCandidates ?? [];
-                }
-              },
-            });
-          });
-          return harvested.map((entry) => entry.candidate);
-        },
-        executeWebOptOut: async (person, household, adapter, _minimalProfile, candidate, signal) => {
-          const fullProfile = personToPiiProfile(person, household);
-          return await withBrowserPage((page) =>
-            runRemoval(adapter, page, fullProfile, {
-              dryRun: false,
-              candidateId: candidate.candidateId,
-              dismissedCandidates: person.dismissedCandidates,
-              throttler: brokerThrottler,
-              signal,
-            }),
-          );
-        },
+        ...createWorkerBrowserActions({
+          store: ctx.store,
+          logPath: ctx.logPath,
+          withBrowserPage,
+          proofStore: ctx.proofStore,
+          serializeSave: withStoreWriteLock,
+          throttler: brokerThrottler,
+        }),
         executeEmailOptOut: async (person, household, adapter, candidate, claimed, signal) => {
           const runtimeMail = resolveEmailTransportRuntimeConfig(household.settings, process.env);
           if (!runtimeMail.smtpConfigured || !runtimeMail.fromAddress) {
@@ -1390,19 +1362,25 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             }
           }
         },
-        executeConfirmLink: async (validatedUrl, adapter) => {
-          const household = await ctx.store.load();
-          const confirmationLinkPolicy = buildBrokerConfirmationPolicy(adapter.brokerId, household);
-          if (!confirmationLinkPolicy) {
-            return { ok: false, summaryCode: "CONFIRM_POLICY_MISSING" };
-          }
-          const outcome = options.confirmLinkClickFn
-            ? await options.confirmLinkClickFn(validatedUrl, confirmationLinkPolicy)
+        executeConfirmLink: async (person, validatedUrl, adapter) => {
+          /** Opening a browser is slow, so this reads what the user changed meanwhile. */
+          const visit = async (
+            click: (policy: ConfirmationLinkTrustPolicy) => Promise<ConfirmLinkClickResult>,
+          ) => {
+            const household = await ctx.store.load();
+            requireJobPerson(household, { personId: person.id, brokerId: adapter.brokerId });
+            const policy = buildBrokerConfirmationPolicy(adapter.brokerId, household);
+            return policy && click(policy);
+          };
+          const { confirmLinkClickFn } = options;
+          const outcome = confirmLinkClickFn
+            ? await visit((policy) => confirmLinkClickFn(validatedUrl, policy))
             : await withBrowserPage((page) =>
-                clickVerifiedConfirmationLink(page, validatedUrl, confirmationLinkPolicy, {
-                  allowAutoConfirm: true,
-                }),
+                visit((policy) =>
+                  clickVerifiedConfirmationLink(page, validatedUrl, policy, { allowAutoConfirm: true }),
+                ),
               );
+          if (!outcome) return { ok: false, summaryCode: "CONFIRM_POLICY_MISSING" };
           return {
             ok: outcome.confirmed,
             summaryCode: outcome.confirmed ? "CONFIRM_LINK_VERIFIED" : "CONFIRM_LINK_FAILED",

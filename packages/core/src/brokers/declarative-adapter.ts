@@ -14,6 +14,7 @@ import {
   type SharedPortalFamily,
 } from "./types.js";
 import {
+  assertPageLoaded,
   detectCloudflareAsnBlock,
   hasAntiBotMarkerOnPage,
   isBlockingInterstitialHtml,
@@ -774,7 +775,8 @@ export class DeclarativeBrokerAdapter implements BrokerAdapter {
         : " Open Opt-Out ↗ manually.";
       throw new SearchBlockedError(
         this.spec.blockedErrorCode ?? "ANTIBOT_BLOCKED",
-        `${this.brokerName}: ${this.searchCapabilityReason}${emailHint}`,
+        // No colon after the name: the run log leaves out what follows one.
+        `${this.brokerName} — ${this.searchCapabilityReason}${emailHint}`,
         { transport: "none", targetUrl: this.searchUrl },
       );
     }
@@ -821,6 +823,9 @@ export class DeclarativeBrokerAdapter implements BrokerAdapter {
                 `${this.brokerName} returned HTTP ${status} / anti-bot interstitial on Playwright search.`,
                 { transport: "playwright", targetUrl: url },
               );
+            }
+            if (parseDeclarativeSearchHtml(html, this.spec).length === 0) {
+              assertPageLoaded(status, this.brokerName, { transport: "playwright", targetUrl: url });
             }
             return { html, finalUrl: (typeof page.url === "function" ? page.url() : "") || url };
           },
@@ -879,6 +884,9 @@ export class DeclarativeBrokerAdapter implements BrokerAdapter {
               `${this.brokerName} remained behind an anti-bot challenge after solver attempt.`,
               { transport: solver.transport, targetUrl: url },
             );
+          }
+          if (parsed.length === 0) {
+            assertPageLoaded(solution.status, this.brokerName, { transport: solver.transport, targetUrl: url });
           }
           return { html, finalUrl: url };
         },

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BrokerAdapter } from "../brokers/types.js";
 import type { SearchCandidate } from "../brokers/matching.js";
 import { ImapTransportError, NoSentFolderError } from "../email/imap-transport.js";
@@ -16,6 +16,7 @@ import {
   buildPipelinePlanForPerson,
   createAutonomousJobHandlers,
   evaluateSlaAndVerificationJobs,
+  requireJobPerson,
   selectRemovalChannel,
   validateBrokerConfirmationUrl,
   type AutonomousJobDeps,
@@ -530,7 +531,7 @@ describe("Spec 023: Autonomous Removal Pipeline, Channel Router, Minimal-PII & S
           confirmationUrl: "https://privacy.usphonebook.com/confirm?tok=good",
         };
       },
-      executeConfirmLink: async (url) => {
+      executeConfirmLink: async (_person, url) => {
         clickedUrls.push(url);
         return { ok: true, httpStatus: 200, summaryCode: "CONFIRM_LINK_VERIFIED" };
       },
@@ -1277,5 +1278,155 @@ describe("Spec 032: the worker sends each letter once", () => {
       reminder("req-66666666");
       expect(worker.followUps()).toEqual([]);
     });
+  });
+});
+
+describe("Spec 036: excluded brokers", () => {
+  const PERSON = "person-pipeline-01";
+  const BROKER = "examplebroker";
+  const excludingHousehold = (): Household => ({
+    ...makeHousehold(),
+    excludedBrokers: [{ brokerId: BROKER, excludedAt: SENT_AT }],
+  });
+
+  it.each([
+    "search_broker",
+    "web_opt_out",
+    "email_opt_out",
+    "email_follow_up",
+    "confirm_link",
+    "verify_removal",
+    "health_probe",
+  ] as const)("Spec 036 AC-4: %s does not contact an excluded broker", async (jobType) => {
+    const db = createDb();
+    const contact = vi.fn(async () => {
+      throw new Error("The broker was contacted.");
+    });
+    const now = () => new Date(SENT_AT);
+    const handlers = createAutonomousJobHandlers({
+      db,
+      getHousehold: async () => excludingHousehold(),
+      getAdapter: () => makeAdapter({}),
+      executeSearch: contact,
+      executeWebOptOut: contact,
+      executeEmailOptOut: contact,
+      executeEmailFollowUp: contact,
+      executeConfirmLink: contact,
+      executeHealthProbe: contact,
+      settleEmailSend: neverSettles,
+      now,
+    });
+    const { id } = db.enqueueJob({
+      personId: PERSON,
+      brokerId: BROKER,
+      jobType,
+      runAfter: SENT_AT,
+      payload: { confirmationUrl: "https://www.examplebroker.test/confirm/1" },
+    });
+    await new DurableJobRunner(db, handlers, { now }).runNext();
+
+    expect(contact).not.toHaveBeenCalled();
+    expect(db.listJobs({ brokerId: BROKER }).find((job) => job.id === id)).toMatchObject({
+      status: "failed",
+      lastErrorCode: "BROKER_EXCLUDED",
+    });
+  });
+
+  it.each(["search_broker", "verify_removal"] as const)(
+    "Spec 036 AC-2: %s can be retried if the vault cannot be read",
+    async (jobType) => {
+      const db = createDb();
+      const now = () => new Date(SENT_AT);
+      db.transitionBrokerStage(PERSON, BROKER, { stage: "awaiting_broker_response", at: SENT_AT });
+      const handlers = createAutonomousJobHandlers({
+        db,
+        getHousehold: async () => Promise.reject(new Error("The vault file is busy.")),
+        getAdapter: () => makeAdapter({}),
+        executeSearch: neverSettles,
+        executeWebOptOut: neverSettles,
+        executeEmailOptOut: neverSettles,
+        executeEmailFollowUp: neverSettles,
+        settleEmailSend: neverSettles,
+        now,
+      });
+      db.enqueueJob({ personId: PERSON, brokerId: BROKER, jobType, runAfter: SENT_AT });
+      await new DurableJobRunner(db, handlers, { now }).runNext();
+      expect(db.listJobs({ brokerId: BROKER })).toMatchObject([
+        { status: "queued", lastErrorCode: "SEARCH_INCONCLUSIVE" },
+      ]);
+      expect(db.getBrokerLifecycle(PERSON, BROKER, now())?.stage).toBe("awaiting_broker_response");
+    },
+  );
+
+  it.each([
+    ["goes back to its stage", undefined],
+    ["keeps a stage that was recorded meanwhile", "awaiting_broker_response"],
+  ] as const)("Spec 036 AC-4: a broker that is excluded while the browser opens gets no letter instead, and %s", async (_name, newerStage) => {
+    const db = createDb();
+    let time = SENT_AT;
+    const now = () => new Date(time);
+    const handlers = createAutonomousJobHandlers({
+      db,
+      getHousehold: async () => makeHousehold(),
+      getAdapter: () => makeAdapter({ optOutCapability: "automated" }),
+      executeSearch: async () => [
+        {
+          candidateId: "p1",
+          profileUrl: "https://www.examplebroker.test/p1",
+          observedName: "Jordan Synthetic",
+          observedCity: "Austin",
+          observedState: "TX",
+        },
+      ],
+      executeWebOptOut: async () => {
+        if (newerStage) db.transitionBrokerStage(PERSON, BROKER, { stage: newerStage, at: SENT_AT });
+        requireJobPerson(excludingHousehold(), { personId: PERSON, brokerId: BROKER });
+        throw new Error("The broker was contacted.");
+      },
+      executeEmailOptOut: neverSettles,
+      executeEmailFollowUp: neverSettles,
+      settleEmailSend: neverSettles,
+      approvalPolicy: () => "auto",
+      now,
+    });
+    const runner = new DurableJobRunner(db, handlers, { now });
+    db.enqueueJob({
+      personId: PERSON,
+      brokerId: BROKER,
+      jobType: "search_broker",
+      runAfter: SENT_AT,
+      payload: { autoRoute: true },
+    });
+    await runner.runNext();
+    const before = db.getBrokerLifecycle(PERSON, BROKER, now())!;
+    time = "2026-12-20T12:00:00.000Z";
+    await runner.runNext();
+
+    expect(db.listJobs({ brokerId: BROKER }).find((job) => job.jobType === "web_opt_out")).toMatchObject({
+      status: "failed",
+      lastErrorCode: "BROKER_EXCLUDED",
+    });
+    expect(db.listJobs({ brokerId: BROKER }).filter((job) => job.jobType === "email_opt_out")).toEqual([]);
+    const after = db.getBrokerLifecycle(PERSON, BROKER, now())!;
+    expect(after.stage).toBe(newerStage ?? before.stage);
+    // Reminders count from the last action, so a step that did not happen must not move it.
+    if (!newerStage) {
+      expect(after.stageEnteredAt).toBe(before.stageEnteredAt);
+      expect(after.lastActionAt).toBe(before.lastActionAt);
+      expect(after.optOutChannel).toBe(before.optOutChannel);
+    }
+  });
+
+  it("Spec 036 AC-5: the sweep skips an excluded broker", () => {
+    const db = createDb();
+    const household = excludingHousehold();
+    setRequest(household.people[0]!, BROKER, makeRequest());
+    db.transitionBrokerStage(PERSON, BROKER, {
+      stage: "awaiting_broker_response",
+      slaDueAt: "2026-12-18T00:00:00.000Z",
+      at: "2026-11-03T00:00:00.000Z",
+    });
+    const sweep = evaluateSlaAndVerificationJobs(db, household, { now: new Date(SENT_AT), imapConfigured: true });
+    expect(sweep).toMatchObject({ enqueued: [], skipped: 1 });
   });
 });

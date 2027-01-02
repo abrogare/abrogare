@@ -16,6 +16,7 @@ import {
   getJurisdiction,
   type AbrogareMcpDeps,
   type BrokerEmailRequest,
+  type Household,
   type PersonRecord,
   type SmtpMessage,
 } from "@abrogare/core";
@@ -805,6 +806,13 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         /** Runs before each upload. */
         beforeSave: undefined as undefined | (() => Promise<void>),
       };
+      const browser = {
+        /** Runs while the browser opens. */
+        whileOpening: undefined as undefined | (() => Promise<void>),
+        goto: vi.fn(async () => {
+          throw new Error("No test may open a real site.");
+        }),
+      };
       let resolveMcpDeps: () => AbrogareMcpDeps = () => {
         throw new Error("The server has not started.");
       };
@@ -815,7 +823,10 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
           now: () => Date.now() + clock.aheadMs,
           sessionIdleTimeoutMs: 15 * 60_000,
           // The scheduler searches brokers before it checks replies. No test may open a real site.
-          withBrowserPage: async (fn) => fn({} as Page),
+          withBrowserPage: async (fn) => {
+            await browser.whileOpening?.();
+            return fn({ goto: browser.goto } as unknown as Page);
+          },
           getAdapter: (id) => {
             const adapter = getBrokerAdapter(id);
             return adapter && Object.assign(adapter, { search: async () => [] });
@@ -872,6 +883,7 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         mail,
         clock,
         sentFolder,
+        browser,
         stop,
         beforeMcpReplyCheck: async (target: { personId?: string; brokerId?: string } = {}) =>
           resolveMcpDeps().beforeReplyCheck?.(target),
@@ -1258,16 +1270,31 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       expect(await worker.storedRequest()).toEqual(changed);
     }, 20_000);
 
-    it("Spec 032 AC-5: sends no follow-up if its request is resolved just before the letter goes out", async () => {
+    it.each<[string, (household: Household) => void, { status: string; lastErrorCode: string }]>([
+      [
+        "its request is resolved",
+        (household) => {
+          household.people[0]!.brokerRunHistory.spokeo!.emailRequest = { ...openRequest, state: "done_claimed" };
+        },
+        { status: "queued", lastErrorCode: "REQUEST_CHANGED" },
+      ],
+      [
+        "the broker is excluded",
+        (household) => {
+          household.excludedBrokers = [{ brokerId: "spokeo", excludedAt: "2026-12-30T00:00:00.000Z" }];
+        },
+        { status: "failed", lastErrorCode: "BROKER_EXCLUDED" },
+      ],
+    ])("Spec 032 AC-5, Spec 036 AC-4: sends no follow-up if %s just before the letter goes out", async (_event, change, outcome) => {
       const worker = await setup({ request: openRequest });
       const id = await worker.queue("email_follow_up", {
         approvalPolicy: "require_approval",
         payload: { kind: "final_notice", fromSweep: true },
       });
-      const resolvedPath = `${storePath}.resolved`;
-      const resolved = await new LocalEncryptedFileStore(storePath, PASSPHRASE).load();
-      resolved.people[0]!.brokerRunHistory.spokeo!.emailRequest = { ...openRequest, state: "done_claimed" };
-      await new LocalEncryptedFileStore(resolvedPath, PASSPHRASE).save(resolved);
+      const changedPath = `${storePath}.changed`;
+      const changed = await new LocalEncryptedFileStore(storePath, PASSPHRASE).load();
+      change(changed);
+      await new LocalEncryptedFileStore(changedPath, PASSPHRASE).save(changed);
 
       const sentLetters = EngineDatabase.prototype.listSentLetters;
       const spy = vi.spyOn(EngineDatabase.prototype, "listSentLetters").mockImplementation(function (
@@ -1275,17 +1302,39 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         ...args: Parameters<typeof sentLetters>
       ) {
         // The job has already read the request here, but has not written its letter yet.
-        copyFileSync(resolvedPath, storePath);
+        copyFileSync(changedPath, storePath);
         return sentLetters.apply(this, args);
       });
       try {
         await worker.approveAll();
-        await waitForJob(worker, id, { status: "queued", lastErrorCode: "REQUEST_CHANGED" });
+        await waitForJob(worker, id, outcome);
       } finally {
         spy.mockRestore();
       }
       expect(worker.received).toEqual([]);
-      expect((await worker.storedRequest())?.state).toBe("done_claimed");
+      expect(await worker.storedRequest()).toEqual(changed.people[0]!.brokerRunHistory.spokeo!.emailRequest);
+    }, 20_000);
+
+    it.each([
+      ["opens the link of a broker", false],
+      ["does not open it if the broker is excluded while the browser opens", true],
+    ])("Spec 036 AC-4: a confirmation job %s", async (_name, isExcluded) => {
+      const worker = await setup({ request: openRequest });
+      worker.browser.whileOpening = async () => {
+        if (!isExcluded) return;
+        const store = new LocalEncryptedFileStore(storePath, PASSPHRASE);
+        const household = await store.load();
+        household.excludedBrokers = [{ brokerId: "spokeo", excludedAt: "2026-12-30T00:00:00.000Z" }];
+        await store.save(household);
+      };
+      const id = await worker.queue("confirm_link", {
+        payload: { confirmationUrl: "https://www.spokeo.com/optout/confirm?tok=synthetic" },
+      });
+      await waitForJob(worker, id, {
+        status: "failed",
+        lastErrorCode: isExcluded ? "BROKER_EXCLUDED" : "CONFIRM_LINK_FAILED",
+      });
+      expect(worker.browser.goto).toHaveBeenCalledTimes(isExcluded ? 0 : 1);
     }, 20_000);
 
     describe("Spec 033: the copy in the Sent folder", () => {

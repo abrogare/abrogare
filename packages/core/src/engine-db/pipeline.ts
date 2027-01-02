@@ -2,6 +2,7 @@ import type { BrokerAdapter, RemovalResult } from "../brokers/types.js";
 import type { MatchScoreResult, SearchCandidate } from "../brokers/matching.js";
 import { scoreCandidate } from "../brokers/matching.js";
 import type { PiiField, PiiProfile } from "../pii.js";
+import { isBrokerExcluded } from "../people/catalog-commands.js";
 import type { Household, PersonRecord } from "../people/types.js";
 import { emailRequestVersion, personToPiiProfile } from "../people/person-commands.js";
 import { NoSentFolderError } from "../email/imap-transport.js";
@@ -458,7 +459,7 @@ export function evaluateSlaAndVerificationJobs(
   for (const person of household.people) {
     const lifecycles = [...db.listBrokerLifecyclesForPerson(person.id, now).values()];
     for (const lc of lifecycles) {
-      if (lc.stage === "excluded") {
+      if (isBrokerExcluded(household, lc.brokerId)) {
         skipped += 1;
         continue;
       }
@@ -683,6 +684,7 @@ export interface AutonomousJobDeps {
   ) => AsyncIterable<PipelineReply>;
   /** Visits an already-validated HTTPS broker confirmation URL safely. */
   executeConfirmLink?: (
+    person: PersonRecord,
     validatedUrl: string,
     adapter: BrokerAdapter,
     signal: AbortSignal,
@@ -710,6 +712,44 @@ function makeNonRetryableError(code: string, message: string): Error & { errorCo
   err.errorCode = sanitizeEngineCode(code, "JOB_EXECUTION_ERROR");
   err.retryable = false;
   return err;
+}
+
+/** For a search that did not finish. The job runs again, and the saved stage stays as it is. */
+export function makeInconclusiveSearchError(
+  cause?: unknown,
+): Error & { errorCode: string; retryable: true } {
+  return Object.assign(
+    new Error("The search did not finish, so it does not show whether a listing exists.", { cause }),
+    { errorCode: "SEARCH_INCONCLUSIVE", retryable: true as const },
+  );
+}
+
+function assertBrokerNotExcluded(household: Household, brokerId: string): void {
+  if (isBrokerExcluded(household, brokerId)) {
+    throw makeNonRetryableError("BROKER_EXCLUDED", "The user excluded this broker.");
+  }
+}
+
+/**
+ * Returns the person a job is for. Throws if the person was deleted or the broker was excluded.
+ * Slow steps call this again with a fresh household just before they contact the broker.
+ */
+export function requireJobPerson(
+  household: Household,
+  target: { personId: string; brokerId: string },
+): PersonRecord {
+  const person = household.people.find((entry) => entry.id === target.personId);
+  if (!person) {
+    throw makeNonRetryableError("TARGET_NOT_FOUND", "The person was not found.");
+  }
+  assertBrokerNotExcluded(household, target.brokerId);
+  return person;
+}
+
+/** Whether `requireJobPerson()` stopped the job, so the broker was not contacted. */
+function isTargetGone(err: unknown): boolean {
+  const code = (err as { errorCode?: unknown } | undefined)?.errorCode;
+  return code === "BROKER_EXCLUDED" || code === "TARGET_NOT_FOUND";
 }
 
 function pickTopActiveListing(
@@ -755,14 +795,22 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
 
   const verifyAfter = (sentAt: string) => new Date(Date.parse(sentAt) + 14 * DAY_MS).toISOString();
 
-  async function loadEmailTarget(job: EngineJobRecord) {
+  async function loadTarget(job: EngineJobRecord) {
     const household = await deps.getHousehold();
-    const person = household.people.find((p) => p.id === job.personId);
     const adapter = deps.getAdapter(job.brokerId);
-    if (!person || !adapter) {
-      throw makeNonRetryableError("TARGET_NOT_FOUND", "Person or broker adapter not found.");
+    if (!adapter) {
+      throw makeNonRetryableError("TARGET_NOT_FOUND", "Broker adapter not found.");
     }
-    return { household, person, adapter };
+    return { household, person: requireJobPerson(household, job), adapter };
+  }
+
+  /** Searches the job's broker. If the vault cannot be read, the search counts as not finished. */
+  async function searchTarget(job: EngineJobRecord, signal: AbortSignal) {
+    const { household, person, adapter } = await loadTarget(job).catch((err: unknown) => {
+      throw isTargetGone(err) ? err : makeInconclusiveSearchError(err);
+    });
+    const candidates = await deps.executeSearch(person, household, adapter, signal);
+    return { person, adapter, scored: scoreAll(candidates, person, household, adapter.brokerId) };
   }
 
   /**
@@ -818,15 +866,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
 
   return {
     async search_broker(job: EngineJobRecord, signal: AbortSignal) {
-      const household = await deps.getHousehold();
-      const person = household.people.find((p) => p.id === job.personId);
-      const adapter = deps.getAdapter(job.brokerId);
-      if (!person || !adapter) {
-        throw makeNonRetryableError("TARGET_NOT_FOUND", "Person or broker adapter not found.");
-      }
-
-      const rawCandidates = await deps.executeSearch(person, household, adapter, signal);
-      const scored = scoreAll(rawCandidates, person, household, adapter.brokerId);
+      const { person, adapter, scored } = await searchTarget(job, signal);
       const observedDate = now();
       const observedAt = observedDate.toISOString();
       const record = deps.db.recordSearchListings(person.id, adapter.brokerId, scored, {
@@ -871,12 +911,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
     },
 
     async web_opt_out(job: EngineJobRecord, signal: AbortSignal) {
-      const household = await deps.getHousehold();
-      const person = household.people.find((p) => p.id === job.personId);
-      const adapter = deps.getAdapter(job.brokerId);
-      if (!person || !adapter) {
-        throw makeNonRetryableError("TARGET_NOT_FOUND", "Person or broker adapter not found.");
-      }
+      const { household, person, adapter } = await loadTarget(job);
 
       const listing = pickTopActiveListing(
         deps.db,
@@ -888,6 +923,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
         throw makeNonRetryableError("NO_CONFIRMED_LISTING", "No active observed listing to opt out.");
       }
 
+      const before = deps.db.getBrokerLifecycle(person.id, adapter.brokerId, now());
       const ts = now().toISOString();
       deps.db.transitionBrokerStage(person.id, adapter.brokerId, {
         stage: "web_submitting",
@@ -915,6 +951,12 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
           signal,
         );
       } catch (err) {
+        if (isTargetGone(err)) {
+          // Nothing was sent, so the broker goes back to its stage and gets no letter instead. A
+          // newer stage stays, for example from a reply that arrived while the browser opened.
+          if (before) deps.db.undoBrokerStage(before, "web_submitting", now().toISOString());
+          throw err;
+        }
         // Automatic Web -> Email failover on unexpected web automation failure!
         const route = selectRemovalChannel(adapter, getChannelOptions());
         if (route.complianceEmail) {
@@ -1034,7 +1076,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
       return withClaimedEmail(job, signal, {
         onAlreadySent: planVerification,
         send: async (send) => {
-          const { household, person, adapter } = await loadEmailTarget(job);
+          const { household, person, adapter } = await loadTarget(job);
           const candidateId = typeof job.payload?.candidateId === "string" ? job.payload.candidateId : undefined;
           const listing = pickTopActiveListing(deps.db, person.id, adapter.brokerId, candidateId);
           // An earlier letter may have covered this listing. Nobody asked this job to write about another one.
@@ -1070,7 +1112,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
     async email_follow_up(job: EngineJobRecord, signal: AbortSignal) {
       return withClaimedEmail(job, signal, {
         send: async (send) => {
-          const { household, person, adapter } = await loadEmailTarget(job);
+          const { household, person, adapter } = await loadTarget(job);
           const request = person.brokerRunHistory[adapter.brokerId]?.emailRequest;
           if (!request || isEmailRequestDone(request)) return { summaryCode: "FOLLOW_UP_OUTDATED" };
           const version = job.payload?.requestVersion;
@@ -1187,11 +1229,11 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
     },
 
     async confirm_link(job: EngineJobRecord, signal: AbortSignal) {
-      const adapter = deps.getAdapter(job.brokerId);
       const rawUrl = typeof job.payload?.confirmationUrl === "string" ? job.payload.confirmationUrl : "";
-      if (!adapter || !rawUrl) {
-        throw makeNonRetryableError("CONFIRM_LINK_MISSING", "Missing broker or confirmation URL.");
+      if (!rawUrl) {
+        throw makeNonRetryableError("CONFIRM_LINK_MISSING", "Missing confirmation URL.");
       }
+      const { person, adapter } = await loadTarget(job);
 
       // ALWAYS re-validate confirmation URL at execution time (defense-in-depth SSRF barrier!)
       const validation = validateBrokerConfirmationUrl(rawUrl, adapter.optOutUrl, adapter.searchUrl);
@@ -1213,7 +1255,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
         throw makeNonRetryableError("CONFIRM_LINK_EXECUTOR_UNAVAILABLE", "No confirmation link executor configured.");
       }
 
-      const outcome = await deps.executeConfirmLink(validation.normalizedUrl, adapter, signal);
+      const outcome = await deps.executeConfirmLink(person, validation.normalizedUrl, adapter, signal);
       const doneAt = now();
       const doneIso = doneAt.toISOString();
       if (!outcome.ok) {
@@ -1246,15 +1288,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
     },
 
     async verify_removal(job: EngineJobRecord, signal: AbortSignal) {
-      const household = await deps.getHousehold();
-      const person = household.people.find((p) => p.id === job.personId);
-      const adapter = deps.getAdapter(job.brokerId);
-      if (!person || !adapter) {
-        throw makeNonRetryableError("TARGET_NOT_FOUND", "Person or broker adapter not found.");
-      }
-
-      const rawCandidates = await deps.executeSearch(person, household, adapter, signal);
-      const scored = scoreAll(rawCandidates, person, household, adapter.brokerId);
+      const { person, adapter, scored } = await searchTarget(job, signal);
       const checkedAt = now();
       const checkedIso = checkedAt.toISOString();
 
@@ -1339,6 +1373,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
       if (!deps.executeHealthProbe) {
         return { summaryCode: "HEALTH_PROBE_SKIPPED" };
       }
+      assertBrokerNotExcluded(await deps.getHousehold(), job.brokerId);
       const res = await deps.executeHealthProbe(adapter, signal);
       return { summaryCode: res.ok ? "HEALTH_OK" : "HEALTH_DEGRADED" };
     },

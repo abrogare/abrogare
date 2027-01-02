@@ -7,7 +7,7 @@ import {
   type SearchRequestDescription,
 } from "./types.js";
 import type { SearchCandidate } from "./matching.js";
-import { hasAntiBotMarkerOnPage } from "./detection.js";
+import { assertPageLoaded, hasAntiBotMarkerOnPage } from "./detection.js";
 import { collectPaginatedCandidates } from "./pagination.js";
 import { toUsStateCode } from "./us-states.js";
 import * as cheerio from "cheerio";
@@ -289,6 +289,7 @@ export class UsPhonebookAdapter implements BrokerAdapter {
                 { transport: "playwright", targetUrl: url },
               );
             }
+            assertPageLoaded(status, this.brokerName, { transport: "playwright", targetUrl: url });
           }
           return { html, finalUrl: (typeof page.url === "function" ? page.url() : "") || url };
         },

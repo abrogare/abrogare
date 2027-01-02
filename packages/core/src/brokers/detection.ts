@@ -1,4 +1,5 @@
-import type { Page } from "playwright";
+import type { Frame, Page, Request, Response } from "playwright";
+import { SearchBlockedError, type OutboundRequestDisclosure } from "./types.js";
 
 /**
  * Shared anti-bot / CAPTCHA detection helpers, consolidating logic that
@@ -100,6 +101,86 @@ export function isBlockingInterstitialHtml(html: string): boolean {
  */
 export function isExplicitRateLimitResponse(status: number, html: string): boolean {
   return status === 429 || EXPLICIT_RATE_LIMIT_PATTERN.test(html || "");
+}
+
+/**
+ * Whether a page failed to load, so a lack of results on it proves nothing.
+ * Brokers also answer with a 404 when a name has no listings, so that counts as loaded.
+ */
+export function failedToLoad(status: number): boolean {
+  return status !== 404 && (status < 200 || status >= 400);
+}
+
+/**
+ * The HTTP status of the page that is shown now, or 0 if it cannot be read. A solved challenge
+ * or a sent form loads another page, so the status of the first request can be outdated.
+ */
+export async function currentPageStatus(page: {
+  evaluate: (read: () => number) => Promise<number>;
+}): Promise<number> {
+  try {
+    return await page.evaluate(() => {
+      const [navigation] = performance.getEntriesByType("navigation" as never) as unknown as Array<{
+        responseStatus?: number;
+      }>;
+      return navigation?.responseStatus ?? 0;
+    });
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Sends a form and returns the HTTP status of its answer, or 0 if there was none. Some forms load
+ * another page. Others stay on their page and get the answer in the background, so the status of
+ * the page alone would hide an outage.
+ */
+export async function submittedFormStatus(page: Page, send: () => Promise<unknown>): Promise<number> {
+  const site = (url: string) => new URL(url).hostname.split(".").slice(-2).join(".");
+  // If the page sends the same request again, the last answer counts.
+  const answers = new Map<string, number>();
+  const note = (request: Request, status: number) => {
+    const url = request.url();
+    if (!["xhr", "fetch"].includes(request.resourceType()) || site(url) !== site(page.url())) return;
+    // Cloudflare's own checks also fail on healthy pages.
+    if (new URL(url).pathname.startsWith("/cdn-cgi/")) return;
+    answers.set(`${request.method()} ${url} ${request.postData() ?? ""}`, status);
+  };
+  const onResponse = (response: Response) => note(response.request(), response.status());
+  const onFailure = (request: Request) => {
+    // Loading another page cancels the open requests of the old one.
+    if (request.failure()?.errorText !== "net::ERR_ABORTED") note(request, 0);
+  };
+  let hasNewPage = false;
+  const onNavigation = (frame: Frame) => {
+    if (frame === page.mainFrame()) hasNewPage = true;
+  };
+  page.on("response", onResponse);
+  page.on("requestfailed", onFailure);
+  page.on("framenavigated", onNavigation);
+  try {
+    await send();
+  } finally {
+    page.off("response", onResponse);
+    page.off("requestfailed", onFailure);
+    page.off("framenavigated", onNavigation);
+  }
+  const statuses = [...answers.values()];
+  return statuses.find(failedToLoad) ?? (hasNewPage ? undefined : statuses[0]) ?? currentPageStatus(page);
+}
+
+/** Call this before reporting that a page shows no results. */
+export function assertPageLoaded(
+  status: number,
+  brokerName: string,
+  request: { transport: OutboundRequestDisclosure["transport"]; targetUrl: string },
+): void {
+  if (!failedToLoad(status)) return;
+  throw new SearchBlockedError(
+    "SEARCH_FAILED",
+    `${brokerName} returned HTTP ${status || "no-response"} instead of search results.`,
+    request,
+  );
 }
 
 /**

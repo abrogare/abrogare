@@ -7,11 +7,12 @@ import { runRemoval } from "./engine.js";
 import { orderAdaptersForSpacing, type BrokerThrottler } from "./throttler.js";
 import { isDue } from "../scheduling/scheduler.js";
 import type { JsonlRunLogger } from "../logging/run-logger.js";
-import type { BrokerVerificationRecord } from "../people/types.js";
+import type { BrokerVerificationRecord, Household } from "../people/types.js";
 import { evaluateRemovalVerification } from "../verification/removal-verifier.js";
 import { MAX_PROOF_ARTIFACT_BYTES, type ProofArtifactKind } from "../verification/evidence-proof.js";
 import { ensureHouseholdProofKey, type EncryptedProofStore } from "../verification/proof-store.js";
 import { resolveNextPendingMatches } from "./pending-matches.js";
+import { resolveNextRunStatus } from "./search-outcome.js";
 
 export type BrokerRunResult = RemovalResult & { matchDetails?: MatchScoreResult };
 
@@ -26,6 +27,8 @@ export interface BrokerRunProgressEvent {
 
 export interface RunBrokersForPersonOptions {
   store: PeopleStore;
+  /** What the caller just read from `store`. Without it, the run reads the store itself. */
+  household?: Household;
   personId: string;
   adapters: BrokerAdapter[];
   page: Page;
@@ -103,7 +106,7 @@ export async function runBrokersForPerson(
   } = options;
   const now = options.now ?? new Date();
 
-  const household = await store.load();
+  const household = options.household ?? (await store.load());
   const person = household.people.find((p) => p.id === personId);
   if (!person) {
     throw new Error(`Person not found: ${personId}`);
@@ -117,7 +120,6 @@ export async function runBrokersForPerson(
     string,
     {
       lastRunAt: string;
-      lastStatus: BrokerRunResult["status"];
       verification?: BrokerVerificationRecord;
       result: BrokerRunResult;
     }
@@ -234,7 +236,6 @@ export async function runBrokersForPerson(
 
     historyUpdates.set(adapter.brokerId, {
       lastRunAt: result.timestamp,
-      lastStatus: result.status,
       ...(finalVerification ? { verification: finalVerification } : {}),
       result,
     });
@@ -279,7 +280,7 @@ export async function runBrokersForPerson(
         const nextEntry = {
           ...prevEntry,
           lastRunAt: update.lastRunAt,
-          lastStatus: update.lastStatus,
+          lastStatus: resolveNextRunStatus(prevEntry?.lastStatus, update.result),
           ...(update.verification ? { verification: update.verification } : {}),
         };
         if (nextPendingMatches) {

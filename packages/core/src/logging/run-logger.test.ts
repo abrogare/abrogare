@@ -2,7 +2,11 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { JsonlRunLogger, runLogPathFor } from "./run-logger.js";
+import type { Page } from "playwright";
+import { DeclarativeBrokerAdapter } from "../brokers/declarative-adapter.js";
+import { runRemoval } from "../brokers/engine.js";
+import { listBrokerAdapters } from "../brokers/registry.js";
+import { JsonlRunLogger, runLogPathFor, sanitizeErrorText } from "./run-logger.js";
 import type { RemovalResult } from "../brokers/types.js";
 
 describe("JsonlRunLogger", () => {
@@ -114,6 +118,43 @@ describe("JsonlRunLogger", () => {
     const entry = JSON.parse(raw.trim());
     expect(entry.evidence.reason).toContain("[redacted-url]");
     expect(entry.evidence.reason).toContain("[redacted-email]");
+  });
+
+  it("leaves out error details, because a browser error can repeat what was typed into a form", async () => {
+    const logger = new JsonlRunLogger(logPath);
+    const details = 'locator.fill: Timeout 30000ms exceeded.\n  - fill("Jordan Synthetic")\n  - fill("1 Test St")';
+    await logger.record({
+      personId: "person-1",
+      result: {
+        ...dummyResult,
+        status: "failed",
+        error: `search() failed: ${details}`,
+        evidence: { blockedCode: "SEARCH_FAILED", reason: `The broker's form failed: ${details}` },
+      },
+    });
+
+    const raw = await readFile(logPath, "utf-8");
+    expect(raw).not.toMatch(/Jordan|Synthetic|Test St/);
+    expect(JSON.parse(raw)).toMatchObject({
+      error: "search() failed",
+      evidence: { blockedCode: "SEARCH_FAILED", reason: "The broker's form failed" },
+    });
+  });
+
+  it("keeps the explanation of every broker that cannot be searched", async () => {
+    const logger = new JsonlRunLogger(logPath);
+    const blocked = listBrokerAdapters().filter(
+      (adapter) => adapter instanceof DeclarativeBrokerAdapter && adapter.spec.searchTransport === "blocked",
+    );
+    expect(blocked.length).toBeGreaterThan(0);
+    const reasons: string[] = [];
+    for (const adapter of blocked) {
+      const profile = { firstName: "Jordan", lastName: "Synthetic", emails: [], phones: [], addresses: [] };
+      const result = await runRemoval(adapter, {} as Page, profile, { dryRun: true });
+      reasons.push(sanitizeErrorText(String(result.evidence.reason)));
+      await logger.record({ personId: "person-1", result });
+    }
+    expect((await logger.readAll()).map((entry) => entry.evidence.reason)).toEqual(reasons);
   });
 
   it("skips torn/corrupted JSONL lines in readAll() instead of crashing the whole log", async () => {

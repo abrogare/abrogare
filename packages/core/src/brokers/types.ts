@@ -179,6 +179,8 @@ export interface BrokerAdapter {
    * email-only) may omit this and must document why in their docstring.
    */
   readonly searchFields?: readonly PiiField[];
+  /** The states that a search without an address covers. Omit this if it covers every state. */
+  readonly statesSearchedWithoutAddress?: ReadonlySet<string>;
 
   /**
    * Search the broker using ONLY the fields in searchFields, and return the

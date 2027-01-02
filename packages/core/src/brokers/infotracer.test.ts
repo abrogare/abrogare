@@ -52,15 +52,24 @@ const SAMPLE_RESULTS_TABLE_HTML = `
 </body></html>
 `;
 
-function makeMockPage(pages: Array<{ status?: number; html: string }>) {
+function makeMockPage(pages: Array<{ status?: number; background?: number; html: string }>) {
   let idx = 0;
+  const url = () => INFOTRACER_REMOVE_DATA_URL;
+  const request = { url, method: () => "POST", resourceType: () => "xhr", postData: () => null };
+  const listeners = new Map<string, (event: unknown) => void>();
   const fill = vi.fn(async () => {});
   const selectOption = vi.fn(async () => []);
   const click = vi.fn(async () => {
     if (idx < pages.length - 1) idx++;
+    const status = pages[idx]?.background;
+    if (status) listeners.get("response")?.({ request: () => request, status: () => status });
   });
   return {
+    url,
+    on: (event: string, listener: (event: unknown) => void) => listeners.set(event, listener),
+    off: (event: string) => listeners.delete(event),
     goto: vi.fn(async () => ({ status: () => pages[0]?.status ?? 200 })),
+    evaluate: vi.fn(async () => pages[idx]?.status ?? 200),
     waitForTimeout: vi.fn(async () => {}),
     waitForNavigation: vi.fn(async () => null),
     content: vi.fn(async () => pages[idx]?.html ?? ""),
@@ -234,6 +243,32 @@ describe("InfoTracerAdapter.search", () => {
     ]);
 
     expect(await adapter.search(page as never, { firstName: "Zqxj", lastName: "Pqrs" })).toEqual([]);
+  });
+
+  it.each([
+    ["no records on a form page that came with HTTP 403", { status: 403, background: 200 }, "No records found.", 0],
+    ["records although another request fails", { status: 200, background: 403 }, SAMPLE_RESULTS_TABLE_HTML, 2],
+  ])("accepts %s", async (_name, answer, html, count) => {
+    process.env.TURNSTILE_SOLVER_URL = "http://127.0.0.1:5000";
+    solveTurnstileOnPageMock.mockResolvedValue({ token: "0.solved", elapsedSeconds: 5 });
+    const page = makeMockPage([{ status: answer.status, html: SAMPLE_FORM_HTML }, { ...answer, html }]);
+    const profile = { firstName: "John", lastName: "Smith" };
+    await expect(new InfoTracerAdapter().search(page as never, profile)).resolves.toHaveLength(count);
+  });
+
+  it.each([
+    ["on a new page", { status: 503 }],
+    ["in the background", { status: 200, background: 503 }],
+  ])("Spec 036 AC-1: does not report an empty result if the form answers with HTTP 503 %s", async (_where, answer) => {
+    process.env.TURNSTILE_SOLVER_URL = "http://127.0.0.1:5000";
+    solveTurnstileOnPageMock.mockResolvedValue({ token: "0.solved", elapsedSeconds: 5 });
+    const page = makeMockPage([
+      { status: 200, html: SAMPLE_FORM_HTML },
+      { ...answer, html: "<html><body><div class='alert'>No records found.</div></body></html>" },
+    ]);
+    await expect(
+      new InfoTracerAdapter().search(page as never, { firstName: "Zqxj", lastName: "Pqrs" }),
+    ).rejects.toMatchObject({ code: "SEARCH_FAILED" });
   });
 
   it("fails closed with UNVERIFIED_RESULT_DOM on unrecognized post-submit HTML (never false no_match_found)", async () => {
