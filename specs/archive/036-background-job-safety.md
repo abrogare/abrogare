@@ -5,7 +5,7 @@ status: implemented
 lane: full
 created: "2026-12-30"
 updated: "2027-01-01"
-pr: ""
+pr: "https://github.com/abrogare/abrogare/pull/196"
 ---
 
 # Spec 036: Background jobs follow the same rules as manual runs
