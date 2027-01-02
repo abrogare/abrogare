@@ -8,6 +8,7 @@ import {
   type SearchRequestDescription,
 } from "./types.js";
 import type { SearchCandidate } from "./matching.js";
+import { assertPageLoaded, currentPageStatus, submittedFormStatus } from "./detection.js";
 import { resolveTurnstileSolver } from "../builtin-solver.js";
 import { solveTurnstileOnPage } from "../turnstile-page-helper.js";
 import { toUsStateCode } from "./us-states.js";
@@ -340,14 +341,16 @@ export class InfoTracerAdapter implements BrokerAdapter {
       await page.selectOption("#DataRemovalServiceModel_state", stateCode);
 
       const submitBtn = page.locator(".form-submit-btn, #optoutform button[type='submit'], #optoutform input[type='submit']").first();
-      await Promise.all([
-        page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => null),
-        submitBtn.click(),
-      ]);
-      await page.waitForTimeout(2500);
+      const formStatus = await submittedFormStatus(page, async () => {
+        await Promise.all([
+          page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => null),
+          submitBtn.click(),
+        ]);
+        await page.waitForTimeout(2500);
+      });
 
       const postHtml = await page.content();
-      const postState = classifyInfoTracerPage(postHtml, 200);
+      const postState = classifyInfoTracerPage(postHtml, await currentPageStatus(page));
 
       if (postState === "rate_limited") {
         throw new SearchBlockedError(
@@ -370,6 +373,10 @@ export class InfoTracerAdapter implements BrokerAdapter {
       }
 
       if (postState === "zero_results") {
+        assertPageLoaded(formStatus, this.brokerName, {
+          transport: "playwright",
+          targetUrl: INFOTRACER_REMOVE_DATA_URL,
+        });
         return [];
       }
 

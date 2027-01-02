@@ -49,13 +49,15 @@ const adapterWith = (search: NonNullable<BrokerAdapter["search"]>): BrokerAdapte
 });
 
 const FAILED_PAGE = "<html><body>Something went wrong.</body></html>";
+const FAILED_PAGE_WITHOUT_RECORDS = "<html><body>Found 0 results. No records found.</body></html>";
 
 /** A browser page that answers every address with the same status. */
-const pageWith = (status: number) =>
+const pageWith = (status: number, html = FAILED_PAGE) =>
   ({
     goto: async () => ({ status: () => status }),
+    evaluate: async () => status,
     waitForTimeout: async () => undefined,
-    content: async () => FAILED_PAGE,
+    content: async () => html,
     locator: () => ({ count: async () => 0 }),
     url: () => "",
   }) as unknown as Page;
@@ -94,13 +96,16 @@ describe("Spec 036: when a search proves nothing", () => {
     expect(isInconclusiveSearch(search)).toBe(true);
   });
 
-  it("Spec 036 AC-1: a search that is cancelled before the former names leaves the result open", async () => {
+  it.each([
+    ["before the former names", profile],
+    ["during its only query", { ...profile, formerNames: [] }],
+  ])("Spec 036 AC-1: a search that is cancelled %s leaves the result open", async (_when, person) => {
     const stop = new AbortController();
     const adapter = adapterWith(async () => {
       stop.abort();
       return [];
     });
-    const search = await runRemoval(adapter, {} as Page, profile, { dryRun: true, signal: stop.signal });
+    const search = await runRemoval(adapter, {} as Page, person, { dryRun: true, signal: stop.signal });
     expect(isInconclusiveSearch(search)).toBe(true);
   });
 
@@ -125,9 +130,26 @@ describe("Spec 036: when a search proves nothing", () => {
     expect(resolveNextPendingMatches(waiting, result(partial))).toBe(waiting);
     expect(resolveNextPendingMatches(waiting, result({}))).toBeUndefined();
 
-    expect(resolveNextRunStatus("dry_run_match_found", result(partial))).toBe("dry_run_match_found");
-    expect(resolveNextRunStatus(undefined, result(partial))).toBe("requires_manual_verification");
     expect(resolveNextRunStatus("dry_run_match_found", result({}))).toBe("no_match_found");
+  });
+
+  it.each([
+    ["partly blocked", result(partial), "requires_manual_verification"],
+    ["blocked", result({ status: "requires_manual_verification" }), "requires_manual_verification"],
+    ["failed", result({ status: "failed" }), "failed"],
+  ])("Spec 036 AC-1: a %s search keeps the status of a request or match, and no other", (_name, search, own) => {
+    for (const open of ["submitted", "already_absent", "dry_run_match_found", "requires_extra_data_approval"]) {
+      expect(resolveNextRunStatus(open, search)).toBe(open);
+    }
+    // "Nothing found" was true for an earlier search, but this one does not confirm it.
+    for (const other of [undefined, "no_match_found", "failed", "requires_manual_verification"]) {
+      expect(resolveNextRunStatus(other, search)).toBe(own);
+    }
+  });
+
+  it("Spec 036 AC-1: a form that was blocked after a match was found replaces the status", () => {
+    const form = result({ status: "requires_manual_verification", scoredCandidates: [match(0.9)] });
+    expect(resolveNextRunStatus("dry_run_match_found", form)).toBe("requires_manual_verification");
   });
 });
 
@@ -148,11 +170,16 @@ describe("Spec 036: a results page that failed to load", () => {
     addresses: [{ street: "", city: "Albany", state: "NY", zip: "", country: "US" }],
   };
 
-  it.each(searchable.map((adapter) => [adapter.brokerId, adapter] as const))(
-    "Spec 036 AC-1: %s does not report an empty result",
-    async (_brokerId, adapter) => {
+  it.each(
+    searchable.flatMap((adapter) => [
+      [adapter.brokerId, "an error", adapter, FAILED_PAGE] as const,
+      [adapter.brokerId, "no records", adapter, FAILED_PAGE_WITHOUT_RECORDS] as const,
+    ]),
+  )(
+    "Spec 036 AC-1: %s does not report an empty result if the page shows %s",
+    async (_brokerId, _text, adapter, html) => {
       vi.stubEnv("ABROGARE_BUILTIN_SOLVER", "0");
-      await expect(adapter.search!(pageWith(503), query)).rejects.toBeInstanceOf(SearchBlockedError);
+      await expect(adapter.search!(pageWith(503, html), query)).rejects.toBeInstanceOf(SearchBlockedError);
 
       vi.stubEnv("ABROGARE_BUILTIN_SOLVER", "1");
       setBuiltinSolverExecutorForTesting({
@@ -160,7 +187,7 @@ describe("Spec 036: a results page that failed to load", () => {
           url,
           status: 503,
           headers: {},
-          response: FAILED_PAGE,
+          response: html,
           cookies: [],
           userAgent: "test",
         }),
@@ -168,7 +195,7 @@ describe("Spec 036: a results page that failed to load", () => {
           throw new Error("No Turnstile in this test.");
         },
       });
-      await expect(adapter.search!(pageWith(403), query)).rejects.toBeInstanceOf(SearchBlockedError);
+      await expect(adapter.search!(pageWith(403, html), query)).rejects.toBeInstanceOf(SearchBlockedError);
     },
   );
 });

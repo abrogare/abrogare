@@ -142,6 +142,7 @@ describe("ThatsThemAdapter.search", () => {
     const adapter = new ThatsThemAdapter();
     const page = {
       goto: vi.fn(async () => ({ status: () => 200 })),
+      evaluate: vi.fn(async () => 200),
       waitForTimeout: vi.fn(async () => {}),
       content: vi.fn(async () => SAMPLE_RECORD_HTML),
       locator: vi.fn(() => ({ count: vi.fn(async () => 0) })),
@@ -165,6 +166,7 @@ describe("ThatsThemAdapter.search", () => {
     const adapter = new ThatsThemAdapter();
     const page = {
       goto: vi.fn(async () => ({ status: () => 200 })),
+      evaluate: vi.fn(async () => 200),
       waitForTimeout: vi.fn(async () => {}),
       content: vi
         .fn()
@@ -180,6 +182,22 @@ describe("ThatsThemAdapter.search", () => {
     });
 
     expect(results).toHaveLength(2);
+  });
+
+  it("Spec 036 AC-1: accepts an empty page after a challenge that answered with HTTP 503", async () => {
+    const page = {
+      goto: vi.fn(async () => ({ status: () => 503 })),
+      evaluate: vi.fn(async () => 200),
+      waitForTimeout: vi.fn(async () => {}),
+      content: vi
+        .fn()
+        .mockResolvedValueOnce("<title>Checking your browser</title><body>Redirecting</body>")
+        .mockResolvedValue("<title>Results</title><body>No records found</body>"),
+      locator: vi.fn(() => ({ count: vi.fn(async () => 0) })),
+    };
+    await expect(
+      new ThatsThemAdapter().search(page as never, { firstName: "Jordan", lastName: "Synthetic" }),
+    ).resolves.toEqual([]);
   });
 
   it("fails closed with WAF_RATE_LIMITED on Access denied / unusual activity", async () => {

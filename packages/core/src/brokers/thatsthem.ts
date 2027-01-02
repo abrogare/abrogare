@@ -6,7 +6,7 @@ import {
   type RemovalResult,
   type SearchRequestDescription,
 } from "./types.js";
-import { assertPageLoaded } from "./detection.js";
+import { assertPageLoaded, currentPageStatus } from "./detection.js";
 import type { SearchCandidate } from "./matching.js";
 import type { PiiProfile } from "../pii.js";
 import { getTurnstileSolverClientFromEnv, TurnstileSolverError } from "../turnstile-solver.js";
@@ -266,13 +266,14 @@ export class ThatsThemAdapter implements BrokerAdapter {
       await page.waitForTimeout(1500);
 
       let html = await page.content();
+      let status = res?.status() ?? 0;
       let wafState = detectThatsThemWafState(html);
-      let solvedStatus: number | undefined;
 
       // Give transient auto-pass "Checking your browser / Redirecting..." interstitial time to settle.
       if (wafState === "checking") {
         await page.waitForTimeout(4500);
         html = await page.content();
+        status = await currentPageStatus(page);
         wafState = detectThatsThemWafState(html);
       }
 
@@ -291,6 +292,7 @@ export class ThatsThemAdapter implements BrokerAdapter {
             await solveTurnstileOnPage(page, externalTurnstile);
             await page.waitForTimeout(2500);
             html = await page.content();
+            status = await currentPageStatus(page);
             wafState = detectThatsThemWafState(html);
           } catch (err) {
             // Fall through to built-in page solver if enabled; otherwise fail closed below.
@@ -316,7 +318,7 @@ export class ThatsThemAdapter implements BrokerAdapter {
                 );
               }
               html = solution.response;
-              solvedStatus = solution.status;
+              status = solution.status;
               wafState = detectThatsThemWafState(html);
             } catch (err) {
               if (err instanceof SearchBlockedError) throw err;
@@ -370,7 +372,6 @@ export class ThatsThemAdapter implements BrokerAdapter {
         return paginated.candidates;
       }
 
-      const status = res?.status() ?? 0;
       if (status === 403) {
         const pageSolver = resolveChallengePageSolver();
         if (pageSolver) {
@@ -386,6 +387,7 @@ export class ThatsThemAdapter implements BrokerAdapter {
             const solvedParsed = parseThatsThemResults(solution.response);
             if (solvedParsed.length > 0) return solvedParsed;
             if (/found\s+0\s+results|no\s+records?\s+found|couldn['’]t\s+find/i.test(solution.response) || solution.status === 404) {
+              assertPageLoaded(solution.status, this.brokerName, { transport: pageSolver.transport, targetUrl });
               return [];
             }
           } catch (err) {
@@ -406,11 +408,9 @@ export class ThatsThemAdapter implements BrokerAdapter {
         );
       }
 
-      if (/found\s+0\s+results|no\s+records?\s+found|couldn['’]t\s+find/i.test(html) || status === 404) {
-        return [];
-      }
-
-      if (wafState === "checking") {
+      const showsNoRecords =
+        /found\s+0\s+results|no\s+records?\s+found|couldn['’]t\s+find/i.test(html) || status === 404;
+      if (wafState === "checking" && !showsNoRecords) {
         throw new SearchBlockedError(
           "WAF_INTERSTITIAL_TIMEOUT",
           "That'sThem browser check did not finish redirecting in time.",
@@ -418,7 +418,7 @@ export class ThatsThemAdapter implements BrokerAdapter {
         );
       }
 
-      assertPageLoaded(solvedStatus ?? status, this.brokerName, { transport: "playwright", targetUrl });
+      assertPageLoaded(status, this.brokerName, { transport: "playwright", targetUrl });
       return [];
     } catch (err) {
       if (err instanceof SearchBlockedError) throw err;

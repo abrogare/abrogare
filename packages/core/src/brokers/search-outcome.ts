@@ -20,12 +20,20 @@ export function isInconclusiveSearch(
   );
 }
 
+/** What a search that proves nothing may not replace: a request, or a match that waits for the user. */
+const KEPT_RUN_STATUSES: ReadonlySet<string> = new Set([
+  "submitted",
+  "already_absent",
+  "dry_run_match_found",
+  "requires_extra_data_approval",
+]);
+
 /**
- * The run status to save after a run. A search that only partly finished does not replace what
- * is known, such as a submitted request or a match that is waiting for review.
+ * The run status to save after a run. A search that was blocked, failed, or only partly finished
+ * does not replace a submitted request or a match that is waiting for review.
  */
 export function resolveNextRunStatus(previous: string | undefined, result: RemovalResult): string {
-  return result.status === "no_match_found" && isInconclusiveSearch(result)
-    ? (previous ?? "requires_manual_verification")
-    : result.status;
+  if (!isInconclusiveSearch(result)) return result.status;
+  if (previous !== undefined && KEPT_RUN_STATUSES.has(previous)) return previous;
+  return result.status === "no_match_found" ? "requires_manual_verification" : result.status;
 }

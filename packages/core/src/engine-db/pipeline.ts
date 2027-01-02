@@ -684,6 +684,7 @@ export interface AutonomousJobDeps {
   ) => AsyncIterable<PipelineReply>;
   /** Visits an already-validated HTTPS broker confirmation URL safely. */
   executeConfirmLink?: (
+    person: PersonRecord,
     validatedUrl: string,
     adapter: BrokerAdapter,
     signal: AbortSignal,
@@ -711,6 +712,16 @@ function makeNonRetryableError(code: string, message: string): Error & { errorCo
   err.errorCode = sanitizeEngineCode(code, "JOB_EXECUTION_ERROR");
   err.retryable = false;
   return err;
+}
+
+/** For a search that did not finish. The job runs again, and the saved stage stays as it is. */
+export function makeInconclusiveSearchError(
+  cause?: unknown,
+): Error & { errorCode: string; retryable: true } {
+  return Object.assign(
+    new Error("The search did not finish, so it does not show whether a listing exists.", { cause }),
+    { errorCode: "SEARCH_INCONCLUSIVE", retryable: true as const },
+  );
 }
 
 function assertBrokerNotExcluded(household: Household, brokerId: string): void {
@@ -793,6 +804,15 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
     return { household, person: requireJobPerson(household, job), adapter };
   }
 
+  /** Searches the job's broker. If the vault cannot be read, the search counts as not finished. */
+  async function searchTarget(job: EngineJobRecord, signal: AbortSignal) {
+    const { household, person, adapter } = await loadTarget(job).catch((err: unknown) => {
+      throw isTargetGone(err) ? err : makeInconclusiveSearchError(err);
+    });
+    const candidates = await deps.executeSearch(person, household, adapter, signal);
+    return { person, adapter, scored: scoreAll(candidates, person, household, adapter.brokerId) };
+  }
+
   /**
    * Claims the next letter to this broker, then runs `send`. The claim comes before the
    * vault is read, so no other sender can change what `send` checks. A job uses its own ID
@@ -846,10 +866,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
 
   return {
     async search_broker(job: EngineJobRecord, signal: AbortSignal) {
-      const { household, person, adapter } = await loadTarget(job);
-
-      const rawCandidates = await deps.executeSearch(person, household, adapter, signal);
-      const scored = scoreAll(rawCandidates, person, household, adapter.brokerId);
+      const { person, adapter, scored } = await searchTarget(job, signal);
       const observedDate = now();
       const observedAt = observedDate.toISOString();
       const record = deps.db.recordSearchListings(person.id, adapter.brokerId, scored, {
@@ -935,8 +952,10 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
         );
       } catch (err) {
         if (isTargetGone(err)) {
-          // Nothing was sent, so the broker goes back to its stage and gets no letter instead.
-          if (before) {
+          // Nothing was sent, so the broker goes back to its stage and gets no letter instead. A
+          // newer stage stays, for example from a reply that arrived while the browser opened.
+          const current = deps.db.getBrokerLifecycle(person.id, adapter.brokerId, now());
+          if (before && current?.stage === "web_submitting") {
             deps.db.transitionBrokerStage(person.id, adapter.brokerId, {
               stage: before.stage,
               optOutChannel: before.optOutChannel,
@@ -1221,7 +1240,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
       if (!rawUrl) {
         throw makeNonRetryableError("CONFIRM_LINK_MISSING", "Missing confirmation URL.");
       }
-      const { adapter } = await loadTarget(job);
+      const { person, adapter } = await loadTarget(job);
 
       // ALWAYS re-validate confirmation URL at execution time (defense-in-depth SSRF barrier!)
       const validation = validateBrokerConfirmationUrl(rawUrl, adapter.optOutUrl, adapter.searchUrl);
@@ -1243,7 +1262,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
         throw makeNonRetryableError("CONFIRM_LINK_EXECUTOR_UNAVAILABLE", "No confirmation link executor configured.");
       }
 
-      const outcome = await deps.executeConfirmLink(validation.normalizedUrl, adapter, signal);
+      const outcome = await deps.executeConfirmLink(person, validation.normalizedUrl, adapter, signal);
       const doneAt = now();
       const doneIso = doneAt.toISOString();
       if (!outcome.ok) {
@@ -1276,10 +1295,7 @@ export function createAutonomousJobHandlers(deps: AutonomousJobDeps): EngineJobH
     },
 
     async verify_removal(job: EngineJobRecord, signal: AbortSignal) {
-      const { household, person, adapter } = await loadTarget(job);
-
-      const rawCandidates = await deps.executeSearch(person, household, adapter, signal);
-      const scored = scoreAll(rawCandidates, person, household, adapter.brokerId);
+      const { person, adapter, scored } = await searchTarget(job, signal);
       const checkedAt = now();
       const checkedIso = checkedAt.toISOString();
 

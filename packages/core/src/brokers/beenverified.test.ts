@@ -303,6 +303,8 @@ describe("BeenVerifiedAdapter.search", () => {
       goto: vi.fn(async () => ({ status: () => 200 })),
       waitForTimeout: vi.fn(async () => {}),
       waitForNavigation: vi.fn(async () => null),
+      on: vi.fn(),
+      off: vi.fn(),
       content: vi.fn(async () =>
         step === 0
           ? `<form><input name="firstName"><input name="lastName"><div class="cf-turnstile" data-sitekey="0xBVTEST"></div><button type="submit">Search</button></form>`
@@ -329,6 +331,49 @@ describe("BeenVerifiedAdapter.search", () => {
     expect(fill).toHaveBeenCalledWith("Smith");
     expect(selectOption).toHaveBeenCalledWith("WA");
     expect(results).toHaveLength(30);
+  });
+
+  it.each([
+    ["accepts", 200, "on a new page", 200],
+    ["does not accept", 503, "on a new page", 503],
+    ["does not accept", 503, "in the background", 200],
+  ])("Spec 036 AC-1: %s an empty answer to the form with HTTP %i %s", async (_accepts, status, where, pageStatus) => {
+    process.env.TURNSTILE_SOLVER_URL = "http://127.0.0.1:5000";
+    solveTurnstileOnPageMock.mockResolvedValue({ token: "0.bvsolved", elapsedSeconds: 7 });
+    let isSubmitted = false;
+    const url = () => "https://www.beenverified.com/svc/optout/search/";
+    const request = { url, method: () => "POST", resourceType: () => "fetch", postData: () => null };
+    const listeners = new Map<string, (event: unknown) => void>();
+    const field = {
+      count: async () => 1,
+      fill: async () => undefined,
+      selectOption: async () => [],
+      click: async () => {
+        isSubmitted = true;
+        if (where === "in the background") listeners.get("response")?.({ request: () => request, status: () => status });
+      },
+    };
+    const page = {
+      url,
+      on: (event: string, listener: (event: unknown) => void) => listeners.set(event, listener),
+      off: (event: string) => listeners.delete(event),
+      goto: async () => ({ status: () => 200 }),
+      evaluate: async () => (isSubmitted ? pageStatus : 200),
+      waitForTimeout: async () => undefined,
+      waitForNavigation: async () => null,
+      content: async () =>
+        isSubmitted
+          ? "<body>No records found</body>"
+          : '<form><input name="firstName"><input name="lastName"><button type="submit">Search</button></form>',
+      locator: () => ({ first: () => field }),
+    };
+    const search = new BeenVerifiedAdapter().search(page as never, {
+      firstName: "Jordan",
+      lastName: "Synthetic",
+      addresses: [{ street: "", city: "Seattle", state: "WA", zip: "", country: "US" }],
+    });
+    if (status === 200) await expect(search).resolves.toEqual([]);
+    else await expect(search).rejects.toMatchObject({ code: "SEARCH_FAILED" });
   });
 
   it("fails closed with OPT_OUT_FORM_UNAVAILABLE when /svc/optout/search/ renders without verifiable inputs", async () => {

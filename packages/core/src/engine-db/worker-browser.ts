@@ -9,7 +9,7 @@ import { resolveEffectiveSettings } from "../people/settings.js";
 import type { PeopleStore } from "../people/store.js";
 import type { Household } from "../people/types.js";
 import type { EncryptedProofStore } from "../verification/proof-store.js";
-import { requireJobPerson, type AutonomousJobDeps } from "./pipeline.js";
+import { makeInconclusiveSearchError, requireJobPerson, type AutonomousJobDeps } from "./pipeline.js";
 
 export interface WorkerBrowserOptions {
   store: PeopleStore;
@@ -21,12 +21,6 @@ export interface WorkerBrowserOptions {
   throttler?: BrokerThrottler;
   env?: NodeJS.ProcessEnv;
 }
-
-const inconclusiveSearch = (cause?: unknown) =>
-  Object.assign(
-    new Error("The search did not finish, so it does not show whether a listing exists.", { cause }),
-    { errorCode: "SEARCH_INCONCLUSIVE", retryable: true },
-  );
 
 /** The steps of background jobs that open a broker's site. They follow the same settings as manual runs. */
 export function createWorkerBrowserActions(
@@ -54,6 +48,7 @@ export function createWorkerBrowserActions(
           const { household } = await loadLatest(personId, adapter.brokerId);
           const { results } = await runBrokersForPerson({
             store,
+            household,
             personId,
             adapters: [adapter],
             page,
@@ -71,10 +66,10 @@ export function createWorkerBrowserActions(
       } catch (err) {
         // The job's target is gone, so another try would not help.
         if ((err as { retryable?: boolean } | undefined)?.retryable === false) throw err;
-        throw inconclusiveSearch(err);
+        throw makeInconclusiveSearchError(err);
       }
       // There is no result if the job was stopped before the search.
-      if (!result || isInconclusiveSearch(result)) throw inconclusiveSearch();
+      if (!result || isInconclusiveSearch(result)) throw makeInconclusiveSearchError();
       return (result.scoredCandidates ?? []).map((match) => match.candidate);
     },
 

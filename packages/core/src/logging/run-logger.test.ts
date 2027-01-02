@@ -116,6 +116,27 @@ describe("JsonlRunLogger", () => {
     expect(entry.evidence.reason).toContain("[redacted-email]");
   });
 
+  it("leaves out error details, because a browser error can repeat what was typed into a form", async () => {
+    const logger = new JsonlRunLogger(logPath);
+    const details = 'locator.fill: Timeout 30000ms exceeded.\n  - fill("Jordan Synthetic")\n  - fill("1 Test St")';
+    await logger.record({
+      personId: "person-1",
+      result: {
+        ...dummyResult,
+        status: "failed",
+        error: `search() failed: ${details}`,
+        evidence: { blockedCode: "SEARCH_FAILED", reason: `The broker's form failed: ${details}` },
+      },
+    });
+
+    const raw = await readFile(logPath, "utf-8");
+    expect(raw).not.toMatch(/Jordan|Synthetic|Test St/);
+    expect(JSON.parse(raw)).toMatchObject({
+      error: "search() failed",
+      evidence: { blockedCode: "SEARCH_FAILED", reason: "The broker's form failed" },
+    });
+  });
+
   it("skips torn/corrupted JSONL lines in readAll() instead of crashing the whole log", async () => {
     const { writeFile } = await import("node:fs/promises");
     const logger = new JsonlRunLogger(logPath);

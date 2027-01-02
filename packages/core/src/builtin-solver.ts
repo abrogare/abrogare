@@ -22,6 +22,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { homedir, release as osRelease } from "node:os";
 import { join } from "node:path";
 import type { Page } from "patchright";
+import { currentPageStatus } from "./brokers/detection.js";
 import { DEFAULT_BROWSER_USER_AGENT, findSystemChromiumExecutable } from "./browser.js";
 import {
   FlareSolverrError,
@@ -595,19 +596,6 @@ function isUnresolvedChallengePage(title: string, html: string): boolean {
   return CHALLENGE_BODY_PATTERN.test(html.slice(0, 12_000));
 }
 
-/**
- * A challenge answers with a 403 or 503. Once it is solved, the page behind it counts as a 200.
- * Any other 403 or 503 is a real failure, so it stays as it is.
- */
-export function statusAfterChallenge(
-  status: number,
-  first: { title: string; html: string },
-  last: { title: string; html: string },
-): number {
-  const isChallenge = ({ title, html }: typeof first) => !title.trim() || isUnresolvedChallengePage(title, html);
-  return (status === 403 || status === 503) && isChallenge(first) && !isChallenge(last) ? 200 : status;
-}
-
 function runExclusive<T>(task: () => Promise<T>): Promise<T> {
   const previous = mutexTail;
   let release!: () => void;
@@ -685,7 +673,6 @@ const defaultPatchrightExecutor: BuiltinSolverExecutor = {
         let status = resp?.status() ?? 0;
         let title = await page.title().catch(() => "");
         let html = await page.content().catch(() => "");
-        const firstPage = { title, html };
 
         if (
           status !== 429 &&
@@ -725,7 +712,8 @@ const defaultPatchrightExecutor: BuiltinSolverExecutor = {
               // Page is mid-navigation after clearance redirect — keep polling.
             }
           }
-          status = statusAfterChallenge(status, firstPage, { title, html });
+          // The page that is shown now can be another one than the challenge, for example an outage.
+          status = await currentPageStatus(page);
         }
 
         const finalUrl = page.url();

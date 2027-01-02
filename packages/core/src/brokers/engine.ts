@@ -435,18 +435,6 @@ export async function runRemoval(
     }
   }
 
-  // Former names are always searched without an address. The evidence goes into the log, so it
-  // does not say which state was missed.
-  const coveredStates = adapter.statesSearchedWithoutAddress;
-  const searchedWithoutAddress = !searchFields.includes("addresses") || secondaryVariants.length > 0;
-  const homeState = toUsStateCode(fullProfile.addresses[0]?.state);
-  const missedSearches = {
-    ...(secondarySearchBlockedCode ? { secondarySearchBlocked: secondarySearchBlockedCode } : {}),
-    ...(coveredStates && searchedWithoutAddress && !(homeState && coveredStates.has(homeState))
-      ? { incompleteCoverage: true }
-      : {}),
-  };
-
   // Fall back to a paywall-bypass search ONLY if the caller has explicitly
   // opted in AND the free search found nothing AND the adapter actually
   // implements one. This never runs on the happy path — see
@@ -465,6 +453,21 @@ export async function runRemoval(
       };
     }
   }
+
+  // An adapter can return an empty list because the browser was closed under it.
+  if (signal?.aborted) secondarySearchBlockedCode ??= "SEARCH_CANCELLED";
+
+  // Former names are always searched without an address. The evidence goes into the log, so it
+  // does not say which state was missed.
+  const coveredStates = adapter.statesSearchedWithoutAddress;
+  const searchedWithoutAddress = !searchFields.includes("addresses") || secondaryVariants.length > 0;
+  const homeState = toUsStateCode(fullProfile.addresses[0]?.state);
+  const missedSearches = {
+    ...(secondarySearchBlockedCode ? { secondarySearchBlocked: secondarySearchBlockedCode } : {}),
+    ...(coveredStates && searchedWithoutAddress && !(homeState && coveredStates.has(homeState))
+      ? { incompleteCoverage: true }
+      : {}),
+  };
 
   if (candidates.length === 0) {
     return {

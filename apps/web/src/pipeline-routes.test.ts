@@ -806,6 +806,13 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         /** Runs before each upload. */
         beforeSave: undefined as undefined | (() => Promise<void>),
       };
+      const browser = {
+        /** Runs while the browser opens. */
+        whileOpening: undefined as undefined | (() => Promise<void>),
+        goto: vi.fn(async () => {
+          throw new Error("No test may open a real site.");
+        }),
+      };
       let resolveMcpDeps: () => AbrogareMcpDeps = () => {
         throw new Error("The server has not started.");
       };
@@ -816,7 +823,10 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
           now: () => Date.now() + clock.aheadMs,
           sessionIdleTimeoutMs: 15 * 60_000,
           // The scheduler searches brokers before it checks replies. No test may open a real site.
-          withBrowserPage: async (fn) => fn({} as Page),
+          withBrowserPage: async (fn) => {
+            await browser.whileOpening?.();
+            return fn({ goto: browser.goto } as unknown as Page);
+          },
           getAdapter: (id) => {
             const adapter = getBrokerAdapter(id);
             return adapter && Object.assign(adapter, { search: async () => [] });
@@ -873,6 +883,7 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
         mail,
         clock,
         sentFolder,
+        browser,
         stop,
         beforeMcpReplyCheck: async (target: { personId?: string; brokerId?: string } = {}) =>
           resolveMcpDeps().beforeReplyCheck?.(target),
@@ -1302,6 +1313,28 @@ describe("Spec 023 Web API: Autonomous Pipeline Plan, Run, and SLA Sweep", () =>
       }
       expect(worker.received).toEqual([]);
       expect(await worker.storedRequest()).toEqual(changed.people[0]!.brokerRunHistory.spokeo!.emailRequest);
+    }, 20_000);
+
+    it.each([
+      ["opens the link of a broker", false],
+      ["does not open it if the broker is excluded while the browser opens", true],
+    ])("Spec 036 AC-4: a confirmation job %s", async (_name, isExcluded) => {
+      const worker = await setup({ request: openRequest });
+      worker.browser.whileOpening = async () => {
+        if (!isExcluded) return;
+        const store = new LocalEncryptedFileStore(storePath, PASSPHRASE);
+        const household = await store.load();
+        household.excludedBrokers = [{ brokerId: "spokeo", excludedAt: "2026-12-30T00:00:00.000Z" }];
+        await store.save(household);
+      };
+      const id = await worker.queue("confirm_link", {
+        payload: { confirmationUrl: "https://www.spokeo.com/optout/confirm?tok=synthetic" },
+      });
+      await waitForJob(worker, id, {
+        status: "failed",
+        lastErrorCode: isExcluded ? "BROKER_EXCLUDED" : "CONFIRM_LINK_FAILED",
+      });
+      expect(worker.browser.goto).toHaveBeenCalledTimes(isExcluded ? 0 : 1);
     }, 20_000);
 
     describe("Spec 033: the copy in the Sent folder", () => {

@@ -1,10 +1,10 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "playwright";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SearchCandidate } from "../brokers/matching.js";
-import type { BrokerAdapter } from "../brokers/types.js";
+import { SearchBlockedError, type BrokerAdapter } from "../brokers/types.js";
 import { LocalEncryptedFileStore } from "../people/local-file-store.js";
 import type { Household } from "../people/types.js";
 import { createWorkerBrowserActions } from "./worker-browser.js";
@@ -69,6 +69,8 @@ async function setup(settings: Household["settings"] = {}) {
   const stop = new AbortController();
   const { signal } = stop;
   return {
+    store,
+    readLog: () => readFileSync(join(dir, "runs.jsonl"), "utf8"),
     search,
     adapter,
     stop,
@@ -154,5 +156,49 @@ describe("Spec 036: browser steps of background jobs", () => {
     stopped.openBrowser.mockImplementation(async () => stopped.stop.abort());
     await expect(stopped.runSearch()).rejects.toMatchObject({ errorCode: "SEARCH_INCONCLUSIVE", retryable: true });
     expect(stopped.search).not.toHaveBeenCalled();
+  });
+
+  it("Spec 036 AC-2: a search that is stopped while it runs can be retried", async () => {
+    const { search, stop, runSearch } = await setup();
+    search.mockImplementation(async () => {
+      stop.abort();
+      return [];
+    });
+    await expect(runSearch()).rejects.toMatchObject({ errorCode: "SEARCH_INCONCLUSIVE", retryable: true });
+  });
+
+  it("Spec 036 AC-1: a blocked search keeps a submitted request in the vault", async () => {
+    const { store, search, runSearch } = await setup();
+    const household = await store.load();
+    household.people[0]!.brokerRunHistory.examplebroker = {
+      lastRunAt: "2026-12-01T00:00:00.000Z",
+      lastStatus: "submitted",
+    };
+    await store.save(household);
+    search.mockRejectedValue(new SearchBlockedError("CAPTCHA", "The site asked for a CAPTCHA."));
+    await expect(runSearch()).rejects.toMatchObject({ errorCode: "SEARCH_INCONCLUSIVE" });
+    const saved = (await store.load()).people[0]!.brokerRunHistory.examplebroker!;
+    expect(saved.lastStatus).toBe("submitted");
+    expect(saved.lastRunAt).not.toBe("2026-12-01T00:00:00.000Z");
+  });
+
+  it("Spec 036 AC-4: the check and the search use the same read of the vault", async () => {
+    const { store, search, runSearch } = await setup();
+    const load = vi.spyOn(store, "load");
+    let readsBeforeSearch = 0;
+    search.mockImplementation(async () => {
+      readsBeforeSearch = load.mock.calls.length;
+      return [];
+    });
+    await runSearch();
+    expect(readsBeforeSearch).toBe(1);
+  });
+
+  it("a failed search writes no personal data to the log", async () => {
+    const { search, runSearch, readLog } = await setup();
+    search.mockRejectedValue(new Error('locator.fill: Timeout\n  - fill("Jordan Synthetic, 1 Test St")'));
+    await expect(runSearch()).rejects.toThrow();
+    expect(readLog()).toContain("search() failed");
+    expect(readLog()).not.toMatch(/Jordan|Synthetic|Test St/);
   });
 });

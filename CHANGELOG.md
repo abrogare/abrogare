@@ -13,10 +13,11 @@ All notable releases of **Abrogare** are documented in this ledger.
 - **API:** `POST /api/people/:id/brokers/:brokerId/email-send` now requires the `previewId` returned by `email-draft`. Without a current one it answers `409` and sends nothing.
 
 ### Fixed
-- A search that is blocked, fails, is stopped, or only partly finishes no longer marks a listing as removed or clears a match that waits for your review. In the background, it is tried again later.
-- A broker page that fails to load no longer counts as "no listing found".
+- A search that is blocked, fails, is stopped, or only partly finishes no longer marks a listing as removed, clears a match that waits for your review, or replaces the status of a request you sent. In the background, it is tried again later.
+- A broker page that fails to load no longer counts as "no listing found". The exception is a failed page that FlareSolverr reports as loaded.
 - Background searches and web opt-outs now follow the name-only search setting.
-- Excluding a broker also stops its queued searches, letters, and re-checks. One that has already started cannot be stopped.
+- Excluding a broker also stops its queued searches, letters, confirmation links, and re-checks. One that has already started cannot be stopped.
+- The run log no longer keeps the details of an error, because they could repeat what was typed into a broker's form. Entries from older versions are not changed.
 - One confirmation or queued job sends at most one email to a broker, also when a manual and a background send overlap (#171, #174).
 - A queued follow-up is dropped if its request was answered, resolved, or replaced, and a send no longer overwrites a newer status (#169). Follow-ups that an older version queued are not sent. If their request is still open, they show as failed in the queue, and reminders that are still due are queued again.
 - If the mail server gives no clear answer, Abrogare says that the letter may have been sent and asks before sending it again.

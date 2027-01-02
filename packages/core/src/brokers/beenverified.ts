@@ -8,7 +8,7 @@ import {
   type SearchRequestDescription,
 } from "./types.js";
 import type { SearchCandidate } from "./matching.js";
-import { assertPageLoaded, hasAntiBotMarkerOnPage } from "./detection.js";
+import { assertPageLoaded, hasAntiBotMarkerOnPage, submittedFormStatus } from "./detection.js";
 import { toUsStateCode } from "./us-states.js";
 import {
   resolveChallengePageSolver,
@@ -442,11 +442,13 @@ export class BeenVerifiedAdapter implements BrokerAdapter {
         );
       }
 
-      await Promise.all([
-        page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => null),
-        submitBtn.click(),
-      ]);
-      await page.waitForTimeout(2500);
+      const formStatus = await submittedFormStatus(page, async () => {
+        await Promise.all([
+          page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => null),
+          submitBtn.click(),
+        ]);
+        await page.waitForTimeout(2500);
+      });
 
       const postHtml = await page.content();
       if (/performing security verification|just a moment\.\.\./i.test(postHtml)) {
@@ -463,6 +465,10 @@ export class BeenVerifiedAdapter implements BrokerAdapter {
       }
 
       if (/\bno\s+(?:matching\s+)?(?:records?|results?|people)\s+found\b|\b0\s+results?\b/i.test(postHtml)) {
+        assertPageLoaded(formStatus, this.brokerName, {
+          transport: "playwright",
+          targetUrl: this.optOutUrl,
+        });
         return [];
       }
 

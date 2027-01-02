@@ -80,13 +80,21 @@ const PII_SHAPED_EVIDENCE_KEYS = new Set([
   "valuesWouldSend",
 ]);
 
+/**
+ * Leaves out what follows a colon. Errors are quoted there, and a browser error can repeat what
+ * was typed into a form.
+ */
+function withoutErrorDetails(text: string): string {
+  return text.replace(/(?::\s|\n)[\s\S]*$/, "");
+}
+
 function sanitizeEvidence(
   evidence: Record<string, string | number | boolean>,
 ): Record<string, string | number | boolean> {
   const clean: Record<string, string | number | boolean> = {};
   for (const [key, value] of Object.entries(evidence)) {
     if (PII_SHAPED_EVIDENCE_KEYS.has(key)) continue;
-    clean[key] = typeof value === "string" ? sanitizeErrorText(value) : value;
+    clean[key] = typeof value === "string" ? sanitizeErrorText(withoutErrorDetails(value)) : value;
   }
   return clean;
 }
@@ -114,7 +122,7 @@ export class JsonlRunLogger {
       status: input.result.status,
       timestamp: input.result.timestamp,
       evidence: sanitizeEvidence(input.result.evidence),
-      ...(input.result.error ? { error: sanitizeErrorText(input.result.error) } : {}),
+      ...(input.result.error ? { error: sanitizeErrorText(withoutErrorDetails(input.result.error)) } : {}),
     };
 
     await mkdir(dirname(this.path), { recursive: true });

@@ -1362,19 +1362,25 @@ export function buildServer(options: WebServerOptions = {}): Hono {
             }
           }
         },
-        executeConfirmLink: async (validatedUrl, adapter) => {
-          const household = await ctx.store.load();
-          const confirmationLinkPolicy = buildBrokerConfirmationPolicy(adapter.brokerId, household);
-          if (!confirmationLinkPolicy) {
-            return { ok: false, summaryCode: "CONFIRM_POLICY_MISSING" };
-          }
-          const outcome = options.confirmLinkClickFn
-            ? await options.confirmLinkClickFn(validatedUrl, confirmationLinkPolicy)
+        executeConfirmLink: async (person, validatedUrl, adapter) => {
+          /** Opening a browser is slow, so this reads what the user changed meanwhile. */
+          const visit = async (
+            click: (policy: ConfirmationLinkTrustPolicy) => Promise<ConfirmLinkClickResult>,
+          ) => {
+            const household = await ctx.store.load();
+            requireJobPerson(household, { personId: person.id, brokerId: adapter.brokerId });
+            const policy = buildBrokerConfirmationPolicy(adapter.brokerId, household);
+            return policy && click(policy);
+          };
+          const { confirmLinkClickFn } = options;
+          const outcome = confirmLinkClickFn
+            ? await visit((policy) => confirmLinkClickFn(validatedUrl, policy))
             : await withBrowserPage((page) =>
-                clickVerifiedConfirmationLink(page, validatedUrl, confirmationLinkPolicy, {
-                  allowAutoConfirm: true,
-                }),
+                visit((policy) =>
+                  clickVerifiedConfirmationLink(page, validatedUrl, policy, { allowAutoConfirm: true }),
+                ),
               );
+          if (!outcome) return { ok: false, summaryCode: "CONFIRM_POLICY_MISSING" };
           return {
             ok: outcome.confirmed,
             summaryCode: outcome.confirmed ? "CONFIRM_LINK_VERIFIED" : "CONFIRM_LINK_FAILED",
