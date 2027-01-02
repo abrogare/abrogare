@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import type { Household } from "../people/types.js";
+import type { Household, SyncSettings } from "../people/types.js";
 import {
   mergeHouseholds,
   openSyncEnvelope,
@@ -85,6 +85,33 @@ export function serializeVerifiedEncryptedSyncEnvelope(envelope: SyncEnvelopeV1)
 }
 
 export const DEFAULT_SYNC_FILENAME = "abrogare-vault.sync.enc.json";
+
+/**
+ * Names the place that a sync uses. A saved revision number only counts for that place. Settings
+ * of another backend do not change it, and neither does a new password.
+ */
+export function syncDestination(sync: SyncSettings | undefined): string {
+  const text = (value: string | undefined) => value?.trim() || undefined;
+  const url = (value: string | undefined) => {
+    const raw = text(value);
+    return raw && URL.canParse(raw) ? new URL(raw).href : raw;
+  };
+  const backend = sync?.backend ?? "none";
+  const folderPath = text(sync?.folderPath);
+  const place = {
+    none: [],
+    folder: [folderPath && resolve(folderPath), text(sync?.fileName) ?? DEFAULT_SYNC_FILENAME],
+    webdav: [url(sync?.webdavUrl), text(sync?.webdavUsername)],
+    s3: [
+      trimTrailingSlashes(url(sync?.s3Endpoint) ?? ""),
+      trimSlashes(text(sync?.s3Bucket) ?? ""),
+      text(sync?.s3Region) ?? "us-east-1",
+      text(sync?.s3ObjectKey) ?? DEFAULT_SYNC_FILENAME,
+      text(sync?.s3AccessKeyId),
+    ],
+  }[backend];
+  return JSON.stringify([backend, ...place]);
+}
 
 export interface SyncTransport {
   readonly kind: "folder" | "webdav" | "s3";

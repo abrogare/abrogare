@@ -139,6 +139,7 @@ import {
   EncryptedProofStore,
   ensureHouseholdProofKey,
   getHouseholdProofKey,
+  isValidProofBrokerId,
   isValidProofKind,
   proofDirForStore,
   EngineDatabase,
@@ -184,6 +185,7 @@ import {
   WebDavSyncTransport,
   S3SyncTransport,
   SyncEngine,
+  syncDestination,
   type SyncSettings,
   type SyncSettingsPatch,
   type SyncTransport,
@@ -2686,18 +2688,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
   /** A revision number only counts for the place it came from, so a transfer must not save it for another one. */
   function assertSameSyncDestination(before: SyncSettings | undefined, now: SyncSettings | undefined): void {
-    const destination = (sync: SyncSettings | undefined) =>
-      JSON.stringify([
-        sync?.backend,
-        sync?.folderPath,
-        sync?.fileName,
-        sync?.webdavUrl,
-        sync?.webdavUsername,
-        sync?.s3Endpoint,
-        sync?.s3Bucket,
-        sync?.s3ObjectKey,
-      ]);
-    if (destination(before) !== destination(now)) {
+    if (syncDestination(before) !== syncDestination(now)) {
       throw new Error("The sync destination was changed during the transfer. Sync again.");
     }
   }
@@ -4087,6 +4078,9 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
     const personId = c.req.param("id");
     const brokerId = c.req.param("brokerId");
+    if (!isValidProofBrokerId(brokerId)) {
+      return c.json({ error: "Invalid broker ID." }, 400);
+    }
     if (!body.kind || !isValidProofKind(body.kind)) {
       return c.json({ error: "Invalid proof artifact kind." }, 400);
     }
@@ -4145,16 +4139,21 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       }
 
       const saved = await ctx.store.update((current) => {
+        const proofPerson = current.people.find((entry) => entry.id === personId);
+        if (!proofPerson) return undefined;
         // A backup that was restored meanwhile can have no key, or another one.
         const hadKey = Boolean(current.proofKey);
         current.proofKey ||= household.proofKey;
         if (current.proofKey !== household.proofKey) return undefined;
-        const historyEntry = current.people.find((entry) => entry.id === personId)?.brokerRunHistory[brokerId];
+        const historyEntry = proofPerson.brokerRunHistory[brokerId];
         if (historyEntry?.verification) {
           historyEntry.verification = { ...historyEntry.verification, proofSha256: metadata.sha256 };
         }
         return historyEntry?.verification || !hadKey ? current : undefined;
       });
+      if (!saved.people.some((entry) => entry.id === personId)) {
+        return c.json({ error: "Person not found." }, 404);
+      }
       if (saved.proofKey !== household.proofKey) {
         return c.json({ error: "The vault was replaced while the proof was being saved. Upload it again." }, 409);
       }

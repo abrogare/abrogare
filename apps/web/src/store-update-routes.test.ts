@@ -2,12 +2,15 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  DEFAULT_SYNC_FILENAME,
   EncryptedProofStore,
   FolderSyncTransport,
   HouseholdSchema,
   LocalEncryptedFileStore,
+  S3SyncTransport,
   SyncEngine,
   type Household,
+  type SyncSettings,
 } from "@abrogare/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildServer } from "./server.js";
@@ -129,27 +132,83 @@ describe("routes save onto the newest version of the vault", () => {
     expect(Buffer.from(await opened.arrayBuffer())).toEqual(PNG);
   });
 
-  it.each(["push", "pull"])("a sync %s keeps its revision away from a destination that was chosen meanwhile", async (direction) => {
+  async function saveSyncSettings(sync: SyncSettings) {
+    const household = await readVault.call(vault);
+    await vault.save({ ...household, settings: { ...household.settings, sync } });
+  }
+
+  /** An S3 server that keeps one snapshot for each account. No test may contact a real one. */
+  function mockS3() {
+    const snapshots = new Map<string, string>();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const account = /Credential=([^/]+)/.exec(new Headers(init?.headers).get("authorization") ?? "")![1]!;
+      if (init?.method === "PUT") {
+        snapshots.set(account, String(init.body));
+        return new Response(null, { status: 200 });
+      }
+      const snapshot = snapshots.get(account);
+      return snapshot ? new Response(snapshot) : new Response(null, { status: 404 });
+    });
+  }
+
+  const folder = (name: string) => ({
+    settings: { backend: "folder" as const, folderPath: join(dir, name) },
+    transport: new FolderSyncTransport({ folderPath: join(dir, name) }),
+  });
+  const s3Account = (name: string) => {
+    const [endpoint, bucket, secret] = ["https://s3.example.com", "vaults", ["synthetic", "s3", "secret"].join("-")];
+    return {
+      settings: {
+        backend: "s3" as const,
+        s3Endpoint: endpoint,
+        s3Bucket: bucket,
+        s3AccessKeyId: name,
+        s3SecretAccessKey: secret,
+      },
+      transport: new S3SyncTransport({ endpointUrl: endpoint, bucket, accessKeyId: name, secretAccessKey: secret }),
+    };
+  };
+
+  it.each([
+    ["push", "folder", folder],
+    ["pull", "folder", folder],
+    ["push", "S3 account", s3Account],
+    ["pull", "S3 account", s3Account],
+  ])("a sync %s keeps its revision away from another %s that was chosen meanwhile", async (direction, _kind, place) => {
+    mockS3();
     const robin = HouseholdSchema.parse({ people: [person("00000000-0000-4000-8000-0000000000a3", "Robin")] });
-    const newShare = new SyncEngine(new FolderSyncTransport({ folderPath: join(dir, "new-share") }), { deviceId: "other" });
-    for (const folder of ["share", "new-share"]) {
-      const device = new SyncEngine(new FolderSyncTransport({ folderPath: join(dir, folder) }), { deviceId: "other" });
+    const [before, after] = [place("before"), place("after")];
+    for (const { transport } of [before, after]) {
+      const device = new SyncEngine(transport, { deviceId: "other" });
       await device.push({ household: robin, passphrase: SYNC_PASS, expectedRemoteRevision: 0 });
     }
+    await saveSyncSettings(before.settings);
 
-    afterNextRead(async () => {
-      const household = await readVault.call(vault);
-      household.settings!.sync!.folderPath = join(dir, "new-share");
-      await vault.save(household);
-    });
+    afterNextRead(() => saveSyncSettings(after.settings));
     const res = await post(`/api/sync/${direction}`, { syncPassphrase: SYNC_PASS, mergeOnConflict: true });
     expect(res.status).toBe(400);
     const saved = await vault.load();
     expect(names(saved)).toEqual(["Jordan"]);
-    expect(saved.settings?.sync).toEqual({ backend: "folder", folderPath: join(dir, "new-share") });
+    expect(saved.settings?.sync).toEqual(after.settings);
 
     expect((await post("/api/sync/push", { syncPassphrase: SYNC_PASS })).status).toBe(409);
-    expect(names((await newShare.pull({ passphrase: SYNC_PASS })).household!)).toEqual(["Robin"]);
+    const kept = await new SyncEngine(after.transport, { deviceId: "other" }).pull({ passphrase: SYNC_PASS });
+    expect(names(kept.household!)).toEqual(["Robin"]);
+  });
+
+  it.each(["push", "pull"])("a sync %s finishes if settings that it does not use are changed meanwhile", async (direction) => {
+    const { settings, transport } = folder("share");
+    const robin = HouseholdSchema.parse({ people: [person("00000000-0000-4000-8000-0000000000a3", "Robin")] });
+    const device = new SyncEngine(transport, { deviceId: "other" });
+    await device.push({ household: robin, passphrase: SYNC_PASS, expectedRemoteRevision: 0 });
+
+    const changed = { ...settings, fileName: DEFAULT_SYNC_FILENAME, webdavUrl: "https://dav.example.com/vault.json" };
+    afterNextRead(() => saveSyncSettings(changed));
+    const res = await post(`/api/sync/${direction}`, { syncPassphrase: SYNC_PASS, mergeOnConflict: true });
+    expect(res.status).toBe(200);
+    const saved = await vault.load();
+    expect(names(saved)).toEqual(["Jordan", "Robin"]);
+    expect(saved.settings?.sync).toMatchObject({ ...changed, lastSyncedRevision: direction === "push" ? 2 : 1 });
   });
 
   it("a backup can replace a vault that cannot be read", async () => {
@@ -182,6 +241,28 @@ describe("routes save onto the newest version of the vault", () => {
     }
     const opened = await app.request(`${path}/after_verified_gone`);
     expect(Buffer.from(await opened.arrayBuffer())).toEqual(PNG);
+  });
+
+  it("a screenshot is not reported as saved if its person was removed meanwhile", async () => {
+    const saveProof = EncryptedProofStore.prototype.saveProof;
+    vi.spyOn(EncryptedProofStore.prototype, "saveProof").mockImplementationOnce(async function (
+      this: EncryptedProofStore,
+      input,
+    ) {
+      await vault.save({ ...(await vault.load()), people: [] });
+      return saveProof.call(this, input);
+    });
+    const path = `/api/people/${JORDAN}/brokers/spokeo/proofs`;
+    const body = { kind: "after_verified_gone", mimeType: "image/png", payloadBase64: PNG.toString("base64") };
+    expect((await post(path, body)).status).toBe(404);
+    expect((await vault.load()).people).toEqual([]);
+  });
+
+  it("a screenshot for an invalid broker ID does not change the vault", async () => {
+    const before = await vault.load();
+    const body = { kind: "after_verified_gone", mimeType: "image/png", payloadBase64: PNG.toString("base64") };
+    expect((await post(`/api/people/${JORDAN}/brokers/Not_Valid/proofs`, body)).status).toBe(400);
+    expect(await vault.load()).toEqual(before);
   });
 
   it("a screenshot is not stored if the vault is locked while its key is being saved", async () => {

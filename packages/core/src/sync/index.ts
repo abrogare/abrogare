@@ -14,6 +14,7 @@ export {
   WebDavSyncTransport,
   computeAwsSigV4Headers,
   serializeVerifiedEncryptedSyncEnvelope,
+  syncDestination,
   type SyncPullResult,
   type SyncPushResult,
   type SyncTransport,

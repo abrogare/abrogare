@@ -4,7 +4,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { HouseholdSchema, type Household } from "../people/types.js";
+import { HouseholdSchema, type Household, type SyncSettings } from "../people/types.js";
 import {
   FolderSyncTransport,
   S3SyncTransport,
@@ -16,6 +16,7 @@ import {
   sealSyncEnvelope,
   serializeVerifiedEncryptedSyncEnvelope,
   signCatalogManifest,
+  syncDestination,
   verifySignedCatalogManifest,
 } from "./index.js";
 
@@ -194,7 +195,16 @@ describe("Spec 017: Zero-Knowledge E2EE Sync & Ed25519 Signed Catalog Manifest",
     const dismissed = { brokerId: "examplebroker", observedName: "Avery Synthetic", observedRelatives: [] };
     local.people[0]!.dismissedCandidates = [
       { ...dismissed, candidateId: "first", dismissedAt: "2026-12-17T00:00:00.000Z" },
+      { ...dismissed, candidateId: "First", dismissedAt: "2026-12-17T00:00:00.000Z" },
       { ...dismissed, candidateId: "second", dismissedAt: "2026-12-18T00:00:00.000Z" },
+      // The ID of one record can be the link of another one.
+      { ...dismissed, candidateId: "https://broker.example/1", dismissedAt: "2026-12-18T00:00:00.000Z" },
+      {
+        ...dismissed,
+        candidateId: "third",
+        profileUrl: "https://broker.example/1",
+        dismissedAt: "2026-12-18T00:00:00.000Z",
+      },
     ];
     const withoutPerson = HouseholdSchema.parse({ people: [] });
 
@@ -453,6 +463,17 @@ describe("Spec 017: Zero-Knowledge E2EE Sync & Ed25519 Signed Catalog Manifest",
         currentVersion: 0,
       }),
     ).toThrow(/untrusted/i);
+  });
+
+  it.each<[string, SyncSettings, SyncSettings, boolean]>([
+    ["a slash after the S3 address", { s3Endpoint: "https://s3.example.com" }, { s3Endpoint: "https://s3.example.com/" }, true],
+    ["a capital in the S3 host", { s3Endpoint: "https://s3.example.com" }, { s3Endpoint: "https://S3.example.com" }, true],
+    ["slashes around the bucket", { s3Bucket: "vault" }, { s3Bucket: "/vault/" }, true],
+    ["another path on the S3 server", { s3Endpoint: "https://s3.example.com/a" }, { s3Endpoint: "https://s3.example.com/A" }, false],
+    ["another bucket", { s3Bucket: "vault" }, { s3Bucket: "vault2" }, false],
+  ])("compares two places as the S3 transport uses them: %s", (_name, before, after, isSame) => {
+    const place = (sync: SyncSettings) => syncDestination({ backend: "s3", ...sync });
+    expect(place(after) === place(before)).toBe(isSame);
   });
 
   it("refuses outbound serialization of any non-ciphertext or malformed sync payload", () => {
