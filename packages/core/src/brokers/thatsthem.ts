@@ -366,6 +366,9 @@ export class ThatsThemAdapter implements BrokerAdapter {
             if ((nextRes?.status() ?? 0) === 429 || nextWaf !== "ok") {
               throw new Error(`Pagination stopped on page ${pageNumber} (${nextWaf})`);
             }
+            if (parseThatsThemResults(nextHtml).length === 0) {
+              assertPageLoaded(nextRes?.status() ?? 0, this.brokerName, { transport: "playwright", targetUrl: url });
+            }
             return { html: nextHtml, finalUrl: (typeof page.url === "function" ? page.url() : "") || url };
           },
           parsePage: (pageHtml) => parseThatsThemResults(pageHtml),

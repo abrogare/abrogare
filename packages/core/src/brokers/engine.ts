@@ -18,6 +18,7 @@ import {
   type SearchCandidate,
   type MatchScoreResult,
 } from "./matching.js";
+import { isCutShort } from "./pagination.js";
 import type { BrokerThrottler } from "./throttler.js";
 import { toUsStateCode } from "./us-states.js";
 import {
@@ -296,11 +297,13 @@ export async function runRemoval(
   let candidates: SearchCandidate[];
   let activeRequestDisclosure = requestDisclosure;
   let secondarySearchBlockedCode: string | undefined;
+  let missedPage: boolean;
   try {
     if (throttler && willMakeNetworkCall) {
       await throttler.beforeRequest(adapter, signal);
     }
     candidates = await adapter.search(page, minimalProfile);
+    missedPage = isCutShort(candidates);
     if (throttler && willMakeNetworkCall) {
       throttler.recordOutcome(adapter, {
         broker: adapter.brokerId,
@@ -393,6 +396,7 @@ export async function runRemoval(
         }
         queriedFormerNames.push(variant.label);
         const extraCandidates = await adapter.search(page, variantMinimal);
+        missedPage ||= isCutShort(extraCandidates);
         if (throttler && willMakeNetworkCall) {
           throttler.recordOutcome(adapter, {
             broker: adapter.brokerId,
@@ -463,11 +467,10 @@ export async function runRemoval(
   const homeState = toUsStateCode(fullProfile.addresses[0]?.state);
   const searchedWithoutAddress =
     !searchFields.includes("addresses") || !homeState || secondaryVariants.length > 0;
+  const missedState = coveredStates && searchedWithoutAddress && !(homeState && coveredStates.has(homeState));
   const missedSearches = {
     ...(secondarySearchBlockedCode ? { secondarySearchBlocked: secondarySearchBlockedCode } : {}),
-    ...(coveredStates && searchedWithoutAddress && !(homeState && coveredStates.has(homeState))
-      ? { incompleteCoverage: true }
-      : {}),
+    ...(missedPage || missedState ? { incompleteCoverage: true } : {}),
   };
 
   if (candidates.length === 0) {

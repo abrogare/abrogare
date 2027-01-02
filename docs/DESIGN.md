@@ -619,6 +619,7 @@ expanding this file indefinitely.
 
 - A blocked, failed, stopped, or partly finished search never proves that a listing is gone (`isInconclusiveSearch()`).
 - An adapter calls `assertPageLoaded()` before it reports that a page shows no results. An error page is not an empty result. After a challenge, it passes the status of the page that is shown now (`currentPageStatus()`), not of the first request. After a sent form, it also counts answers that arrive in the background (`submittedFormStatus()`). FlareSolverr can report a failed page as loaded, and that cannot be recognized.
+- If a later results page fails, the search keeps what it found but counts as partly finished (`isCutShort()`). An adapter must return the list from `collectPaginatedCandidates()` itself, not a copy.
 - Background jobs follow the same name-only setting as manual runs (`createWorkerBrowserActions()`).
 - Every job that contacts a broker checks the exclusion list when it runs, not only when it is queued. After a slow step, such as opening a browser, it reads the vault and checks again (`requireJobPerson()`).
 - The run log leaves out error details, because a browser error can repeat what was typed into a form (`JsonlRunLogger`).

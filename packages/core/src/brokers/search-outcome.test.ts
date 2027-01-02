@@ -5,6 +5,7 @@ import { evaluateRemovalVerification } from "../verification/removal-verifier.js
 import { BeenVerifiedAdapter } from "./beenverified.js";
 import { runRemoval } from "./engine.js";
 import type { MatchScoreResult } from "./matching.js";
+import { collectPaginatedCandidates } from "./pagination.js";
 import { resolveNextPendingMatches } from "./pending-matches.js";
 import { listBrokerAdapters } from "./registry.js";
 import { isInconclusiveSearch, resolveNextRunStatus } from "./search-outcome.js";
@@ -205,4 +206,76 @@ describe("Spec 036: a results page that failed to load", () => {
       await expect(adapter.search!(pageWith(403, html), query)).rejects.toBeInstanceOf(SearchBlockedError);
     },
   );
+
+  // A listing of somebody else in the markup of each adapter below, and a link to the next page.
+  const LAST_PAGE = `<html><body>
+    <div class="record"><div class="name"><a href="/name/Taylor-Other/x1">Taylor Other</a></div></div>
+    <article><h2><a href="/find/taylor-other/x1">Taylor Other</a></h2></article>
+    <div class="success-wrapper-block" itemtype="https://schema.org/Person" itemid="x1">
+      <h3><span itemprop="name">Taylor Other</span></h3>
+    </div>
+    <a class="card" href="/person/Taylor-Other/x1"><h2 class="card-title">Taylor Other</h2></a>
+    <div class="bg-white shadow-md"><h2><a href="/people/taylor+other/x1">Taylor Other</a></h2></div>
+  </body></html>`;
+  const FIRST_PAGE = LAST_PAGE.replace("</body>", '<a rel="next" href="/page-2">Next</a></body>');
+
+  it.each(
+    ["thatsthem", "searchpeoplefree", "usphonebook", "freepeopledirectory", "anywho"].flatMap((brokerId) => [
+      [brokerId, 503, FAILED_PAGE, true] as const,
+      [brokerId, 200, LAST_PAGE, false] as const,
+    ]),
+  )(
+    "Spec 036 AC-1: whether a %s search proves nothing if page 2 answers with HTTP %i",
+    async (brokerId, status, html, expected) => {
+      const answer = (url: string) =>
+        url.endsWith("/page-2") ? { status, html } : { status: 200, html: FIRST_PAGE };
+      let shown = "";
+      const page = {
+        ...pageWith(200),
+        goto: async (url: string) => {
+          shown = url;
+          return { status: () => answer(url).status };
+        },
+        content: async () => answer(shown).html,
+        url: () => shown,
+      } as unknown as Page;
+      vi.stubEnv("ABROGARE_BUILTIN_SOLVER", "1");
+      setBuiltinSolverExecutorForTesting({
+        solvePage: async (url) => ({
+          url,
+          status: answer(url).status,
+          headers: {},
+          response: answer(url).html,
+          cookies: [],
+          userAgent: "test",
+        }),
+        solveTurnstile: async () => {
+          throw new Error("No Turnstile in this test.");
+        },
+      });
+      const adapter = searchable.find((entry) => entry.brokerId === brokerId)!;
+      const person = { ...profile, formerNames: [], addresses: query.addresses };
+      const search = await runRemoval(adapter, page, person, { dryRun: true });
+      expect(search.status).toBe("no_match_found");
+      expect(search.scoredCandidates).toHaveLength(1);
+      expect(isInconclusiveSearch(search)).toBe(expected);
+    },
+  );
+
+  it("Spec 036 AC-1: a former-name search that misses a page leaves the result open", async () => {
+    const adapter = adapterWith(async (_page, { lastName }) => {
+      const { candidates } = await collectPaginatedCandidates({
+        initialUrl: "https://www.examplebroker.test/search",
+        fetchPage: async (_url, pageNumber) => {
+          if (pageNumber > 1) throw new Error("The page did not load.");
+          return { html: lastName === "Maiden" ? '<a rel="next" href="/page-2">Next</a>' : "" };
+        },
+        parsePage: () => [],
+      });
+      return candidates;
+    });
+    const search = await runRemoval(adapter, {} as Page, profile, { dryRun: true });
+    expect(search.status).toBe("no_match_found");
+    expect(isInconclusiveSearch(search)).toBe(true);
+  });
 });

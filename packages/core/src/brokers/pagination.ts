@@ -121,6 +121,17 @@ export function extractNextPageUrl(html: string, currentUrl: string): string | n
   return null;
 }
 
+/** Lists that miss listings because a later results page failed. Adapters return such a list as it is. */
+const cutShortLists = new WeakSet<readonly SearchCandidate[]>();
+
+/**
+ * Whether a later results page failed, so this list from `collectPaginatedCandidates()` may miss
+ * listings. Only works on that list itself, not on a copy of it.
+ */
+export function isCutShort(candidates: readonly SearchCandidate[]): boolean {
+  return cutShortLists.has(candidates);
+}
+
 /**
  * Walks paginated search result pages (`1..maxPages`), collecting and
  * deduplicating EVERY listing candidate across pages.
@@ -128,7 +139,8 @@ export function extractNextPageUrl(html: string, currentUrl: string): string | n
  * Non-fatal degradation:
  * - Page 1 errors propagate normally to the caller (e.g., SearchBlockedError).
  * - Errors on Page 2+ stop pagination cleanly and preserve all candidates
- *   already harvested from earlier pages.
+ *   already harvested from earlier pages. `isCutShort()` tells them apart
+ *   from a complete list.
  */
 export async function collectPaginatedCandidates(
   input: CollectPaginatedCandidatesInput,
@@ -169,6 +181,7 @@ export async function collectPaginatedCandidates(
         pageResult = await input.fetchPage(currentUrl, pageNumber);
       } catch {
         // Preserve all candidates already collected from earlier pages
+        cutShortLists.add(candidates);
         return { candidates, pagesFetched, stoppedReason: "next_page_error" };
       }
     }
