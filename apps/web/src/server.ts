@@ -2219,7 +2219,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       if (gen !== unlockGeneration || !isSessionUnlocked()) {
         return c.json({ error: "Household store is locked or not configured." }, 423);
       }
-      await ctx.store.update(() => restored.household);
+      await ctx.store.update(() => restored.household, { evenIfUnreadable: true });
       return c.json({
         dryRun: false,
         restored: true,
@@ -2684,6 +2684,24 @@ export function buildServer(options: WebServerOptions = {}): Hono {
     throw new Error("Zero-knowledge sync backend is not configured (set backend to folder, webdav, or s3).");
   }
 
+  /** A revision number only counts for the place it came from, so a transfer must not save it for another one. */
+  function assertSameSyncDestination(before: SyncSettings | undefined, now: SyncSettings | undefined): void {
+    const destination = (sync: SyncSettings | undefined) =>
+      JSON.stringify([
+        sync?.backend,
+        sync?.folderPath,
+        sync?.fileName,
+        sync?.webdavUrl,
+        sync?.webdavUsername,
+        sync?.s3Endpoint,
+        sync?.s3Bucket,
+        sync?.s3ObjectKey,
+      ]);
+    if (destination(before) !== destination(now)) {
+      throw new Error("The sync destination was changed during the transfer. Sync again.");
+    }
+  }
+
   function resolveSyncPassphrase(bodyPassphrase: unknown): string {
     if (typeof bodyPassphrase === "string" && bodyPassphrase.length >= 12) {
       return bodyPassphrase;
@@ -2762,6 +2780,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
         const { mergedHousehold } = result;
         await ctx.store.update((current) => {
+          assertSameSyncDestination(syncCfg, current.settings?.sync);
           const next = mergedHousehold ? mergeHouseholds(current, mergedHousehold) : current;
           return {
             ...next,
@@ -2830,6 +2849,7 @@ export function buildServer(options: WebServerOptions = {}): Hono {
 
         const remoteHousehold = result.household;
         const saved = await ctx.store.update((current) => {
+          assertSameSyncDestination(syncCfg, current.settings?.sync);
           const merged = mergeHouseholds(current, remoteHousehold);
           return {
             ...merged,
@@ -4105,6 +4125,9 @@ export function buildServer(options: WebServerOptions = {}): Hono {
       if (!household.people.some((entry) => entry.id === personId)) {
         return c.json({ error: "Person not found." }, 404);
       }
+      if (gen !== unlockGeneration || !isSessionUnlocked()) {
+        return c.json({ error: "Household store is locked or not configured." }, 423);
+      }
       const key = ensureHouseholdProofKey(household);
       let metadata: Awaited<ReturnType<typeof ctx.proofStore.saveProof>>;
       try {
@@ -4121,12 +4144,20 @@ export function buildServer(options: WebServerOptions = {}): Hono {
         return c.json({ error: err instanceof Error ? err.message : "Failed to save proof." }, 400);
       }
 
-      await ctx.store.update((current) => {
+      const saved = await ctx.store.update((current) => {
+        // A backup that was restored meanwhile can have no key, or another one.
+        const hadKey = Boolean(current.proofKey);
+        current.proofKey ||= household.proofKey;
+        if (current.proofKey !== household.proofKey) return undefined;
         const historyEntry = current.people.find((entry) => entry.id === personId)?.brokerRunHistory[brokerId];
-        if (!historyEntry?.verification) return undefined;
-        historyEntry.verification = { ...historyEntry.verification, proofSha256: metadata.sha256 };
-        return current;
+        if (historyEntry?.verification) {
+          historyEntry.verification = { ...historyEntry.verification, proofSha256: metadata.sha256 };
+        }
+        return historyEntry?.verification || !hadKey ? current : undefined;
       });
+      if (saved.proofKey !== household.proofKey) {
+        return c.json({ error: "The vault was replaced while the proof was being saved. Upload it again." }, 409);
+      }
       return c.json({ metadata }, 201);
     });
   });

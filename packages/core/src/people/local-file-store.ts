@@ -12,7 +12,7 @@ import {
   type EncryptedEnvelope,
   type ScryptKdfParams,
 } from "./crypto.js";
-import type { PeopleStore } from "./store.js";
+import type { PeopleStore, PeopleStoreUpdateOptions } from "./store.js";
 
 const SALT_LENGTH = 16;
 
@@ -92,9 +92,12 @@ export class LocalEncryptedFileStore implements PeopleStore {
 
   async update(
     change: (household: Household) => Household | undefined,
-    options?: { signal?: AbortSignal },
+    options?: PeopleStoreUpdateOptions,
   ): Promise<Household> {
-    const household = await this.load();
+    const household = await this.load().catch((err: unknown) => {
+      if (options?.evenIfUnreadable) return HouseholdSchema.parse({});
+      throw err;
+    });
     const next = change(household);
     if (!next) return household;
     await this.save(next, options);

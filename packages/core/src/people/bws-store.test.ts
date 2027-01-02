@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { BitwardenSecretsPeopleStore } from "./bws-store.js";
-import type { PersonRecord } from "./types.js";
+import { HouseholdSchema, type PersonRecord } from "./types.js";
 
 const mockExecFile = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", () => ({ execFile: mockExecFile }));
@@ -149,5 +149,20 @@ describe("BitwardenSecretsPeopleStore", () => {
     expect((await store.update((current) => ({ ...current, people: [renamed] }))).people).toEqual([renamed]);
     expect(edits()).toHaveLength(1);
     expect(JSON.parse(edits()[0]![1][4]).people).toEqual([renamed]);
+  });
+
+  it("update() replaces a secret that cannot be read only if the caller asks for it", async () => {
+    process.env.BWS_ACCESS_TOKEN = "test-token";
+    mockExecFile.mockImplementation((_cmd, _args, cb) => {
+      cb(null, { stdout: JSON.stringify({ value: "damaged" }), stderr: "" });
+    });
+    const edits = () => mockExecFile.mock.calls.filter(([, args]) => args[1] === "edit");
+    const store = new BitwardenSecretsPeopleStore(secretId);
+    const restore = () => HouseholdSchema.parse({ people: [personA] });
+
+    await expect(store.update(restore)).rejects.toThrow();
+    expect(edits()).toEqual([]);
+    expect((await store.update(restore, { evenIfUnreadable: true })).people).toEqual([personA]);
+    expect(edits()).toHaveLength(1);
   });
 });

@@ -20,6 +20,15 @@ export interface PeopleStore {
    */
   update(
     change: (household: Household) => Household | undefined,
-    options?: { signal?: AbortSignal },
+    options?: PeopleStoreUpdateOptions,
   ): Promise<Household>;
+}
+
+export interface PeopleStoreUpdateOptions {
+  signal?: AbortSignal;
+  /**
+   * Starts from an empty household if the saved one cannot be read. Only for a
+   * change that replaces everything, such as restoring a backup.
+   */
+  evenIfUnreadable?: boolean;
 }
